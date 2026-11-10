@@ -932,6 +932,12 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_MK_EP_COL_POOL_MAX_ROWS = EnvInt(16)
     # Rows up to which global-layer chunk loops are hoisted per global layer (0: shared loop).
     SGLANG_TPU_MUSE_MK_ATTN_HOIST_MAX_ROWS = EnvInt(0)
+    # Use the decode's DRAM as the KV offload tier below the prefill's own RAM,
+    # one switch on both roles: the prefill pushes cold cached branches into
+    # the decode's host pool and recalls them when they return. Settings the
+    # offload does not support are refused at startup
+    # (disaggregation/decode_dram_offload/startup_validation.py).
+    SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM = EnvBool(False)
 
     @classmethod
     def names(cls) -> list[str]:
