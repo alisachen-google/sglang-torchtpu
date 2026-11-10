@@ -759,6 +759,12 @@ class TpuEnvs:
     # (e.g. bq=1024, bkv=1536 on Muse Spark global layers and 512:512 on window=2048).
     SGLANG_TPU_FORCE_RPA_PREFILL_BQ = EnvInt(None)
     SGLANG_TPU_FORCE_RPA_PREFILL_BQ_C = EnvInt(None)
+    # Use the decode's DRAM as the KV offload tier below the prefill's own RAM,
+    # one switch on both roles: the prefill pushes cold cached branches into
+    # the decode's host pool and recalls them when they return. Settings the
+    # offload does not support are refused at startup
+    # (disaggregation/decode_dram_offload/startup_validation.py).
+    SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM = EnvBool(False)
 
     @classmethod
     def names(cls) -> list[str]:
