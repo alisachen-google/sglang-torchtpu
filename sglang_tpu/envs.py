@@ -331,6 +331,15 @@ class TpuEnvs:
     # decode rank for the pools that keep pushed branches in the prefill
     # stages' layouts. 0 takes the size of the rank's own HiCache host pool.
     SGLANG_PD_OFFLOAD_STAGE_STORE_GB = EnvFloat(0.0)
+    # The same store: full pages it holds per page of sliding window, i.e. how
+    # many windows long a stored branch is taken to be. 0 keeps the default (4),
+    # which suits short prompts; with prompts of hundreds of windows a larger
+    # value stops the window pools from taking a fifth of the budget.
+    SGLANG_PD_OFFLOAD_STAGE_PAGES_PER_WINDOW_PAGE = EnvInt(0)
+    # A pipeline prefill starts pushing cold branches once its full-attention
+    # host pool has fewer free tokens than this. 0 keeps the default (65536,
+    # about two short sessions); set it to a few of the workload's prompts.
+    SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS = EnvInt(0)
     # Debugging: a pipeline prefill hashes the bytes of every host page it
     # pushes to decode DRAM and of every page it recalls, and counts the
     # recalled pages whose bytes it never pushed.

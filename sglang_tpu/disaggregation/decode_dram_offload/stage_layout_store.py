@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import hashlib
 import struct
+import sys
+from array import array
 from dataclasses import dataclass, field
 from typing import Dict, Hashable, List, Optional, Sequence, Tuple
 
@@ -171,12 +173,27 @@ def _page_digests(
     before it, under ``scope`` (what else must be equal for KV to be reused)."""
     digest = _root_digest(scope)
     out = []
-    for start in range(0, len(tokens) - page_size + 1, page_size):
-        page = tokens[start : start + page_size]
-        packed = struct.pack(f"<{page_size}q", *page)
-        digest = hashlib.blake2b(digest + packed, digest_size=16).digest()
+    # The pages as little-endian int64, packed once: a decode hashes every
+    # request's prompt on every rank, and packing a million tokens page by
+    # page took tens of milliseconds of its loop.
+    packed = _pack_tokens(tokens)
+    page_bytes = 8 * page_size
+    for start in range(0, len(packed) - page_bytes + 1, page_bytes):
+        digest = hashlib.blake2b(
+            digest + packed[start : start + page_bytes], digest_size=16
+        ).digest()
         out.append(digest)
     return out
+
+
+def _pack_tokens(tokens: Sequence[int]) -> bytes:
+    """``tokens`` as consecutive little-endian int64, what
+    ``struct.pack("<Nq", *tokens)`` gives."""
+    if sys.byteorder != "little":
+        return struct.pack(f"<{len(tokens)}q", *tokens)
+    if isinstance(tokens, array) and tokens.typecode == "q":
+        return tokens.tobytes()
+    return array("q", tokens).tobytes()
 
 
 class StageLayoutStore:
