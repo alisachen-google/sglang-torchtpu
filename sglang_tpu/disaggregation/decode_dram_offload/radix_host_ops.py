@@ -58,6 +58,33 @@ def path_tokens(cache: Any, leaf: Any) -> List[int]:
     return [t for node in reversed(path) for t in node.key.token_ids]
 
 
+def path_len(cache: Any, leaf: Any) -> int:
+    """The number of tokens on the path from the root to ``leaf``."""
+    return sum(len(node.key) for node in _path_to_root(cache, leaf))
+
+
+def path_is_host_backed(
+    cache: Any,
+    leaf: Any,
+    *,
+    component: ComponentType = _FULL,
+    tail_tokens: Optional[int] = None,
+) -> bool:
+    """Whether ``host_pages`` would return the path's pages (not None), found
+    by walking the nodes only: a long branch has thousands of pages, and the
+    push side asks this of every tracked leaf in a scheduler loop."""
+    remaining = tail_tokens
+    for node in _path_to_root(cache, leaf):
+        if remaining is not None and remaining <= 0:
+            break
+        data = node.component_data[component]
+        if data.host_value is None or node.write_through_pending_id is not None:
+            return False
+        if remaining is not None:
+            remaining -= min(remaining, len(node.key))
+    return not remaining
+
+
 def host_page_ids(host_pool: Any, indices: Any) -> List[int]:
     """The host page ids of the host KV ``indices``."""
     return [int(p) for p in host_pool._to_page_ids(indices)]

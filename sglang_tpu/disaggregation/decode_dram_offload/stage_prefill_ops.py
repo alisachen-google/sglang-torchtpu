@@ -38,6 +38,8 @@ from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
     leaf_of,
     lock_host_path,
     offer_limit,
+    path_is_host_backed,
+    path_len,
     path_tokens,
     prefix_radix_key,
     unlock_host_path,
@@ -53,6 +55,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.stage_layout_store import (
 from sglang_tpu.disaggregation.decode_dram_offload.stage_pool_builder import (
     stage_pool_layout,
 )
+from sglang_tpu.envs import envs as tpu_envs
 
 logger = logging.getLogger(__name__)
 
@@ -210,6 +213,10 @@ class StagePushOps:
         # Leaf -> the decode ranks that served it: (ranks, {rank: endpoint}).
         self._routes = weakref.WeakKeyDictionary()
         self._pushed_len = weakref.WeakKeyDictionary()
+        # Leaf -> (path length, content manifest): a candidate is proposed in
+        # every slot until the ring answers, and hashing a branch of a million
+        # tokens each time would stall the stage.
+        self._manifests = weakref.WeakKeyDictionary()
         self._pushes: Dict[int, _PushState] = {}
 
     # ----- tracking, from the hooks ------------------------------------------------
@@ -239,21 +246,27 @@ class StagePushOps:
         if node is not None and peers is not None:
             self._routes[node] = peers
             if on_decode:
-                self._pushed_len[node] = len(path_tokens(self._ctx.cache, node))
+                self._pushed_len[node] = path_len(self._ctx.cache, node)
 
     def release_all(self) -> None:
         if self._pushes:
             raise RuntimeError("stage pushes are in flight; the engine is not idle")
         self._routes.clear()
         self._pushed_len.clear()
+        self._manifests.clear()
 
     # ----- ops ---------------------------------------------------------------------
 
     def _under_host_pressure(self) -> bool:
         ctx = self._ctx
+        # The default suits prompts of a few thousand tokens; a workload of
+        # long prompts sets the free room at which pushes start.
+        free_tokens = (
+            tpu_envs.SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS.get()
+            or prefill_dram_victim_pusher._PUSH_FULL_FREE_TOKENS
+        )
         return (
-            ctx.host_pool.available_size()
-            < prefill_dram_victim_pusher._PUSH_FULL_FREE_TOKENS
+            ctx.host_pool.available_size() < free_tokens
             or (
                 ctx.swa_host_pool is not None
                 and ctx.swa_host_pool.available_size()
@@ -286,44 +299,68 @@ class StagePushOps:
         if not self._under_host_pressure():
             return None
         busy = {push.leaf for push in self._pushes.values()}
-        coldest: List[Tuple[Any, List[int]]] = []
+        cache = self._ctx.cache
+        coldest: List[Tuple[Any, int]] = []
         for node, (ranks, endpoints) in list(self._routes.items()):
-            pushable = is_live_host_backed_leaf(self._ctx.cache, node)
+            pushable = is_live_host_backed_leaf(cache, node)
             if pushable is None:
                 self._routes.pop(node, None)
             if not pushable or node in busy or len(endpoints) < ranks:
                 continue
             if coldest and node.last_access_time > coldest[0][0].last_access_time:
                 continue
-            held = self._pages_of(node)
-            if held is None or self._pushed_len.get(node) == len(held[0]):
+            # Nothing below builds the branch's tokens or page ids: this runs
+            # for every tracked leaf in every slot while the host pool is full.
+            tokens = path_len(cache, node)
+            if self._pushed_len.get(node) == tokens or not self._held_whole(
+                node, tokens
+            ):
                 continue
             if coldest and node.last_access_time < coldest[0][0].last_access_time:
                 coldest = []
-            coldest.append((node, held[0]))
+            coldest.append((node, tokens))
         if not coldest:
             return None
         # The content names the branch across stages; hashed for the coldest
         # only, and it also orders leaves of one access time the same way.
-        (low, high), node, path = min(
-            (
-                (
-                    push_manifest(path, node.key.extra_key, node.key.cache_salt),
-                    node,
-                    path,
-                )
-                for node, path in coldest
-            ),
+        (low, high), node, tokens = min(
+            ((self._manifest(node, tokens), node, tokens) for node, tokens in coldest),
             key=lambda entry: entry[0],
         )
-        return f"{low:x}.{high:x}:{len(path)}", _Candidate(node, len(path))
+        return f"{low:x}.{high:x}:{tokens}", _Candidate(node, tokens)
+
+    def _held_whole(self, node: Any, tokens: int) -> bool:
+        """Whether ``_pages_of`` would return the leaf's pages: its path and
+        the window that ends it are whole in host RAM."""
+        ctx = self._ctx
+        if not path_is_host_backed(ctx.cache, node):
+            return False
+        return not ctx.window_tokens or path_is_host_backed(
+            ctx.cache,
+            node,
+            component=ComponentType.SWA,
+            tail_tokens=min(tokens, ctx.window_tokens),
+        )
+
+    def _manifest(self, node: Any, tokens: int) -> Tuple[int, int]:
+        """The content manifest of the branch that ends at ``node``, kept
+        while the branch keeps its length (a path's tokens never change)."""
+        cached = self._manifests.get(node)
+        if cached is None or cached[0] != tokens:
+            path = path_tokens(self._ctx.cache, node)
+            cached = (
+                tokens,
+                push_manifest(path, node.key.extra_key, node.key.cache_salt),
+            )
+            self._manifests[node] = cached
+        return cached[1]
 
     def still_pushable(self, candidate: _Candidate) -> bool:
         node = candidate.leaf
         if not is_live_host_backed_leaf(self._ctx.cache, node):
             return False
-        held = self._pages_of(node)
-        return held is not None and len(held[0]) == candidate.num_tokens
+        tokens = path_len(self._ctx.cache, node)
+        return tokens == candidate.num_tokens and self._held_whole(node, tokens)
 
     def begin(self, candidate: _Candidate, seq: int) -> bool:
         ctx, node = self._ctx, candidate.leaf
