@@ -205,7 +205,15 @@ class RaidenKVTransfer:
         # allocating another manager would serve different host memory.
         self._host_control_port = 0
         if not envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.get():
-            self._mgr = build(0)
+            # Without the offload, exactly the manager HiCache built before it
+            # existed: local offload has no control plane (port 0 opens no
+            # control listener) and takes the native defaults.
+            self._mgr = KVCacheManager(
+                self._device_tensors,
+                local_control_port=0,
+                host_blocks_to_allocate=num_host_pages,
+                unsafe_skip_buffer_lock=True,
+            )
         else:
             tried: List[int] = []
             for port in host_control_port_candidates():
