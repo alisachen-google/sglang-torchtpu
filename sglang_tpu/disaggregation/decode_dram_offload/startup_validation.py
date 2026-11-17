@@ -39,6 +39,59 @@ def _missing_tpu_sync_host_api() -> List[str]:
     ]
 
 
+def _host_pool_problems(scheduler: Any, *, draft_moves: bool) -> List[str]:
+    """What a prefill's HiCache host tier holds for a cached prefix that a push
+    and a recall would not move.
+
+    A prefix resumes from host RAM with exactly what HiCache loads back: the
+    full-attention pages, the sliding window that ends there, and the draft
+    sidecars at the same page ids. A windowed draft (an all-SWA DFLASH draft,
+    whose KV sits in the target's SWA slots) is the ``draft_swa`` sidecar,
+    addressed by the window's host pages, on the stage that hosts the draft.
+    The offload moves those four pools; a host pool of any other name, or a
+    draft whose KV has no sidecar, would come back from decode DRAM without
+    its bytes."""
+    from sglang.srt.mem_cache.hicache_storage import PoolName
+    from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode
+
+    entries = getattr(
+        getattr(scheduler.tree_cache, "host_pool_group", None), "entry_map", None
+    )
+    if not isinstance(entries, dict):
+        entries = {}
+    movable = {PoolName.KV, PoolName.SWA}
+    sidecars = {PoolName.DRAFT, PoolName.DRAFT_SWA}
+    if draft_moves:
+        movable |= sidecars
+    problems = []
+    unmoved = sorted(str(getattr(n, "value", n)) for n in entries if n not in movable)
+    if unmoved:
+        problems.append(
+            "the HiCache host pools "
+            + ", ".join(unmoved)
+            + " hold state of a cached prefix that the offload does not move"
+        )
+    plan = getattr(getattr(scheduler, "draft_worker", None), "hicache_draft_plan", None)
+    if plan is None or not draft_moves:
+        return problems
+    has_draft_kv = any(
+        int(getattr(getattr(pool, "swa_kv_pool", pool), "layer_num", 0) or 0) > 0
+        for pool in plan.device_pools
+    )
+    # A packed draft's tensors are part of the target's host blocks and move
+    # with them; only a sidecar draft has pools of its own.
+    if (
+        plan.mode == HiCacheDraftMode.SIDECAR
+        and has_draft_kv
+        and not sidecars & set(entries)
+    ):
+        problems.append(
+            "this stage hosts the draft but its KV has no HiCache draft sidecar "
+            "pool, so a recalled prefix would resume without its draft KV"
+        )
+    return problems
+
+
 def _problems(*, role: str, scheduler: Any) -> List[str]:
     from sglang.srt.configs.hybrid_arch import mambaish_config
     from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
@@ -70,6 +123,11 @@ def _problems(*, role: str, scheduler: Any) -> List[str]:
         else bool(tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get())
     )
     draft_moves = pipeline_pairing and tpu_envs.SGLANG_PD_OFFLOAD_ALLOW_DRAFT.get()
+    # The decode of a pipeline prefill keeps pushed branches, windows included,
+    # in stage-layout pools outside its radix cache (stage_layout_store.py);
+    # its own host tier is the one it has without the offload.
+    stage_store_decode = role == "decode" and pipeline_pairing
+    has_draft = not scheduler.spec_algorithm.is_none()
     requirements = [
         (
             server_args.disaggregation_transfer_backend == "raiden",
@@ -144,7 +202,7 @@ def _problems(*, role: str, scheduler: Any) -> List[str]:
             # pool, by the same host slots as the pages. Neither pairing
             # moves the sidecar, so a recalled prefix would hand the draft
             # model bytes that were never transferred.
-            scheduler.spec_algorithm.is_none() or draft_moves,
+            not has_draft or draft_moves,
             "speculative decoding is not supported"
             + (
                 f" (a pipeline prefill and its decode can opt in with "
@@ -168,12 +226,35 @@ def _problems(*, role: str, scheduler: Any) -> List[str]:
             "a hybrid sliding-window model needs --page-size > 1",
         ),
         (
-            not hybrid_swa or not python_tree or tree_cache.tree_core.has_swa_host_pool,
+            not hybrid_swa
+            or stage_store_decode
+            or not python_tree
+            or tree_cache.tree_core.has_swa_host_pool,
             "a hybrid sliding-window model needs a host tier of SWA windows, "
             "which this cache was built without",
         ),
+        (
+            # Both would hold one request in bootstrap and fetch its prefix
+            # from the decode, each into its own place (prefix_pull_prefill.py
+            # loads device pages, a recall lands host pages).
+            not tpu_envs.SGLANG_TPU_PD_PREFIX_PULL.get(),
+            "the P/D prefix pull is not supported together with the offload "
+            f"(unset {tpu_envs.SGLANG_TPU_PD_PREFIX_PULL.name})",
+        ),
+        (
+            # The prefill then writes the draft's input hidden rows into the PD
+            # hidden pool (pd_hidden_pool.py) instead of draft KV. HiCache has
+            # no host copy of that pool, so neither has a pushed branch.
+            not has_draft or not tpu_envs.SGLANG_TPU_PD_DECODE_DRAFT_PREFILL.get(),
+            "the PD hidden pool is not supported: its rows of a cached prefix "
+            "are in no host pool and would not move (unset "
+            f"{tpu_envs.SGLANG_TPU_PD_DECODE_DRAFT_PREFILL.name}, so that the "
+            "prefill writes the draft KV)",
+        ),
     ]
     problems = [reason for ok, reason in requirements if not ok]
+    if role == "prefill":
+        problems += _host_pool_problems(scheduler, draft_moves=bool(draft_moves))
     missing = _missing_tpu_sync_host_api()
     if missing:
         problems.append(

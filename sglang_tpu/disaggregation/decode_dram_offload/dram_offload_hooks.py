@@ -121,7 +121,14 @@ def attach_dram_offload_extension(
 ) -> DramOffloadExtension:
     """Extend ``cache``'s L2 controller to the peer role's DRAM, reached over
     the raiden ``channel``. A decode passes its transfer queue."""
-    host_pool, swa_pool = anchor_host_pool(cache), swa_host_pool(cache)
+    # The decode of a pipeline prefill keeps pushed windows in its stage-layout
+    # pools; its own cache has the host tier it has without the offload, which
+    # on a hybrid model holds no SWA windows (pd_decode_swa_hicache.py).
+    stage_store_decode = (
+        decode_queue is not None and tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
+    )
+    host_pool = anchor_host_pool(cache)
+    swa_pool = None if stage_store_decode else swa_host_pool(cache)
     channel.bind_host_pools(host_pool, swa_pool)
     page_size = int(scheduler.token_to_kv_pool_allocator.page_size)
     manager = getattr(channel, "_mgr", None)
@@ -131,7 +138,7 @@ def attach_dram_offload_extension(
         )
         cache.cache_controller.decode_dram_extension = extension
         return extension
-    if decode_queue is not None and tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get():
+    if stage_store_decode:
         extension = _stage_decode_extension(
             channel, scheduler, host_pool, page_size, decode_queue
         )

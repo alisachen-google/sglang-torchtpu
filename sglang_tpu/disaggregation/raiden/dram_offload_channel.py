@@ -236,6 +236,7 @@ class DramOffloadChannel:
         # Pipeline stage: the decode ranks that asked for a room's KV, as
         # (ranks of the decode, {rank: endpoint}); a push goes to them.
         self._stage_peers: Dict[int, Tuple[int, Dict[int, str]]] = {}
+        self._warned_decode_without_offload = False
 
     @property
     def _lock(self) -> Any:
@@ -540,6 +541,18 @@ class DramOffloadChannel:
     ) -> None:
         """Stage: a decode rank asked for the room's KV. Record the rank, and
         the prefix it offers before the room can leave bootstrap."""
+        if not consumer.get("kv_offload"):
+            # The decode runs without the offload: it has no store to push to
+            # and would not know the messages. Serve it, push it nothing.
+            if not self._warned_decode_without_offload:
+                self._warned_decode_without_offload = True
+                logger.warning(
+                    "[dram-offload] the decode at %s runs without %s: this "
+                    "prefill pushes it nothing; set the switch on both roles",
+                    endpoint,
+                    _SWITCH.name,
+                )
+            return
         with self._lock:
             ranks = int(consumer["attn_tp_size"])
             peers = self._stage_peers.setdefault(room, (ranks, {}))

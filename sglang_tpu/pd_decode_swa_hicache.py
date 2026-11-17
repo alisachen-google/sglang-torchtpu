@@ -108,8 +108,16 @@ _load_device_pages: weakref.WeakKeyDictionary[Any, dict[int, torch.Tensor]] = (
 
 def keeps_swa_windows_in_host() -> bool:
     """Whether host RAM also keeps the last SWA window of each path, on either
-    role: the KV offload to decode DRAM moves a branch with its window."""
-    return bool(tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.get())
+    role: the KV offload to decode DRAM moves a branch with its window.
+
+    Not behind a pipeline-parallel prefill (SGLANG_RAIDEN_PIPELINE_TRANSFER):
+    there the decode keeps pushed branches, windows included, in stage-layout
+    pools outside its radix cache and never loads one, so its own host tier
+    stays the full-only one it has without the offload."""
+    return bool(
+        tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.get()
+        and not tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
+    )
 
 
 def uses_full_only_host_cache(tree_cache: Any) -> bool:
