@@ -959,16 +959,10 @@ def _patch_targets() -> tuple[tuple[Any, str, Callable], ...]:
     Callers look these functions up on their module at call time, so replacing
     the module attribute reaches all of them.
     """
-    return (
-        # Upstream rejects decode SWA radix + HiCache at startup. Build the
-        # full-only RAM cache instead.
-        (kv_cache_builder, "build_kv_cache", _build_kv_cache),
-        # That build passes the HiCache flag as False to get past the check,
-        # so turn HiCache back on when the tree cache is created.
-        (kv_cache_builder, "create_tree_cache", _create_tree_cache),
-        # Decode never reads SWA KV from its cache, so missing SWA KV must not
-        # end a match of full-attention KV.
-        (SWAComponent, "create_match_validator", _create_swa_match_validator),
+    # Only a decode that keeps SWA windows in host RAM wraps these: without
+    # the KV offload to decode DRAM no cache is such a cache, and the SWA
+    # component runs upstream's methods unwrapped.
+    window_host_targets = (
         # A request's own restore loads only full KV: no SWA host hit and no
         # SWA load-back outside a window restore.
         (
@@ -983,6 +977,18 @@ def _patch_targets() -> tuple[tuple[Any, str, Callable], ...]:
             "_collect_unbacked_swa_nodes",
             _collect_unbacked_swa_nodes,
         ),
+    )
+    return (
+        # Upstream rejects decode SWA radix + HiCache at startup. Build the
+        # full-only RAM cache instead.
+        (kv_cache_builder, "build_kv_cache", _build_kv_cache),
+        # That build passes the HiCache flag as False to get past the check,
+        # so turn HiCache back on when the tree cache is created.
+        (kv_cache_builder, "create_tree_cache", _create_tree_cache),
+        # Decode never reads SWA KV from its cache, so missing SWA KV must not
+        # end a match of full-attention KV.
+        (SWAComponent, "create_match_validator", _create_swa_match_validator),
+        *(window_host_targets if keeps_swa_windows_in_host() else ()),
         # Stop decode cache hits where the SWA window starts, so prefill always
         # sends the window.
         (DecodePreallocQueue, "_match_prefix_and_lock", _match_prefix_and_lock),
