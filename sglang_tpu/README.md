@@ -144,7 +144,9 @@ or later). A pair fails its requests with the reason when the switch is on for
 one role only or when the roles differ in attention-TP size (resharding).
 
 On a hybrid sliding-window model (GPT-OSS) the offload also moves the last
-sliding window of each branch, through an SWA host pool on both roles. The
+sliding window of each branch, through an SWA host pool on both roles (behind
+a pipeline-parallel prefill the decode's own host tier is unchanged, see
+below). The
 pool is sized as upstream sizes a hybrid host stack, by `--hicache-ratio` or
 a `--hicache-size` split by device bytes, and the model needs `--page-size`
 above 1. Such a model resumes at a length only with the window
@@ -223,6 +225,47 @@ recalled pages, sidecars included, whose bytes the stage never pushed.
 Not supported yet, and refused or not offered: attention DP on the prefill
 (`--enable-dp-attention`), a pipeline decode, and the block-major KV layout
 between the two roles.
+
+### Muse Spark AgentX P/D recipe
+
+Status on this branch: ported from main and covered by CPU unit tests only;
+neither the offload nor the byte check has run on a TPU here. The live
+verification named above was on main.
+
+The pairing of `benchmark/tpu/recipe/configs/muse_spark/agentic.py`
+(`get_config(32, "prefill")` and `(32, "decode")`) starts with the switch and
+`SGLANG_PD_OFFLOAD_ALLOW_DRAFT=1` on both roles. What that pairing moves:
+
+- Pages are whole host blocks in the stage's own layout, here 256 tokens of fp8
+  SEQ_ALONG_LANE KV at 16 KV heads. HiCache's page coalescing
+  (`SGLANG_TPU_RAIDEN_COALESCE_PAGES`) only groups its own device copies; host
+  page ids are unchanged.
+- The windowed DFLASH draft keeps its KV in the target's sliding-window slots,
+  so its host copy is the `draft_swa` sidecar, addressed by the window's host
+  pages, on the last stage (the one that hosts the draft). It moves with the
+  window. There is no `draft` sidecar, and the stages before the last move
+  nothing for the draft.
+- The decode keeps its own host tier as without the offload (full-attention
+  KV only): pushed windows live in its stage-layout pools, not in its cache.
+
+Refused at start besides the list above: the P/D prefix pull
+(`SGLANG_TPU_PD_PREFIX_PULL`), which would fetch the same request's prefix a
+second way; the PD hidden pool (`SGLANG_TPU_PD_DECODE_DRAFT_PREFILL` with a
+draft), whose rows are in no host pool; and a prefill whose HiCache host tier
+holds a pool other than the full, window and draft sidecar pools, or a draft
+whose KV has no sidecar.
+
+Two settings for long prompts, both 0 (the defaults above) unless set:
+`SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS` on the prefill is the free room of the
+full-attention host pool below which pushes start (default 65536 tokens), and
+`SGLANG_PD_OFFLOAD_STAGE_PAGES_PER_WINDOW_PAGE` on the decode is the number of
+full pages the store holds per window page (default 4, i.e. branches of four
+windows).
+
+The installed tpu-sync must have the host-to-host read API
+(`register_read(source=)`, `start_read(destination=)`); the wheel this branch
+pins, `tpu-sync-torch==0.0.1.dev20261029081917`, does not, and the engine
+refuses to start with the switch on. Main pins `0.0.1.dev20261112081648`.
 
 ## Muse Spark multimodal
 
