@@ -33,6 +33,7 @@ from sglang_tpu.disaggregation.raiden.pool_spans import (
     _new_transfer_state,
     check_span_repeats,
     group_ranks,
+    held_pages,
     is_swa_pool,
     max_transfer_pages,
     parse_req_id,
@@ -718,8 +719,11 @@ class RaidenPoolTransfer:
 
     # ----- producer: early parts -------------------------------------------
 
-    def offer_part(self, room: int, start: int, block_ids: list[int]) -> None:
-        """Offer full-attention pages that are final before the prefill ends.
+    def offer_part(
+        self, room: int, start: int, block_ids: list[int], total: int | None = None
+    ) -> None:
+        """Offer full-attention pages that are final before the prefill ends;
+        ``total`` is how many the request will have.
 
         Pages gather until they make part_min_pages; each such run registers
         as its own native transfer once the decode has named the room, and the
@@ -740,6 +744,7 @@ class RaidenPoolTransfer:
             ):
                 return
             state = self.early.setdefault(room, dict(offered=0, pending=None, parts=[]))
+            state["total"] = total
             p_start, p_blocks = state["pending"] or (start, [])
             if p_start + len(p_blocks) != start:
                 raise ValueError(
@@ -759,6 +764,7 @@ class RaidenPoolTransfer:
 
     def _new_part(self, state: dict, start: int, blocks: list[int]) -> dict:
         part = dict(
+            total=state.get("total"),
             index=len(state["parts"]),
             start=start,
             full=blocks,
@@ -783,8 +789,13 @@ class RaidenPoolTransfer:
     # decode, so it can still be cut and renumbered. Every stage cuts the same
     # runs at the same cap -- the stages share one page layout and one consumer
     # -- so they announce the same parts, as the decode requires. The decode
-    # needs no change: the extra parts are ordinary early parts, which it
-    # pulls and awaits whether or not SGLANG_RAIDEN_PIPELINE_EARLY_PARTS is set.
+    # pulls and awaits the extra parts as it does early parts, whether or not
+    # SGLANG_RAIDEN_PIPELINE_EARLY_PARTS is set.
+    #
+    # A decode that holds the request's leading pages in its own prefix cache
+    # allocates only the rest and pairs its pages with the request's from the
+    # tail. Pages it holds are never registered: a part of them alone would
+    # name no destination page, and nothing would claim it.
 
     def _page_cap(self, room) -> int | None:
         """Full-attention pages one native transfer of the room may carry;
@@ -805,41 +816,59 @@ class RaidenPoolTransfer:
             self.max_span_repeats,
         )
 
+    def _held(self, room, total: int | None) -> int:
+        """Leading pages of the room's ``total`` its consumers already hold."""
+        if total is None:
+            return 0
+        metas = self.replies[room].values()
+        return held_pages(total, max(int(meta.get("full", total)) for meta in metas))
+
     def _cap_parts(self, room) -> None:
-        """Cut every early part not yet registered into parts of at most the
-        page cap. Registered parts keep their indices: parts register in
-        order, so they precede every part cut here."""
+        """Drop the pages the decode holds from every early part not yet
+        registered and cut the rest into parts of at most the page cap.
+        Registered parts keep their indices: parts register in order, so they
+        precede every part cut here."""
         state = self.early.get(room)
         cap = self._page_cap(room)
         if not state or cap is None:
             return
+        held = self._held(room, state.get("total"))
         parts, state["parts"] = state["parts"], []
         for part in parts:
-            if part["registered"] or len(part["full"]) <= cap:
-                part["index"] = len(state["parts"])
+            if part["registered"]:
                 state["parts"].append(part)
                 continue
-            for offset in range(0, len(part["full"]), cap):
+            drop = min(len(part["full"]), max(0, held - part["start"]))
+            start, blocks = part["start"] + drop, part["full"][drop:]
+            for offset in range(0, len(blocks), cap):
                 piece = self._new_part(
-                    state, part["start"] + offset, part["full"][offset : offset + cap]
+                    state, start + offset, blocks[offset : offset + cap]
                 )
                 piece["expires"] = part["expires"]
 
     def _cap_closing(self, room, item: dict, blocks: list[int]) -> int:
         """Before a closing or stage-group transfer of the full-attention
-        pages ``blocks``, from ``item["start"]``, registers: move the leading
-        pages past the page cap into parts of their own and return how many
-        left. The last run stays, so the transfer keeps the full-attention
-        page the decode's completion is keyed on, the window and the
-        first-token metadata. The pages are final or, closed early, fenced
-        like the closing share itself: the decode pulls a part only once every
-        stage has announced it, which each does with its closing share."""
+        pages ``blocks``, from ``item["start"]``, registers: drop the leading
+        pages the decode holds, move those past the page cap into parts of
+        their own and return how many left. The last run stays, so the
+        transfer keeps the full-attention page the decode's completion is
+        keyed on, the window and the first-token metadata. The pages are final
+        or, closed early, fenced like the closing share itself: the decode
+        pulls a part only once every stage has announced it, which each does
+        with its closing share."""
         cap = self._page_cap(room)
         state = self.early.get(room)
+        total = item["start"] + len(blocks)
+        drop = 0
+        if cap is not None and blocks:
+            drop = min(len(blocks) - 1, max(0, self._held(room, total) - item["start"]))
+            item["start"] += drop
+            blocks = blocks[drop:]
         lead = (len(blocks) - 1) // cap * cap if cap and len(blocks) > cap else 0
         if lead:
             if state is None:
                 state = self.early[room] = dict(offered=0, pending=None, parts=[])
+            state["total"] = total
             for offset in range(0, lead, cap):
                 self._new_part(
                     state,
@@ -853,7 +882,7 @@ class RaidenPoolTransfer:
             item["parts"] = len(state["parts"])
             for part in state["parts"]:
                 self._reply_part(room, part)
-        return lead
+        return drop + lead
 
     def _dst_attn_tp(self, room) -> int:
         widths = {int(meta["attn_tp_size"]) for meta in self.replies[room].values()}
@@ -959,7 +988,10 @@ class RaidenPoolTransfer:
                 return
             part["registered"] = True
         payload = self._source_metadata(
-            part=part["index"], start=part["start"], full=len(part["full"])
+            part=part["index"],
+            start=part["start"],
+            full=len(part["full"]),
+            total=part["total"],
         )
         self._announce(room, part, payload, b"", "replied")
 
@@ -1317,7 +1349,12 @@ class RaidenPoolTransfer:
                 ),
             )
         endpoint = NetworkAddress(mgr.local_ip, mgr.rank_port).to_tcp()
-        consumer = dict(attn_tp_size=mgr.attn_tp_size, attn_tp_rank=mgr.attn_tp_rank)
+        # full: the stages register only the pages this decode does not hold.
+        consumer = dict(
+            attn_tp_size=mgr.attn_tp_size,
+            attn_tp_rank=mgr.attn_tp_rank,
+            full=len(full),
+        )
         offload = getattr(mgr, "dram_offload_channel", None)
         if offload is not None:
             # The KV offload to decode DRAM names the stored prefix it offers.
@@ -1522,6 +1559,7 @@ class RaidenPoolTransfer:
             start=start,
             count=source_full,
             source_swa_count=source_side,
+            held=self._held_locally(request, start + source_full),
         )
         twin = pool_side_engine.twin_destination(self, request, count=source_side)
         if twin is not None and not (
@@ -1601,12 +1639,15 @@ class RaidenPoolTransfer:
                 continue
             sources = [part["sources"][rank] for rank in sorted(request.ranks)]
             addresses = {source["controller"] for source in sources}
-            geometries = {(source["start"], source["full"]) for source in sources}
+            geometries = {
+                (source["start"], source["full"], source.get("total"))
+                for source in sources
+            }
             if len(addresses) != 1 or len(geometries) != 1:
                 raise ValueError(
                     "Raiden pipeline sources disagree on an early part's pages"
                 )
-            start, count = geometries.pop()
+            start, count, total = geometries.pop()
             if not self._admit(room, request, ("p", index)):
                 return False
             if mgr.attn_tp_rank != 0:
@@ -1624,9 +1665,16 @@ class RaidenPoolTransfer:
                     start=start,
                     count=count,
                     source_swa_count=None,
+                    held=self._held_locally(request, total),
                 ),
             )
         return True
+
+    @staticmethod
+    def _held_locally(request, total: int | None) -> int:
+        """Leading pages of the request's ``total`` this decode already holds;
+        a producer that does not say the total pairs from the first page."""
+        return 0 if total is None else held_pages(total, len(request.full))
 
     def _coordinate(self, address: str, **kwargs):
         """coordinate_transfer on this worker thread's own client."""
@@ -1676,6 +1724,7 @@ class RaidenPoolTransfer:
                 count=count,
                 source_swa_count=side_count,
                 only_tags=group_tags,
+                held=self._held_locally(request, start + count),
             )
             twin = pool_side_engine.twin_destination(
                 self, request, count=side_count, only_tags=group_tags
@@ -1976,8 +2025,7 @@ class RaidenPoolTransfer:
                 self.done_send.add(room)
         for room in (self.done_send | self.failed) - self.retired:
             if room in self.sent:
-                self.client.complete_request_blocks(str(room), room, self.unit)
-                pool_side_engine.complete_twin(self, str(room))
+                self._retire_closing(room, self.sent[room])
             self.retired.add(room)
         for room, item in self.sent.items():
             self._try_release(room)
@@ -1992,6 +2040,24 @@ class RaidenPoolTransfer:
                     else:
                         self.failed.add(room)
                     self.retired.add(room)
+
+    def _retire_closing(self, room, item: dict) -> None:
+        """Settle the closing registration of a room that landed or failed. A
+        room can fail with its closing registration unclaimed -- one of its
+        parts failed or was cancelled first -- and tpu-sync completes a
+        registration only once claimed, so that one is cancelled. A native
+        error here fails the room, not the scheduler's poll."""
+        try:
+            if room not in self.done_send and pool_side_engine.cancel_unclaimed(
+                self, str(room), room, registered=item["registered"]
+            ):
+                return
+            self.client.complete_request_blocks(str(room), room, self.unit)
+            pool_side_engine.complete_twin(self, str(room))
+        except RuntimeError as error:
+            self._fail_room(
+                room, f"Raiden pipeline could not settle its registration: {error}"
+            )
 
     def _poll_receive(self, room, request) -> None:
         mgr = self.manager

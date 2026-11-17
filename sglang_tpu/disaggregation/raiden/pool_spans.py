@@ -339,6 +339,12 @@ def check_span_repeats(pool_spans: Sequence[Any], max_repeats: int) -> None:
             )
 
 
+def held_pages(total: int, local_pages: int) -> int:
+    """Leading pages of a request's ``total`` a decode that allocated
+    ``local_pages`` for it already holds (chunk_plan.chunk_pull_window)."""
+    return max(0, total - local_pages)
+
+
 def part_destination_blocks(
     pools: Sequence[dict],
     full: list[int],
@@ -348,10 +354,13 @@ def part_destination_blocks(
     count: int,
     source_swa_count: int | None,
     only_tags: set[str] | None = None,
+    held: int = 0,
 ) -> dict:
     """Destination pages of one transfer: full-attention pages [start, start +
     count) and, when source_swa_count is given, the window; only_tags limits
-    it to the layers of one stage group."""
+    it to the layers of one stage group. ``full`` pairs with the request's
+    pages from the tail: the decode already holds the first ``held`` of them
+    from its own prefix cache, so page ``i`` lands in ``full[i - held]``."""
     tags, blocks, counts, skips = [], [], [], []
     for pool in pools:
         if only_tags is not None and pool["tag"] not in only_tags:
@@ -362,7 +371,8 @@ def part_destination_blocks(
         if is_swa:
             local, remote_count = list(swa)[:source_swa_count], source_swa_count
         else:
-            local, remote_count = list(full)[start : start + count], count
+            local = list(full)[max(0, start - held) : max(0, start + count - held)]
+            remote_count = count
         if not local:
             continue
         tags.append(pool["tag"])

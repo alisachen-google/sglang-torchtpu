@@ -1324,5 +1324,133 @@ def test_plan_over_the_budget_fails_the_room_with_the_env_to_raise(world):
     assert "SGLANG_RAIDEN_PIPELINE_MAX_SPAN_REPEATS" in reason
 
 
+def check_pulls(world, dst_full, held):
+    """Every transfer the decode coordinated names the pages its sources
+    registered, pairs them with the decode's own from the tail, and skips
+    nothing: a stage registers no page the decode holds."""
+    full_tags = {pool["tag"] for pool in world.decode.pools if "swa" not in pool["tag"]}
+    for t in world.controller.transfers:
+        room, key = pl.parse_req_id(t["req_id"])
+        registered = world.controller.registered[t["req_id"]]
+        assert set(registered) == {s.rank for s in world.stages}
+        ((uuid, blocks),) = {(u, tuple(b)) for u, b, _ in registered.values()}
+        assert uuid == t["uuid"] == (room if key is None else pl.part_uuid(room, key))
+        for stage in world.stages:
+            spans = registered[stage.rank][2]
+            assert spans and all(list(e.block_ids) for e in spans)
+            fa = [e for e in spans if not e.tag.startswith("swa.")]
+            assert all(list(e.block_ids) == list(blocks) for e in fa)
+        item = world.stages[0].sent[ROOM] if key is None else None
+        part = None if key is None else world.stages[0].early[ROOM]["parts"][key]
+        start = item["start"] if key is None else part["start"]
+        assert start >= held and blocks
+        fa_tags = [tag for tag in t["transfer_pool_tags"] if tag in full_tags]
+        assert set(fa_tags) == full_tags
+        expected = dst_full[start - held : start - held + len(blocks)]
+        assert len(expected) == len(blocks)
+        ids = t["dst_device_block_ids"]
+        assert ids[: len(blocks) * len(fa_tags)] == expected * len(fa_tags)
+        assert t["dst_block_counts"][: len(fa_tags)] == [len(blocks)] * len(fa_tags)
+        assert not any(t["dst_skip_bytes"])
+
+
+@pytest.mark.parametrize("held", [0, 5])
+def test_prefix_offered_before_the_consumer_moves_in_three_runs(world, held):
+    """A cached prefix is offered whole before the decode asks; with a cap of
+    4 pages it moves in three runs. A decode that holds the first ``held``
+    pages allocates only the rest, and is sent only those."""
+    cap_pages(world, 4)
+    total = 12
+    dst_full = list(range(100, 100 + total - held))
+    for s in world.stages:
+        start = prefill_pages(s, list(range(10, 20)))
+        s.offer_part(ROOM, start, list(range(10, 20)), total)
+    world.decode.register_decode(ROOM, dst_full, [200], None, world.infos)
+    world.pump()
+    runs = {0: [(0, 0, 4), (1, 4, 4), (2, 8, 2)], 5: [(0, 5, 4), (1, 9, 1)]}[held]
+    for s in world.stages:
+        assert part_runs(s) == runs
+        prefill_pages(s, [20, 21], swa=[30])
+        assert s.finalize_send(ROOM, None)
+        assert (s.sent[ROOM]["start"], s.sent[ROOM]["full"]) == (10, [20, 21])
+    world.pump()
+    settle(world)
+    assert [t["req_id"] for t in world.controller.transfers] == [
+        *(f"{ROOM}.p{i}" for i in range(len(runs))),
+        str(ROOM),
+    ]
+    check_pulls(world, dst_full, held)
+    assert str(ROOM) in world.decode.manager._completed_recv
+
+
+@pytest.mark.parametrize("local,parts", [(3, 0), (6, 1), (12, 2)])
+def test_closing_split_sends_only_the_pages_the_decode_lacks(world, local, parts):
+    """A return request: the decode holds the cached prefix and allocates the
+    last ``local`` of 11 pages. Only those register, so a part never names
+    pages the decode has no destination for."""
+    cap_pages(world, 4)
+    for s in world.stages:
+        s.early_parts = False
+    dst_full = list(range(100, 100 + local))
+    world.decode.register_decode(ROOM, dst_full, [200], None, world.infos)
+    world.pump()
+    for s in world.stages:
+        prefill_pages(s, list(range(10, 21)), swa=[30])
+        assert s.finalize_send(ROOM, None)
+        assert len(s.early.get(ROOM, {}).get("parts", [])) == parts
+    world.pump()
+    settle(world)
+    assert len(world.controller.transfers) == parts + 1
+    check_pulls(world, dst_full, max(0, 11 - local))
+    assert str(ROOM) in world.decode.manager._completed_recv
+
+
+def split_room(world):
+    cap_pages(world, 4)
+    for s in world.stages:
+        s.early_parts = False
+    world.decode.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
+    world.pump()
+    for s in world.stages:
+        prefill_pages(s, list(range(10, 21)), swa=[30])
+        assert s.finalize_send(ROOM, None)
+    world.pump()
+
+
+def test_failed_room_cancels_its_unclaimed_closing_registration(world):
+    """tpu-sync completes a registration only once claimed: a room that fails
+    through a part while its closing transfer is unclaimed cancels it."""
+    split_room(world)
+    s = world.stages[0]
+    s.manager._aborted[ROOM] = time.time()
+    poll(s)
+    assert {str(ROOM), f"{ROOM}.p0", f"{ROOM}.p1"} <= set(world.controller.cancelled)
+    assert str(ROOM) not in world.controller.completed
+    assert str(ROOM) in s.manager._failed and not s.active(ROOM)
+
+
+def test_native_error_settling_a_room_fails_the_room_not_the_poll(world):
+    split_room(world)
+    assert world.decode.maybe_start_pull(ROOM)  # every transfer is claimed
+    s = world.stages[0]
+    calls = []
+
+    def refuse(req_id, uuid, unit):
+        calls.append(req_id)
+        raise RuntimeError("Only an empty producer registration may complete")
+
+    s.client.complete_request_blocks = refuse
+    s.engine.sent, s.engine.failed = [], [str(ROOM)]
+    poll(s)
+    assert calls == [str(ROOM)]
+    assert str(ROOM) in s.manager._failed
+    assert "could not settle" in s.manager.failure_records[ROOM]
+    poll(s)  # retired: not settled again
+    assert calls == [str(ROOM)]
+    other = world.stages[1]
+    poll(other)
+    assert str(ROOM) in other.manager._completed_send
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
