@@ -15,11 +15,14 @@ from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+import torch
+
 from sglang_tpu.disaggregation.decode_dram_offload import (
     decode_stage_branches,
     dram_offload_hooks,
     radix_host_ops,
     stage_pool_builder,
+    stage_prefill_ops,
 )
 from sglang_tpu.disaggregation.decode_dram_offload.stage_layout_store import (
     StagePoolLayout,
@@ -79,6 +82,7 @@ class _Stage:
         self.host = self.extension.push._ctx.host_pool
         self.swa_host = self.extension.push._ctx.swa_host_pool
         self.draft = self.extension.push._draft_pool
+        self.draft_swa = self.extension.push._draft_swa_pool
         self.delivered = 0
 
     @property
@@ -87,7 +91,28 @@ class _Stage:
 
 
 class _Pair:
-    def __init__(self, test, make_cache=None, page_size=1, draft=False):
+    def __init__(
+        self,
+        test,
+        make_cache=None,
+        page_size=1,
+        draft=False,
+        sidecars=None,
+        layout=_layout,
+        build_pool=lambda layout, pages, device: FakeHostTransfer(),
+    ):
+        """``sidecars``: cache -> (draft pool, draft window pool) of the stage
+        that owns the cache, with the opt-in on; ``layout`` and ``build_pool``
+        replace stage_pool_builder's functions of those names."""
+        if sidecars is not None:
+            patcher = patch.object(
+                dram_offload_hooks, "draft_sidecar_host_pools", sidecars
+            )
+            patcher.start()
+            test.addCleanup(patcher.stop)
+            allow = tpu_envs.SGLANG_PD_OFFLOAD_ALLOW_DRAFT.override(True)
+            allow.__enter__()
+            test.addCleanup(allow.__exit__, None, None, None)
         if draft:
             # Every stage runs draft layers: a sidecar pool that follows the
             # full-attention pool's page ids.
@@ -101,11 +126,13 @@ class _Pair:
             allow = tpu_envs.SGLANG_PD_OFFLOAD_ALLOW_DRAFT.override(True)
             allow.__enter__()
             test.addCleanup(allow.__exit__, None, None, None)
-        for target, value in (
-            ("stage_pool_layout", _layout),
-            ("build_stage_pool", lambda layout, pages, device: FakeHostTransfer()),
+        # stage_prefill_ops binds the layout function by name at import.
+        for owner, target, value in (
+            (stage_pool_builder, "stage_pool_layout", layout),
+            (stage_prefill_ops, "stage_pool_layout", layout),
+            (stage_pool_builder, "build_stage_pool", build_pool),
         ):
-            patcher = patch.object(stage_pool_builder, target, value)
+            patcher = patch.object(owner, target, value)
             patcher.start()
             test.addCleanup(patcher.stop)
         override = tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.override(True)
@@ -243,6 +270,8 @@ class _Pair:
                 stage.swa_host.transfer.complete(status)
             if stage.draft is not None:
                 stage.draft.transfer.complete(status)
+            if stage.draft_swa is not None:
+                stage.draft_swa.transfer.complete(status)
 
     def decode_transfers(self, status):
         for transfer in self.decode.extension.landing._pools._pools.values():
@@ -339,6 +368,73 @@ class TestPipelinePrefillAgainstTensorParallelDecode(CustomTestCase):
         self.assertEqual(
             [s.extension.workers.push.stats["started"] for s in pair.stages], [1, 1]
         )
+
+    def test_a_branch_is_walked_once_to_propose_it_and_never_once_pushed(self):
+        """A stage looks for a branch to push in every slot while its host
+        pool is full. Listing a long branch's tokens each time (a million for
+        an agentic prompt) would stall the pipeline: a candidate is hashed
+        once, and a leaf already pushed at its length costs no token walk."""
+        pair = _Pair(self)
+        with patch.object(
+            stage_prefill_ops, "path_tokens", wraps=stage_prefill_ops.path_tokens
+        ) as walked:
+            self._serve_and_push(pair)
+            # Per stage: the manifest of the proposal, cast over several
+            # slots, and the tokens the push sends.
+            self.assertEqual(walked.call_count, 2 * STAGES)
+            pair.decode_transfers("received")
+            pair.stage_transfers("sent")
+            pair.decode_step()
+            pair.ring_step(LAG + 2)
+            walked.reset_mock()
+            for stage in pair.stages:
+                self.assertTrue(stage.extension.push._under_host_pressure())
+            pair.ring_step(LAG + 3)
+            walked.assert_not_called()
+        self.assertEqual(
+            [s.extension.workers.push.stats["started"] for s in pair.stages], [1, 1]
+        )
+
+    def test_a_decode_without_the_switch_is_served_and_pushed_nothing(self):
+        """Its pipeline request names no offload: the stages record no peer
+        for the room, so no branch it served is ever routed to it."""
+        pair = _Pair(self)
+        for stage in pair.stages:
+            insert_tokens(stage.cache, stage.allocator, self.SESSION)
+        pair.request(1, self.SESSION)
+        with self.assertLogs(
+            "sglang_tpu.disaggregation.raiden.conn", level="WARNING"
+        ) as logs:
+            for stage in pair.stages:
+                stage.channel.on_pipeline_request(
+                    1, pair.decode.endpoint, dict(attn_tp_size=1, attn_tp_rank=0)
+                )
+        # Said once per stage, not once per request.
+        self.assertEqual(len(logs.output), STAGES)
+        self.assertIn("runs without SGLANG_ENABLE_PREFILL_KV_OFFLOAD", logs.output[0])
+        pair.ring_step(LAG + 2, ready={"rid-1"})
+        self.assertEqual(sorted(pair.popped), [(0, ["rid-1"]), (1, ["rid-1"])])
+        for stage in pair.stages:
+            stage.cache.evict(EvictParams(num_tokens=16))
+            stage.scheduler.waiting_queue.append("serving")
+            self.assertIsNone(stage.channel.stage_decode_peers(1))
+        pair.ring_step(2 * LAG + 4)
+        self.assertEqual(
+            [s.extension.workers.push.stats["started"] for s in pair.stages], [0, 0]
+        )
+
+    def test_the_free_room_at_which_pushes_start_can_be_set(self):
+        pair = _Pair(self)
+        push = pair.stages[0].extension.push
+        insert_tokens(pair.stages[0].cache, pair.stages[0].allocator, self.SESSION)
+        pair.stages[0].cache.evict(EvictParams(num_tokens=16))
+        self.assertEqual(pair.stages[0].host.available_size(), 16)
+        # The default: fewer than 65536 tokens free.
+        self.assertTrue(push._under_host_pressure())
+        with tpu_envs.SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS.override(16):
+            self.assertFalse(push._under_host_pressure())
+        with tpu_envs.SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS.override(17):
+            self.assertTrue(push._under_host_pressure())
 
     def test_a_recall_that_fails_on_one_stage_is_given_up_by_all(self):
         pair = _Pair(self)
@@ -616,6 +712,392 @@ class TestDraftSidecarTravelsWithTheBranch(CustomTestCase):
         ):
             pair = _Pair(self)
         self.assertIsNone(pair.stages[0].draft)
+
+
+class _BytePool(FakeHostTransfer):
+    """A host pool whose pages hold bytes: a settled read copies them from the
+    pool that registered the pages, so the page ids of a push and of a recall
+    are checked end to end. ``tensors`` are its page-major device tensors."""
+
+    by_address: dict = {}
+
+    def __init__(self, name, tensors=()):
+        super().__init__()
+        self.name = name
+        self.address = f"10.0.0.5:{9000 + len(_BytePool.by_address)}"
+        _BytePool.by_address[self.address] = self
+        self._device_tensors = [[t] for t in tensors]
+        self.layer_num = max(1, len(tensors))
+        self.generation = 0
+        self.blocks = {}
+        self._mgr = SimpleNamespace(read_block_bytes=self._read_block_bytes)
+
+    def host_control_address(self, local_ip):
+        return self.address
+
+    def _page(self, page):
+        fresh = f"{self.name}/{self.generation}/{page}".encode()
+        return self.blocks.setdefault(page, fresh)
+
+    def _read_block_bytes(self, layer, page):
+        return self._page(page) + bytes([layer])
+
+    def reuse_pages(self):
+        """The pool's pages were freed and written by something else."""
+        self.generation += 1
+        self.blocks.clear()
+
+    def complete(self, status):
+        if status == "received":
+            for req_id, read in self.reads.items():
+                if self.results.get(req_id) is not None:
+                    continue
+                source = _BytePool.by_address[read["remote_endpoint"]]
+                registered = [
+                    pages
+                    for uuid, pages in source.registrations.values()
+                    if uuid == read["uuid"]
+                ]
+                assert registered, f"{req_id} reads pages {source.name} never registered"
+                assert set(read["remote_block_ids"]) <= set(registered[0]), req_id
+                for remote, local in zip(
+                    read["remote_block_ids"], read["local_block_ids"], strict=True
+                ):
+                    self.blocks[local] = source._page(remote)
+        for req_id in self.results:
+            if self.results[req_id] is None:
+                self.results[req_id] = status
+
+
+def _fp8_sal_pages(heads, layers, page):
+    """Page-major device tensors of ``layers`` fp8 SEQ_ALONG_LANE layers of
+    ``heads`` KV heads (TpuSeqAlongLaneKVPool: [pages, heads * 2,
+    head_dim // packing, packing, page_size], head_dim 64, four fp8 per word)."""
+    return [
+        torch.zeros((1, heads * 2, 16, 4, page), dtype=torch.float8_e4m3fn)
+        for _ in range(layers)
+    ]
+
+
+_real_stage_pool_layout = stage_pool_builder.stage_pool_layout
+
+
+def _layout_of_real_tensors(host_pool, **kwargs):
+    """The engine's layout function for pools over real tensors; the decode's
+    own host pool (asked only for a default budget) keeps the stand-in."""
+    if isinstance(host_pool.transfer, _BytePool):
+        return _real_stage_pool_layout(host_pool, **kwargs)
+    return _layout(host_pool, **kwargs)
+
+
+class TestAgentxPagesAndWindowedDraft(CustomTestCase):
+    """The Muse Spark AgentX pairing: 256-token pages of fp8 SEQ_ALONG_LANE
+    KV, a 2048-token window, and a windowed DFLASH draft. Such a draft keeps
+    its KV in the target's SWA slots, so its host copy is the ``draft_swa``
+    sidecar, addressed by the window's host pages, and only the last stage
+    (which hosts the draft) has one; no stage has a ``draft`` sidecar."""
+
+    PAGE, WINDOW_PAGES, BRANCH_PAGES = 256, 8, 12
+    # A pipeline stage at attention TP 1 holds all 16 KV heads of its layers.
+    TARGET_PAGE = (32, 16, 4, 256)
+    DRAFT_PAGE = (8, 16, 4, 256)
+
+    # CacheInitParams of the stages' radix caches, beyond the hybrid pools.
+    CACHE_PARAMS: dict = {}
+
+    def _pair(self, *, verify=True, store_gb=1.0):
+        page, window = self.PAGE, self.WINDOW_PAGES * self.PAGE
+        _BytePool.by_address = {}
+        caches, self.built = [], []
+
+        def make_cache():
+            stage = len(caches)
+            cache, allocator = hybrid_cache(
+                window=window,
+                page=page,
+                host_capacity=64 * page,
+                swa_capacity=32 * page,
+                **self.CACHE_PARAMS,
+            )
+            host = radix_host_ops.anchor_host_pool(cache)
+            swa = radix_host_ops.swa_host_pool(cache)
+            host.transfer = _BytePool(f"s{stage}.full", _fp8_sal_pages(16, 3, page))
+            swa.transfer = _BytePool(f"s{stage}.swa", _fp8_sal_pages(16, 5, page))
+            caches.append(cache)
+            return cache, allocator
+
+        draft_window = SimpleNamespace(
+            transfer=_BytePool("s1.draft_swa", _fp8_sal_pages(4, 2, page))
+        )
+
+        def sidecars(cache):
+            last = len(caches) == STAGES and cache is caches[-1]
+            return (None, draft_window) if last else (None, None)
+
+        def build_pool(layout, pages, device):
+            pool = _BytePool(f"decode.{layout.stage}.{len(self.built)}")
+            self.built.append((layout, pages, pool))
+            return pool
+
+        overrides = [tpu_envs.SGLANG_PD_OFFLOAD_STAGE_STORE_GB.override(store_gb)]
+        if verify:
+            overrides.append(tpu_envs.SGLANG_PD_OFFLOAD_VERIFY_PAGES.override(True))
+        for override in overrides:
+            override.__enter__()
+            self.addCleanup(override.__exit__, None, None, None)
+        pair = _Pair(
+            self,
+            make_cache,
+            page_size=page,
+            sidecars=sidecars,
+            layout=_layout_of_real_tensors,
+            build_pool=build_pool,
+        )
+        self.assertEqual(
+            [(s.draft, s.draft_swa) for s in pair.stages],
+            [(None, None), (None, draft_window)],
+        )
+        return pair
+
+    def _push(self, pair):
+        """Every stage holds the branch and its window in host RAM and pushes
+        it; returns the branch's tokens."""
+        page = self.PAGE
+        session = list(range(self.BRANCH_PAGES * page))
+        for stage in pair.stages:
+            radix_host_ops.insert_host_prefix(
+                stage.cache,
+                RadixKey(array("q", session)),
+                stage.host.alloc(len(session)),
+                page,
+                swa_indices=stage.swa_host.alloc(self.WINDOW_PAGES * page),
+            )
+            stage.scheduler.waiting_queue.append("serving")
+        pair.request(1, session)
+        pair.decode_asks_for(1)
+        pair.ring_step(2 * LAG + 4, ready={"rid-1"})
+        pair.decode_step()
+        return session
+
+    def _store(self, pair):
+        session = self._push(pair)
+        pair.decode_transfers("received")
+        pair.stage_transfers("sent")
+        pair.decode_step()
+        pair.ring_step(LAG + 2)
+        for stage in pair.stages:
+            self.assertEqual(stage.extension.workers.push.stats["stored"], 1)
+            stage.cache.evict_host(len(session), FULL)
+            self.assertEqual((stage.host.used, stage.swa_host.used), (0, 0))
+            # Whatever lands in these pages next must have been read back.
+            for pool in (stage.host, stage.swa_host, stage.draft_swa):
+                if pool is not None:
+                    pool.transfer.reuse_pages()
+        return session
+
+    def _recall(self, pair, session):
+        tokens = session + list(range(5000, 5000 + self.PAGE))
+        pair.request(7, tokens)
+        pair.decode.extension.source.offer_stage_prefix(
+            room=7, tokens=tokens[: len(session)], scope=(None, None)
+        )
+        pair.decode_asks_for(7)
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+
+    def test_the_decode_keeps_each_stage_in_its_own_256_token_fp8_layout(self):
+        pair = self._pair()
+        self._push(pair)
+        landing = pair.decode.extension.landing
+        # Per stage a full pool and a window pool; the last stage's draft
+        # window too. No stage has a draft pool that follows the full pages.
+        self.assertEqual(
+            sorted(landing._pools._pools),
+            [
+                (0, False, False),
+                (0, True, False),
+                (1, False, False),
+                (1, True, False),
+                (1, True, True),
+            ],
+        )
+        full = ("float8_e4m3fn", self.TARGET_PAGE)
+        draft = ("float8_e4m3fn", self.DRAFT_PAGE)
+        page_bytes = 32 * 16 * 4 * 256
+        layouts = {
+            (layout.stage, layout.window, layout.tensors[0][1]): (layout, pages)
+            for layout, pages, _ in self.built
+        }
+        self.assertEqual(len(layouts), 5)
+        pages, windows = landing._pools.sizes
+        for stage in range(STAGES):
+            layout, count = layouts[(stage, False, self.TARGET_PAGE)]
+            self.assertEqual((layout.tensors, layout.page_bytes), ((full,) * 3, 3 * page_bytes))
+            self.assertEqual(count, pages)
+            layout, count = layouts[(stage, True, self.TARGET_PAGE)]
+            self.assertEqual((layout.tensors, layout.page_bytes), ((full,) * 5, 5 * page_bytes))
+            self.assertEqual(count, windows * self.WINDOW_PAGES)
+        layout, count = layouts[(1, True, self.DRAFT_PAGE)]
+        self.assertEqual((layout.tensors, layout.page_bytes), ((draft,) * 2, 2 * page_bytes // 4))
+        # A sidecar has the pages of the pool it follows.
+        self.assertEqual(count, windows * self.WINDOW_PAGES)
+        # The budget buys whole branches, and the last stage's rank pays for
+        # the draft window with its own.
+        branch_bytes = self.WINDOW_PAGES * (
+            2 * (5 * page_bytes) + 2 * page_bytes // 4
+        ) + 4 * self.WINDOW_PAGES * 2 * (3 * page_bytes)
+        self.assertEqual(windows, landing._pools._budget_bytes // branch_bytes)
+        self.assertEqual(pages, windows * 4 * self.WINDOW_PAGES)
+
+    def test_the_store_can_be_sized_for_branches_of_many_windows(self):
+        """By default a stored branch is taken to be four windows long, which
+        gives the window pools a fifth of the budget; agentic branches are
+        hundreds of windows long."""
+        with tpu_envs.SGLANG_PD_OFFLOAD_STAGE_PAGES_PER_WINDOW_PAGE.override(64):
+            pair = self._pair(store_gb=8.0)
+            self._push(pair)
+        pages, windows = pair.decode.extension.landing._pools.sizes
+        self.assertEqual(pages, windows * 64 * self.WINDOW_PAGES)
+        page_bytes = 32 * 16 * 4 * 256
+        window_bytes = self.WINDOW_PAGES * (2 * (5 * page_bytes) + 2 * page_bytes // 4)
+        branch_bytes = window_bytes + 64 * self.WINDOW_PAGES * 2 * (3 * page_bytes)
+        self.assertEqual(windows, 8 * 2**30 // branch_bytes)
+        self.assertGreater(windows, 0)
+        self.assertLess(window_bytes / branch_bytes, 0.03)
+
+    def test_the_real_placeholder_pool_is_built_in_that_layout(self):
+        """build_stage_pool hands the transfer manager one page of each tensor
+        of the stage, fp8 and SEQ_ALONG_LANE-shaped, and nothing else."""
+        host_pool = SimpleNamespace(
+            transfer=SimpleNamespace(
+                _device_tensors=[[t] for t in _fp8_sal_pages(16, 2, self.PAGE)]
+            )
+        )
+        layout = _real_stage_pool_layout(host_pool, stage=7, stages=8, window=True)
+        seen = {}
+
+        def transfer(pool, num_host_pages):
+            seen["buffers"], seen["pages"] = pool.page_buffers(), num_host_pages
+            return "pool"
+
+        with patch("sglang_tpu.raiden_transfer.RaidenKVTransfer", transfer):
+            self.assertEqual(
+                stage_pool_builder.build_stage_pool(layout, 4096, device="cpu"), "pool"
+            )
+        self.assertEqual(seen["pages"], 4096)
+        self.assertEqual(
+            [(t.dtype, tuple(t.shape)) for t in seen["buffers"]],
+            [(torch.float8_e4m3fn, (1, *self.TARGET_PAGE))] * 2,
+        )
+        # A 256-token page of one layer at 16 KV heads: 2048 bytes a token.
+        self.assertEqual(layout.page_bytes, 2 * 2048 * self.PAGE)
+
+    def test_the_draft_window_moves_with_the_window_and_every_page_verifies(self):
+        pair = self._pair()
+        self._push(pair)
+        landing = pair.decode.extension.landing
+        last = pair.stages[STAGES - 1]
+        registered = last.draft_swa.transfer.registrations
+        ((name, draft_window),) = registered.items()
+        self.assertTrue(name.endswith(":swa:draft"), name)
+        (window,) = last.swa_host.transfer.registrations.values()
+        # Same UUID and page ids as the window it belongs to.
+        self.assertEqual(draft_window, window)
+        self.assertEqual(len(window[1]), self.WINDOW_PAGES)
+        (read,) = landing._pools.transfer(1, swa=True, draft=True).reads.values()
+        (source,) = landing._pools.transfer(1, swa=True).reads.values()
+        self.assertEqual(read["remote_block_ids"], window[1])
+        self.assertEqual(read["local_block_ids"], source["local_block_ids"])
+        self.assertEqual(pair.stages[0].draft_swa, None)
+
+        session = self._store(pair)
+        self.assertEqual(
+            (landing.store.used_pages, landing.store.used_windows),
+            (self.BRANCH_PAGES, 1),
+        )
+        self._recall(pair, session)
+        self.assertEqual(
+            [sorted(s.extension.recall._pulls[7].read_ids) for s in pair.stages],
+            [["7#px", "7#pxs"], ["7#px", "7#pxs", "7#pxsd"]],
+        )
+        landed = last.swa_host.transfer.reads["7#pxs"]
+        draft_landed = last.draft_swa.transfer.reads["7#pxsd"]
+        # The draft window lands at the host page ids of the window's landing.
+        self.assertEqual(draft_landed["local_block_ids"], landed["local_block_ids"])
+        self.assertEqual(draft_landed["remote_block_ids"], landed["remote_block_ids"])
+        pair.stage_transfers("received")
+        pair.decode_transfers("sent")
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for stage in pair.stages:
+            self.assertEqual(
+                (stage.host.used, stage.swa_host.used),
+                (len(session), self.WINDOW_PAGES * self.PAGE),
+            )
+            self.assertEqual(stage.extension.workers.recall.stats["pulls"], 1)
+            self.assertEqual(
+                host_hit(stage.cache, session), self.BRANCH_PAGES * self.PAGE
+            )
+        self.assertIn((1, ["rid-7"]), pair.popped)
+        # Full pages and window on every stage, the draft window on the last.
+        moved = self.BRANCH_PAGES + self.WINDOW_PAGES
+        self.assertEqual(
+            [s.extension.recall._byte_check.stats for s in pair.stages],
+            [
+                dict(verified_pages=moved, mismatched_pages=0, unknown_pages=0),
+                dict(
+                    verified_pages=moved + self.WINDOW_PAGES,
+                    mismatched_pages=0,
+                    unknown_pages=0,
+                ),
+            ],
+        )
+
+    def test_the_byte_check_sees_a_draft_window_that_did_not_come_back(self):
+        pair = self._pair()
+        session = self._store(pair)
+        self._recall(pair, session)
+        pair.stage_transfers("received")
+        pair.decode_transfers("sent")
+        # The draft window's landing pages hold something else after the read.
+        pair.stages[STAGES - 1].draft_swa.transfer.reuse_pages()
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        stats = pair.stages[STAGES - 1].extension.recall._byte_check.stats
+        self.assertEqual(stats["mismatched_pages"], self.WINDOW_PAGES)
+        self.assertEqual(stats["verified_pages"], self.BRANCH_PAGES + self.WINDOW_PAGES)
+
+    def test_no_stage_resumes_when_the_decode_has_no_draft_window_to_return(self):
+        """A branch whose draft window the decode cannot serve is not recalled
+        by any stage: a prefix must not resume without its draft KV."""
+        pair = self._pair(verify=False)
+        session = self._store(pair)
+        pools = pair.decode.extension.landing._pools
+        del pools._pools[(1, True, True)]
+        self._recall(pair, session)
+        pair.stage_transfers("received")
+        pair.decode_transfers("sent")
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for stage in pair.stages:
+            self.assertEqual(host_hit(stage.cache, session), 0)
+            self.assertEqual((stage.host.used, stage.swa_host.used), (0, 0))
+            self.assertEqual(stage.extension.workers.recall.stats["pulls"], 0)
+        # The prefill computes the prompt.
+        self.assertIn((0, ["rid-7"]), pair.popped)
+        self.assertIn((1, ["rid-7"]), pair.popped)
+
+
+class TestAgentxPagesWithSessionRadixCaches(TestAgentxPagesAndWindowedDraft):
+    """The same pairing over radix caches built as the recipe builds them:
+    session coverage on (its partitioned eviction orders), session leaves at
+    the prompt end. No request here carries a session id, so what a session
+    protects is not exercised, only that pushes, host inserts of a recall and
+    host eviction run on such a tree."""
+
+    CACHE_PARAMS = dict(enable_session_radix_cache=True, session_leaf_at_prompt_end=True)
+
+    def test_the_stage_trees_are_session_trees(self):
+        pair = self._pair()
+        for stage in pair.stages:
+            self.assertTrue(stage.cache.tree_core.enable_session_radix_cache)
+            self.assertTrue(stage.cache.session_leaf_at_prompt_end)
 
 
 class TestPageByteCheck(CustomTestCase):
