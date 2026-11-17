@@ -368,6 +368,13 @@ class TpuEnvs:
     # finished chunks) as early transfers of at least PART_PAGES pages each.
     SGLANG_RAIDEN_PIPELINE_EARLY_PARTS = EnvBool(False)
     SGLANG_RAIDEN_PIPELINE_PART_PAGES = EnvInt(16)
+    # Pipeline prefill: span repeats one native transfer may plan per layer pool.
+    # tpu-sync rejects a plan past its repeat expansion bound ("Byte span plan
+    # exceeds the repeat expansion bound", observed between 240k and 1.1M
+    # repeats and taken to be 2^20); the default is half of that. A fused-layout
+    # page costs page_size repeats per decode attention-TP rank, so a longer
+    # request moves as several transfers of at most this many repeats each.
+    SGLANG_RAIDEN_PIPELINE_MAX_SPAN_REPEATS = EnvInt(524288)
     # Pipeline prefill: each group of STAGE_GROUP consecutive stages moves its
     # layers once its forwards of the final chunk complete, before sampling.
     SGLANG_RAIDEN_PIPELINE_STAGE_PARTS = EnvBool(False)

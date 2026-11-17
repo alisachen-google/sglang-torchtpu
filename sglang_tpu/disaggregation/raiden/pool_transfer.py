@@ -31,8 +31,10 @@ from sglang_tpu.disaggregation.raiden.pool_spans import (
     _HEAD_MAJOR_KV_RANK,
     _kv_rank,
     _new_transfer_state,
+    check_span_repeats,
     group_ranks,
     is_swa_pool,
+    max_transfer_pages,
     parse_req_id,
     part_destination_blocks,
     part_req_id,
@@ -450,6 +452,9 @@ class RaidenPoolTransfer:
         """Early-part and stage-group configuration and state, both off by default."""
         self.early_parts = envs.SGLANG_RAIDEN_PIPELINE_EARLY_PARTS.get()
         self.part_min_pages = max(1, envs.SGLANG_RAIDEN_PIPELINE_PART_PAGES.get())
+        self.max_span_repeats = max(
+            1, envs.SGLANG_RAIDEN_PIPELINE_MAX_SPAN_REPEATS.get()
+        )
         self.stage_parts = (
             envs.SGLANG_RAIDEN_PIPELINE_STAGE_PARTS.get() and self.producer
         )
@@ -719,7 +724,8 @@ class RaidenPoolTransfer:
         Pages gather until they make part_min_pages; each such run registers
         as its own native transfer once the decode has named the room, and the
         decode pulls it while the pipeline keeps computing. Pages still
-        gathering when the prefill ends ride the closing transfer.
+        gathering when the prefill ends ride the closing transfer. A run longer
+        than the room's page cap moves as several parts (_cap_parts).
         """
         if not self.early_parts or not block_ids:
             return
@@ -744,18 +750,110 @@ class RaidenPoolTransfer:
                 state["pending"] = (p_start, p_blocks)
                 return
             state["pending"] = None
-            part = dict(
-                index=len(state["parts"]),
-                start=p_start,
-                full=p_blocks,
-                registered=False,
-                replied=set(),
-                done=False,
-                expires=time.monotonic() + mgr._timeout_s,
-            )
-            state["parts"].append(part)
+            first = len(state["parts"])
+            self._new_part(state, p_start, p_blocks)
             state["offered"] = p_start + len(p_blocks)
-            self._reply_part(room, part)
+            self._cap_parts(room)
+            for part in state["parts"][first:]:
+                self._reply_part(room, part)
+
+    def _new_part(self, state: dict, start: int, blocks: list[int]) -> dict:
+        part = dict(
+            index=len(state["parts"]),
+            start=start,
+            full=blocks,
+            registered=False,
+            replied=set(),
+            done=False,
+            expires=time.monotonic() + self.manager._timeout_s,
+        )
+        state["parts"].append(part)
+        return part
+
+    # ----- producer: page cap of one native transfer -----------------------
+    #
+    # tpu-sync bounds the span repeats of one transfer's plan, and a fused page
+    # sliced for a tensor-parallel decode costs page_size repeats per rank, so
+    # a long request has to move as several native transfers
+    # (SGLANG_RAIDEN_PIPELINE_MAX_SPAN_REPEATS). The cap depends on the
+    # consumer's attention TP, which a stage learns from the first
+    # PIPELINE_REQ, so the split is made where the registration is: when that
+    # request arrives for pages already offered or closed, and at the offer or
+    # the close after it. Until a part registers nothing has named it to the
+    # decode, so it can still be cut and renumbered. Every stage cuts the same
+    # runs at the same cap -- the stages share one page layout and one consumer
+    # -- so they announce the same parts, as the decode requires. The decode
+    # needs no change: the extra parts are ordinary early parts, which it
+    # pulls and awaits whether or not SGLANG_RAIDEN_PIPELINE_EARLY_PARTS is set.
+
+    def _page_cap(self, room) -> int | None:
+        """Full-attention pages one native transfer of the room may carry;
+        None until a consumer has named its attention TP."""
+        if not self.replies.get(room):
+            return None
+        try:
+            dst_attn_tp = self._dst_attn_tp(room)
+        except ValueError:
+            return None  # the registration fails the room with the reason
+        return max_transfer_pages(
+            [
+                tensor
+                for pool, tensor in zip(self.pools, self.tensors)
+                if not is_swa_pool(pool["tag"])
+            ],
+            dst_attn_tp,
+            self.max_span_repeats,
+        )
+
+    def _cap_parts(self, room) -> None:
+        """Cut every early part not yet registered into parts of at most the
+        page cap. Registered parts keep their indices: parts register in
+        order, so they precede every part cut here."""
+        state = self.early.get(room)
+        cap = self._page_cap(room)
+        if not state or cap is None:
+            return
+        parts, state["parts"] = state["parts"], []
+        for part in parts:
+            if part["registered"] or len(part["full"]) <= cap:
+                part["index"] = len(state["parts"])
+                state["parts"].append(part)
+                continue
+            for offset in range(0, len(part["full"]), cap):
+                piece = self._new_part(
+                    state, part["start"] + offset, part["full"][offset : offset + cap]
+                )
+                piece["expires"] = part["expires"]
+
+    def _cap_closing(self, room, item: dict, blocks: list[int]) -> int:
+        """Before a closing or stage-group transfer of the full-attention
+        pages ``blocks``, from ``item["start"]``, registers: move the leading
+        pages past the page cap into parts of their own and return how many
+        left. The last run stays, so the transfer keeps the full-attention
+        page the decode's completion is keyed on, the window and the
+        first-token metadata. The pages are final or, closed early, fenced
+        like the closing share itself: the decode pulls a part only once every
+        stage has announced it, which each does with its closing share."""
+        cap = self._page_cap(room)
+        state = self.early.get(room)
+        lead = (len(blocks) - 1) // cap * cap if cap and len(blocks) > cap else 0
+        if lead:
+            if state is None:
+                state = self.early[room] = dict(offered=0, pending=None, parts=[])
+            for offset in range(0, lead, cap):
+                self._new_part(
+                    state,
+                    item["start"] + offset,
+                    blocks[offset : offset + cap],
+                )
+            item["start"] += lead
+            state["offered"] = item["start"]
+        if state:
+            # _cap_parts may have cut parts since the transfer counted them.
+            item["parts"] = len(state["parts"])
+            for part in state["parts"]:
+                self._reply_part(room, part)
+        return lead
 
     def _dst_attn_tp(self, room) -> int:
         widths = {int(meta["attn_tp_size"]) for meta in self.replies[room].values()}
@@ -791,6 +889,7 @@ class RaidenPoolTransfer:
                 draft_swa_total_kv_heads=self.draft_swa_kv_heads,
                 with_swa=with_side,
             )
+            check_span_repeats(spans, self.max_span_repeats)
             self.client.register_request_blocks(
                 req_id=req_id,
                 uuid=uuid,
@@ -945,6 +1044,9 @@ class RaidenPoolTransfer:
         mgr = self.manager
         group = stage_group(mgr.pp_rank, self.stage_group_size)
         if not entry["registered"]:
+            self._cap_closing(room, entry, entry["full"][entry["start"] :])
+            if room in self.failed:
+                return
             full = entry["full"][entry["start"] :]
             if not self._register_blocks(
                 room,
@@ -1166,6 +1268,11 @@ class RaidenPoolTransfer:
         if item is None or not self.replies.get(room) or room in self.failed:
             return
         if not item["registered"]:
+            lead = self._cap_closing(room, item, item["full"])
+            item["full"] = item["full"][lead:]
+            if room in self.failed:
+                self.retired.add(room)
+                return
             if not self._register_blocks(
                 room,
                 req_id=str(room),
@@ -1320,6 +1427,7 @@ class RaidenPoolTransfer:
             # bootstrap until its recall settles.
             offload.on_pipeline_request(room, msg[2].decode(), json.loads(msg[3]))
         self.replies.setdefault(room, {})[msg[2].decode()] = json.loads(msg[3])
+        self._cap_parts(room)
         for part in self.early.get(room, {}).get("parts", []):
             self._reply_part(room, part)
         if room in self.stage:

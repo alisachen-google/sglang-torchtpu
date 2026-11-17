@@ -304,6 +304,41 @@ def part_spans(
     )
 
 
+def page_span_repeats(tensor: Any, dst_attn_tp: int) -> int:
+    """Span repeats part_spans plans for one page of ``tensor``'s pool: a
+    fused page is a strided span of one repeat per token for each destination
+    rank, any other page one contiguous span per rank."""
+    if dst_attn_tp == 1:
+        return 1
+    if _kv_rank(tensor) == _FUSED_KV_RANK:
+        return dst_attn_tp * int(tensor.shape[1])
+    return dst_attn_tp
+
+
+def max_transfer_pages(
+    tensors: Sequence[Any], dst_attn_tp: int, max_repeats: int
+) -> int:
+    """Pages one native transfer may carry so that no pool's span plan takes
+    more than ``max_repeats`` repeats; the costliest pool decides."""
+    per_page = max(page_span_repeats(tensor, dst_attn_tp) for tensor in tensors)
+    return max(1, max_repeats // per_page)
+
+
+def check_span_repeats(pool_spans: Sequence[Any], max_repeats: int) -> None:
+    """Refuse a span plan tpu-sync would reject for its repeat count."""
+    for pool in pool_spans:
+        repeats = sum(span.count for span in pool.spans)
+        if repeats > max_repeats:
+            kind = "sliding-window" if is_swa_pool(pool.tag) else "full-attention"
+            raise ValueError(
+                f"the span plan of {len(pool.block_ids)} {kind} pages of pool "
+                f"{pool.tag} takes {repeats} repeats, over the budget of "
+                f"{max_repeats} per pool and transfer; raise "
+                "SGLANG_RAIDEN_PIPELINE_MAX_SPAN_REPEATS if tpu-sync's repeat "
+                "expansion bound allows it"
+            )
+
+
 def part_destination_blocks(
     pools: Sequence[dict],
     full: list[int],
