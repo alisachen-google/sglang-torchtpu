@@ -117,6 +117,42 @@ class TestPlacementAndSizing(unittest.TestCase):
             self.assertNotEqual(a.fingerprint(), other.fingerprint())
 
 
+class TestPageDigests(unittest.TestCase):
+    """A page is named by its tokens and everything before them. The digests
+    are computed from the tokens packed once (a decode hashes every prompt on
+    every rank); they are the ones packing page by page gives."""
+
+    @staticmethod
+    def _reference(scope, tokens, page_size):
+        import hashlib
+        import struct
+
+        digest = store_module._root_digest(scope)
+        out = []
+        for start in range(0, len(tokens) - page_size + 1, page_size):
+            packed = struct.pack(f"<{page_size}q", *tokens[start : start + page_size])
+            digest = hashlib.blake2b(digest + packed, digest_size=16).digest()
+            out.append(digest)
+        return out
+
+    def test_digests_are_those_of_pages_packed_one_by_one(self):
+        from array import array
+
+        rng = random.Random(7)
+        # 256-token pages; negative and 64-bit ids; a trailing partial page.
+        tokens = [rng.randrange(-(2**63), 2**63) for _ in range(5 * 256 + 100)]
+        scope = ("extra", None)
+        expected = self._reference(scope, tokens, 256)
+        self.assertEqual(len(expected), 5)
+        for given in (tokens, tuple(tokens), array("q", tokens)):
+            with self.subTest(type=type(given).__name__):
+                self.assertEqual(store_module._page_digests(scope, given, 256), expected)
+        self.assertEqual(store_module._page_digests(scope, tokens[:255], 256), [])
+        self.assertNotEqual(
+            store_module._page_digests(("other", None), tokens, 256), expected
+        )
+
+
 class TestLandingAndRecall(unittest.TestCase):
     def test_a_landed_branch_is_offered_only_once_committed(self):
         store = StageLayoutStore(page_size=PAGE, pages=8)

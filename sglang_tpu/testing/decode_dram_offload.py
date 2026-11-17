@@ -262,12 +262,21 @@ def full_cache(*, kv_size=64, host_capacity=64):
 HYBRID_PAGE = 64
 
 
-def hybrid_cache(*, window=128):
+def hybrid_cache(
+    *,
+    window=128,
+    page=HYBRID_PAGE,
+    host_capacity=4096,
+    swa_capacity=1024,
+    **cache_params,
+):
     """A real paged FULL+SWA tree with a host pool for each; only the device
-    allocator and the transfers are doubles. Pages hold HYBRID_PAGE tokens."""
+    allocator and the transfers are doubles. Pages hold ``page`` tokens and
+    the host pools ``host_capacity`` and ``swa_capacity`` tokens;
+    ``cache_params`` are further CacheInitParams fields."""
     allocator = MagicMock(spec=SWATokenToKVPoolAllocator)
     allocator.device = torch.device("cpu")
-    allocator.page_size = HYBRID_PAGE
+    allocator.page_size = page
     allocator._swa_req_ring = False
     allocator.translate_loc_from_full_to_swa.side_effect = lambda indices: indices
     cache = UnifiedRadixCache(
@@ -275,15 +284,16 @@ def hybrid_cache(*, window=128):
             disable=False,
             req_to_token_pool=MagicMock(spec=ReqToTokenPool),
             token_to_kv_pool_allocator=allocator,
-            page_size=HYBRID_PAGE,
+            page_size=page,
             sliding_window_size=window,
             tree_components=(FULL, ComponentType.SWA),
             tree_core_backend="python",
+            **cache_params,
         )
     )
-    controller = FakeRaidenController(host_capacity=4096)
-    controller.host.page_size = HYBRID_PAGE
-    swa = FakeHostPool(1024, page_size=HYBRID_PAGE)
+    controller = FakeRaidenController(host_capacity=host_capacity)
+    controller.host.page_size = page
+    swa = FakeHostPool(swa_capacity, page_size=page)
     cache.cache_controller = controller
     # As on an engine without a storage backend, nothing drains the L3 release
     # queue: a page handed to it would never return to its pool.
