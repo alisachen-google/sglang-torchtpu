@@ -455,6 +455,7 @@ def _pop_bootstrapped_on_a_stage(
     _log_nonzero(
         {
             **extension.workers.counters(),
+            **{f"push_{k}": v for k, v in extension.push.stats.items()},
             # Why a recall was given up before any read: no host room.
             **{f"recall_{k}": v for k, v in extension.recall.stats.items()},
             **(

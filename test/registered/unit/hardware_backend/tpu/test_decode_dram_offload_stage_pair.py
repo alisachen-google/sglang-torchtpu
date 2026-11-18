@@ -34,6 +34,7 @@ from sglang_tpu.testing.decode_dram_offload import (
     FakeHostTransfer,
     decode_manager,
     full_cache,
+    device_hit,
     host_hit,
     hybrid_cache,
     insert_tokens,
@@ -321,6 +322,87 @@ class TestPipelinePrefillAgainstTensorParallelDecode(CustomTestCase):
         self.assertEqual(
             [s.extension.workers.push.stats["started"] for s in pair.stages], [0, 0]
         )
+
+    def _serve_on_the_device_then_idle(self, pair):
+        for stage in pair.stages:
+            insert_tokens(stage.cache, stage.allocator, self.SESSION)
+        pair.request(1, self.SESSION)
+        pair.decode_asks_for(1)
+        pair.ring_step(LAG + 2, ready={"rid-1"})
+        for stage in pair.stages:
+            stage.scheduler.disagg_prefill_bootstrap_queue.queue.clear()
+            self.assertEqual(host_hit(stage.cache, self.SESSION), 0)
+        pair.ring_step(LAG + 2)
+        pair.decode_step()
+
+    def test_an_idle_engine_stages_a_device_session_and_pushes_it(self):
+        """A session that is only on the device reaches host RAM when the
+        load comes back, and is evicted from there before a push can begin
+        (seen: within 0.2 s). Opt-in, an idle engine copies it to host RAM
+        and pushes it."""
+        name = "SGLANG_PD_OFFLOAD_STAGE_IDLE_DEVICE_SESSIONS"
+        with patch.dict("os.environ", {name: "1"}):
+            pair = _Pair(self)
+        self._serve_on_the_device_then_idle(pair)
+        for stage in pair.stages:
+            self.assertEqual(stage.extension.push.stats["staged"], 1)
+            self.assertEqual(stage.extension.workers.push.stats["started"], 1)
+            # Copied, and still on the device.
+            self.assertEqual(len(stage.host.transfer.registrations), 1)
+            self.assertEqual(device_hit(stage.cache, self.SESSION), 16)
+        pair.decode_transfers("received")
+        pair.stage_transfers("sent")
+        pair.decode_step()
+        self.assertEqual(pair.decode.extension.landing.store.used_pages, 16)
+        pair.ring_step(2 * (LAG + 2))
+        for stage in pair.stages:
+            self.assertEqual(stage.extension.workers.push.stats["stored"], 1)
+            self.assertEqual(stage.extension.push.stats["staged"], 1)
+        self.assertEqual(pair.holds(), ([False, False], False))
+        # Host eviction takes the copies; the session stays on the device.
+        for stage in pair.stages:
+            self.assertEqual(stage.cache.evict_host(16, FULL), 16)
+            self.assertEqual(device_hit(stage.cache, self.SESSION), 16)
+            stage.cache.evict(EvictParams(num_tokens=16))
+            self.assertEqual(host_hit(stage.cache, self.SESSION), 16)
+
+    def test_a_session_host_ram_has_no_room_for_is_not_staged_again(self):
+        name = "SGLANG_PD_OFFLOAD_STAGE_IDLE_DEVICE_SESSIONS"
+        with patch.dict("os.environ", {name: "1"}):
+            pair = _Pair(self)
+        for stage in pair.stages:
+            stage.cache.backup_node_for_write_back = MagicMock(return_value=False)
+        self._serve_on_the_device_then_idle(pair)
+        pair.ring_step(3 * (LAG + 2))
+        for stage in pair.stages:
+            self.assertEqual(stage.extension.push.stats["staging_failed"], 1)
+            self.assertEqual(stage.extension.workers.push.stats["started"], 1)
+            self.assertEqual(stage.extension.workers.push.stats["declined"], 1)
+            self.assertEqual(stage.host.transfer.registrations, {})
+        self.assertEqual(pair.holds(), ([False, False], False))
+
+    def test_a_device_session_stays_where_it_is_by_default(self):
+        pair = _Pair(self)
+        self._serve_on_the_device_then_idle(pair)
+        for stage in pair.stages:
+            self.assertEqual(stage.extension.push.stats["staged"], 0)
+            self.assertEqual(stage.extension.workers.push.stats["started"], 0)
+            self.assertEqual(host_hit(stage.cache, self.SESSION), 0)
+
+    def test_a_serving_engine_stages_nothing(self):
+        name = "SGLANG_PD_OFFLOAD_STAGE_IDLE_DEVICE_SESSIONS"
+        with patch.dict("os.environ", {name: "1"}):
+            pair = _Pair(self)
+        for stage in pair.stages:
+            insert_tokens(stage.cache, stage.allocator, self.SESSION)
+        for stage in pair.stages:
+            stage.scheduler.waiting_queue.append("serving")
+        pair.request(1, self.SESSION)
+        pair.decode_asks_for(1)
+        pair.ring_step(LAG + 2, ready={"rid-1"})
+        pair.ring_step(LAG + 2)
+        for stage in pair.stages:
+            self.assertEqual(stage.extension.workers.push.stats["started"], 0)
 
     def test_a_cold_branch_is_pushed_stage_by_stage_and_recalled(self):
         pair = _Pair(self)

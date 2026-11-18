@@ -177,6 +177,8 @@ class _Candidate(msgspec.Struct):
     fork_peers: Any = None
     # The pages after which the windows inside the branch end, as proposed.
     window_ends: Tuple[int, ...] = ()
+    # The branch is on the device: its push first copies it to host RAM.
+    staged: bool = False
 
 
 class _PushState(msgspec.Struct):
@@ -247,6 +249,8 @@ class StagePushOps:
         # The decodes this stage told its pool layouts.
         self._announced: set = set()
         self._push_while_idle = tpu_envs.SGLANG_PD_OFFLOAD_PUSH_WHILE_IDLE.get()
+        self._stage_idle = tpu_envs.SGLANG_PD_OFFLOAD_STAGE_IDLE_DEVICE_SESSIONS.get()
+        self.stats = dict.fromkeys(("staged", "staging_failed"), 0)
         self._max_pinned_tokens = int(
             tpu_envs.SGLANG_PD_OFFLOAD_PUSH_PIN_FRACTION.get() * ctx.host_pool.size
         )
@@ -562,6 +566,17 @@ class StagePushOps:
                     continue
                 picked.append((key, candidate))
             start = end
+        if (
+            self._stage_idle
+            and not picked
+            and not short_of_room
+            and not self._pushes
+            and not self._serving()
+        ):
+            # Nothing in host RAM is left to push and no request is served.
+            staged = self._device_candidate()
+            if staged is not None:
+                picked.append(staged)
         if traced:
             keys = {key for key, _ in picked}
             for key, candidate in picked:
@@ -572,6 +587,7 @@ class StagePushOps:
                         len=candidate.num_tokens,
                         key=key,
                         fork=candidate.fork_peers is not None,
+                        staged=candidate.staged,
                         host_free=self._ctx.host_pool.available_size(),
                     )
             self._traced_keys = keys
@@ -585,6 +601,76 @@ class StagePushOps:
                     "push", "proposing", "push_gate", state="proposing"
                 )
         return picked
+
+    def _on_device_or_host(self, node: Any) -> Optional[int]:
+        """The tokens of a leaf's path when every node of it has a device or
+        a settled host copy and the leaf's is on the device only, else None."""
+        full = node.component_data[ComponentType.FULL]
+        if full.value is None or full.host_value is not None:
+            return None
+        tokens = 0
+        for part in path_nodes(self._ctx.cache, node):
+            data = part.component_data[ComponentType.FULL]
+            if part.write_through_pending_id is not None:
+                return None
+            if data.value is None and data.host_value is None:
+                return None
+            tokens += len(part.key)
+        return tokens
+
+    def _device_candidate(self) -> Optional[Tuple[str, _Candidate]]:
+        """The coldest session that is only on the device, to copy to host
+        RAM and push; from the tree alone, the same on every stage."""
+        core = self._ctx.cache.tree_core
+        found = []
+        for node, (ranks, endpoints) in list(self._routes.items()):
+            try:
+                if core.node_by_id(node.id) is not node:
+                    continue
+            except KeyError:
+                self._routes.pop(node, None)
+                continue
+            if node.children or node in self._covered or len(endpoints) < ranks:
+                continue
+            tokens = self._on_device_or_host(node)
+            if tokens is None or self._pushed_len.get(node) == tokens:
+                continue
+            found.append((node.last_access_time, tokens, node))
+        if not found:
+            return None
+        stamp = min(entry[0] for entry in found)
+        # Leaves of one access time are ordered by content.
+        keyed = []
+        for _, tokens, node in (entry for entry in found if entry[0] == stamp):
+            key, sid = self._key_of(node, tokens)
+            keyed.append((key + ":s", _Candidate(node, tokens, sid, staged=True)))
+        return min(keyed, key=lambda entry: entry[0])
+
+    def _stage_to_host(self, node: Any) -> Optional[List[Any]]:
+        """Copy a device branch to host RAM, as a device eviction's write-back
+        would, keeping it on the device; the host locks of its path, or None
+        if host RAM had no room. A copy is locked as soon as it is made: host
+        eviction reclaims first the host copy of an unlocked node that is on
+        the device too, and the next node's copy would take this one's."""
+        cache = self._ctx.cache
+        path = path_nodes(cache, node)[::-1]
+        locks = []
+
+        def lock(part: Any) -> None:
+            locks.append((part.id, cache.inc_host_lock_ref(part.id).to_dec_params()))
+
+        waiting = []
+        for part in path:
+            if part.component_data[ComponentType.FULL].host_value is not None:
+                lock(part)
+            else:
+                waiting.append(part)
+        for part in waiting:
+            if not cache.backup_node_for_write_back(part.id):
+                unlock_host_path(cache, locks)
+                return None
+            lock(part)
+        return locks
 
     def has_room(
         self, candidate: _Candidate, beside: Sequence[_Candidate] = ()
@@ -628,6 +714,19 @@ class StagePushOps:
     def _why_not_pushable(self, candidate: _Candidate) -> str:
         """Empty when the candidate is the branch it was proposed as."""
         node = candidate.leaf
+        if candidate.staged:
+            try:
+                if self._ctx.cache.tree_core.node_by_id(node.id) is not node:
+                    return "leaf_evicted"
+            except KeyError:
+                return "leaf_evicted"
+            if node.children:
+                return "leaf_extended"
+            if self._on_device_or_host(node) != candidate.num_tokens:
+                return "left_the_device"
+            if self._pushed_len.get(node) == candidate.num_tokens:
+                return "already_pushed"
+            return ""
         live = is_live_host_backed_leaf(self._ctx.cache, node)
         if candidate.fork_peers is not None:
             # A fork has branches below it; one that lost them all is a leaf.
@@ -651,6 +750,25 @@ class StagePushOps:
 
     def begin(self, candidate: _Candidate, seq: int) -> bool:
         ctx, node = self._ctx, candidate.leaf
+        locks = None
+        if candidate.staged:
+            # Not again at this length, copied or not.
+            self._pushed_len[node] = candidate.num_tokens
+            locks = self._stage_to_host(node)
+            held = None if locks is None else self._pages_of(node)
+            if held is None:
+                self.stats["staging_failed"] += 1
+                self._pushes[seq] = _PushState(
+                    leaf=node,
+                    locks=locks or [],
+                    sent_at=time.monotonic(),
+                    read_ids=[],
+                    registered=False,
+                    sid=candidate.sid,
+                    why="no_host_room" if locks is None else "not_whole_in_host",
+                )
+                return False
+            self.stats["staged"] += 1
         path, pages, swa_pages = self._pages_of(node)
         # The windows that end inside the branch go first, then the one at
         # its end.
@@ -661,7 +779,7 @@ class StagePushOps:
         self._pushed_len[node] = len(path)
         push = _PushState(
             leaf=node,
-            locks=lock_host_path(ctx.cache, node),
+            locks=lock_host_path(ctx.cache, node) if locks is None else locks,
             sent_at=time.monotonic(),
             read_ids=[],
             registered=False,
