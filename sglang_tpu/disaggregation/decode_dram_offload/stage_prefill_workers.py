@@ -72,8 +72,10 @@ class StagePushCore:
     finish(seq, stored): unlock; ``stored`` is the same on every stage.
     """
 
-    def __init__(self, ops: Any) -> None:
+    def __init__(self, ops: Any, *, tracer: Any = None) -> None:
         self._ops = ops
+        # This stage's offload_trace.Tracer, or None.
+        self._tracer = tracer
         self._pushes: Dict[int, _Push] = {}
         self._proposed: OrderedDict[str, Any] = OrderedDict()
         self._begun = _Recent()
@@ -117,6 +119,16 @@ class StagePushCore:
                 or len(self._pushes) >= MAX_INFLIGHT
                 or not self._ops.still_pushable(leaf)
             ):
+                if self._tracer is not None and (
+                    leaf is None or len(self._pushes) >= MAX_INFLIGHT
+                ):
+                    self._tracer.emit(
+                        "push_stale",
+                        key=name[5:],
+                        reason=(
+                            "proposal_forgotten" if leaf is None else "max_inflight"
+                        ),
+                    )
                 self.stats["stale"] += 1
                 continue
             seq = self._next_seq
@@ -149,8 +161,11 @@ class StageRecallCore:
     resolve(room): the room may leave bootstrap.
     """
 
-    def __init__(self, ops: Any, *, max_inflight_pages: int) -> None:
+    def __init__(
+        self, ops: Any, *, max_inflight_pages: int, tracer: Any = None
+    ) -> None:
         self._ops = ops
+        self._tracer = tracer
         self._max_inflight_pages = max_inflight_pages
         self._recalls: Dict[int, _Recall] = {}
         self._done = _Recent()
@@ -189,13 +204,18 @@ class StageRecallCore:
                 self._decide_pull(room, recall, f"recall+{room}" in verdict.any_of)
             elif recall.phase == "pull" and f"recall!{room}" in verdict.all_of:
                 del self._recalls[room]
-                if f"recall-{room}" in verdict.any_of:
+                failed = f"recall-{room}" in verdict.any_of
+                if failed:
                     self.stats["failed"] += 1
                     self._ops.abandon(room)
                 else:
                     self.stats["pulls"] += 1
                     self.stats["pulled_pages"] += recall.pages
                     self._ops.commit(room)
+                if self._tracer is not None:
+                    self._tracer.emit(
+                        "recall_done", room=room, pages=recall.pages, pulled=not failed
+                    )
                 self._ops.resolve(room)
         for name in sorted(verdict.all_of):
             if not name.startswith("recall?") or not self._done.first_time(name):
@@ -210,13 +230,26 @@ class StageRecallCore:
 
     def _decide_pull(self, room: int, recall: _Recall, lacking: bool) -> None:
         if not lacking:
-            self.stats["held"] += 1
+            decision = "held"
         elif self._inflight_pages() + recall.pages > self._max_inflight_pages:
-            self.stats["over_budget"] += 1
+            decision = "over_budget"
         else:
+            decision = "pull"
+        if self._tracer is not None:
+            # held: every stage still has the prefix in its own tiers.
+            self._tracer.emit(
+                "recall_decision",
+                room=room,
+                pages=recall.pages,
+                decision=decision,
+                inflight_pages=self._inflight_pages(),
+                budget_pages=self._max_inflight_pages,
+            )
+        if decision == "pull":
             recall.phase = "pull"
             recall.failed_here = not self._ops.start(room, recall.pages)
             return
+        self.stats[decision] += 1
         del self._recalls[room]
         self._ops.resolve(room)
 

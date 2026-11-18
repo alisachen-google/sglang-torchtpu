@@ -26,7 +26,10 @@ import msgspec
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang_tpu.disaggregation.decode_dram_offload import prefill_dram_victim_pusher
+from sglang_tpu.disaggregation.decode_dram_offload import (
+    offload_trace,
+    prefill_dram_victim_pusher,
+)
 from sglang_tpu.disaggregation.decode_dram_offload.prefill_dram_victim_pusher import (
     victim_transfer_id,
 )
@@ -153,6 +156,8 @@ _READY_TIMEOUT_S = 30.0
 class _Candidate(msgspec.Struct):
     leaf: Any
     num_tokens: int
+    # With a trace: the session's name (offload_trace.sid).
+    sid: str = ""
 
 
 class _PushState(msgspec.Struct):
@@ -161,6 +166,11 @@ class _PushState(msgspec.Struct):
     sent_at: float
     read_ids: List[str]
     registered: bool
+    # With a trace: the session's name, and why this stage's share failed.
+    sid: str = ""
+    why: str = ""
+    # The path tokens the locks keep in host RAM (for the trace).
+    tokens: int = 0
 
 
 class StagePushOps:
@@ -211,6 +221,7 @@ class StagePushOps:
         self._routes = weakref.WeakKeyDictionary()
         self._pushed_len = weakref.WeakKeyDictionary()
         self._pushes: Dict[int, _PushState] = {}
+        self._tracer = ctx.tracer
 
     # ----- tracking, from the hooks ------------------------------------------------
 
@@ -221,11 +232,14 @@ class StagePushOps:
         peers = self._ctx.channel.stage_decode_peers(req.bootstrap_room)
         if peers is not None:
             req._pd_victim_decode_peer = peers
-        self.track_host_leaf(req, on_decode=recalled)
+        self.track_host_leaf(req, on_decode=recalled, bootstrap=True)
 
-    def track_host_leaf(self, req: Any, *, on_decode: bool = False) -> None:
+    def track_host_leaf(
+        self, req: Any, *, on_decode: bool = False, bootstrap: bool = False
+    ) -> None:
         peers = getattr(req, "_pd_victim_decode_peer", None)
         node_id = req.last_node
+        match = None
         if node_id is None:
             # Matching can split a node, so every stage matches, peers or not.
             key = RadixKey(
@@ -235,6 +249,10 @@ class StagePushOps:
             ).page_aligned(self._ctx.page_size)
             match = self._ctx.cache.match_prefix(MatchPrefixParams(key=key))
             node_id = match.best_match_node
+        if bootstrap and self._tracer is not None:
+            prefill_dram_victim_pusher.trace_bootstrap(
+                self._tracer, req, match, recalled=on_decode, peer=peers is not None
+            )
         node = leaf_of(self._ctx.cache, node_id)
         if node is not None and peers is not None:
             self._routes[node] = peers
@@ -280,10 +298,27 @@ class StagePushOps:
             return None
         return path, pages, swa_pages
 
+    def _gate(self, state: str, **fields: Any) -> None:
+        """Trace why this stage proposes no push, once per change."""
+        self._tracer.emit_on_change(
+            "push",
+            state,
+            "push_gate",
+            state=state,
+            host_free=self._ctx.host_pool.available_size(),
+            pushes_inflight=len(self._pushes),
+            **fields,
+        )
+
     def pick(self) -> Optional[Tuple[str, _Candidate]]:
+        traced = self._tracer is not None
         if self._namespace is None or not self._serving():
+            if traced:
+                self._gate("not_serving")
             return None
         if not self._under_host_pressure():
+            if traced:
+                self._gate("no_host_pressure")
             return None
         busy = {push.leaf for push in self._pushes.values()}
         coldest: List[Tuple[Any, List[int]]] = []
@@ -302,6 +337,8 @@ class StagePushOps:
                 coldest = []
             coldest.append((node, held[0]))
         if not coldest:
+            if traced:
+                self._gate("nothing_pushable", routes=len(self._routes))
             return None
         # The content names the branch across stages; hashed for the coldest
         # only, and it also orders leaves of one access time the same way.
@@ -316,14 +353,41 @@ class StagePushOps:
             ),
             key=lambda entry: entry[0],
         )
-        return f"{low:x}.{high:x}:{len(path)}", _Candidate(node, len(path))
+        candidate = _Candidate(node, len(path))
+        key = f"{low:x}.{high:x}:{len(path)}"
+        if traced:
+            candidate.sid = offload_trace.sid(path)
+            self._tracer.emit_on_change(
+                "push",
+                f"proposed:{key}",
+                "push_proposed",
+                sid=candidate.sid,
+                len=len(path),
+                key=key,
+                host_free=self._ctx.host_pool.available_size(),
+            )
+        return key, candidate
 
     def still_pushable(self, candidate: _Candidate) -> bool:
+        why = self._why_not_pushable(candidate)
+        if why and self._tracer is not None:
+            self._tracer.emit(
+                "push_stale", sid=candidate.sid, len=candidate.num_tokens, reason=why
+            )
+        return not why
+
+    def _why_not_pushable(self, candidate: _Candidate) -> str:
+        """Empty when the candidate is the branch it was proposed as."""
         node = candidate.leaf
-        if not is_live_host_backed_leaf(self._ctx.cache, node):
-            return False
+        live = is_live_host_backed_leaf(self._ctx.cache, node)
+        if not live:
+            if live is None:
+                return "leaf_evicted"
+            return "leaf_extended" if node.children else "leaf_not_in_host"
         held = self._pages_of(node)
-        return held is not None and len(held[0]) == candidate.num_tokens
+        if held is None:
+            return "path_not_whole_in_host"
+        return "" if len(held[0]) == candidate.num_tokens else "length_changed"
 
     def begin(self, candidate: _Candidate, seq: int) -> bool:
         ctx, node = self._ctx, candidate.leaf
@@ -336,8 +400,20 @@ class StagePushOps:
             sent_at=time.monotonic(),
             read_ids=[],
             registered=False,
+            sid=candidate.sid,
+            tokens=len(path),
         )
         self._pushes[seq] = push
+        if self._tracer is not None:
+            self._tracer.emit(
+                "push_begun",
+                seq=seq,
+                sid=push.sid,
+                len=len(path),
+                pages=len(pages),
+                swa_pages=len(swa_pages),
+                pushes_inflight=len(self._pushes),
+            )
         uuid = prefill_dram_victim_pusher._transfer_uuid(self._namespace, seq)
         # (window, draft sidecar, page ids): a sidecar is registered at the
         # ids of the pool it follows, under the same UUID.
@@ -355,6 +431,7 @@ class StagePushOps:
             if not ctx.channel.register_host_read(
                 read_id, uuid, part, swa=swa, draft=draft
             ):
+                push.why = "registration_failed"
                 return False
             push.read_ids.append(read_id)
         push.registered = True
@@ -371,7 +448,7 @@ class StagePushOps:
                 self._byte_check.record(
                     scope, path, ctx.swa_host_pool, swa_pages, "window"
                 )
-        return ctx.channel.send_stage_push(
+        sent = ctx.channel.send_stage_push(
             peers=self._routes[node],
             prefill=self._namespace,
             seq=seq,
@@ -389,6 +466,9 @@ class StagePushOps:
             draft_layout=self._draft_layout,
             draft_swa_layout=self._draft_swa_layout,
         )
+        if not sent:
+            push.why = "send_failed"
+        return sent
 
     def outcome(self, seq: int) -> Optional[bool]:
         push = self._pushes[seq]
@@ -398,6 +478,9 @@ class StagePushOps:
         waited = time.monotonic() - push.sent_at
         if stored is None and waited > prefill_dram_victim_pusher._ACK_TIMEOUT_S:
             stored = False
+            push.why = "ack_timeout"
+        elif stored is False and not push.why:
+            push.why = "decode_declined"
         # An accepted registration is owned by its native read until it settles.
         sent = channel.poll_host_reads(push.read_ids)
         if stored is None or sent is None:
@@ -413,6 +496,20 @@ class StagePushOps:
         channel.forget_host_reads(push.read_ids)
         channel.forget_victim(seq)
         unlock_host_path(self._ctx.cache, push.locks)
+        if self._tracer is not None:
+            if stored:
+                self._tracer.stored[push.sid] = max(
+                    push.tokens, self._tracer.stored.get(push.sid, 0)
+                )
+            self._tracer.emit(
+                "push_done",
+                seq=seq,
+                sid=push.sid,
+                len=push.tokens,
+                stored=stored,
+                reason="" if stored else push.why or "other_stage",
+                secs=round(time.monotonic() - push.sent_at, 2),
+            )
 
 
 class _Pull(msgspec.Struct):
@@ -442,6 +539,7 @@ class StageRecallOps:
         self._ctx = ctx
         self._stage = stage
         self._byte_check = byte_check
+        self._tracer = ctx.tracer
         self._draft_pool, self._draft_swa_pool = draft_pools
         # The requests of the bootstrap queue; the same on every stage at a slot.
         self._queued = queued
@@ -471,6 +569,13 @@ class StageRecallOps:
             if offer is None:
                 return 0
             self._offered[room] = offer
+            if self._tracer is not None:
+                self._tracer.emit(
+                    "recall_offer",
+                    room=room,
+                    pages=len(offer[0]),
+                    swa_pages=len(offer[1]),
+                )
         blocks, swa_blocks = self._offered[room]
         req = self._req(room)
         if req is None:
@@ -482,6 +587,15 @@ class StageRecallOps:
         ) != min(len(blocks), self._window_pages):
             # Nothing to resume from: every stage sees the same offer and the
             # same request, so each lets the room leave bootstrap by itself.
+            if self._tracer is not None:
+                self._tracer.emit(
+                    "recall_decision",
+                    room=room,
+                    pages=len(blocks),
+                    decision="rejected",
+                    reason="offer_not_resumable",
+                    prompt=len(req.origin_input_ids),
+                )
             self.resolve(room)
             return 0
         return len(blocks)
@@ -493,13 +607,27 @@ class StageRecallOps:
         tokens = pages * self._ctx.page_size
         key = prefix_radix_key(req=req, num_tokens=tokens)
         match = self._ctx.cache.match_prefix(MatchPrefixParams(key=key))
+        if self._tracer is not None:
+            self._tracer.emit(
+                "recall_eval",
+                room=room,
+                sid=offload_trace.sid(req.origin_input_ids),
+                offered=tokens,
+                device=len(match.device_indices),
+                host=match.host_hit_length,
+            )
         return len(match.device_indices) + match.host_hit_length < tokens
+
+    def _failed(self, room: int, reason: str) -> None:
+        if self._tracer is not None:
+            self._tracer.emit("recall_failed_here", room=room, reason=reason)
 
     def start(self, room: int, pages: int) -> bool:
         ctx = self._ctx
         req = self._req(room)
         offered = self._offered.pop(room, None)
         if req is None or offered is None or len(offered[0]) != pages:
+            self._failed(room, "request_or_offer_gone")
             return False
         pull = _Pull(req=req, blocks=offered[0], swa_blocks=offered[1])
         self._pulls[room] = pull
@@ -516,6 +644,7 @@ class StageRecallOps:
             indices = pool.alloc(tokens)
             if indices is None:
                 self.stats["no_memory"] += 1
+                self._failed(room, f"no_host_memory_{component.name.lower()}")
                 return False
             if component == ComponentType.FULL:
                 pull.indices = indices
@@ -531,6 +660,8 @@ class StageRecallOps:
             ready = channel.prefix_ready(room)
             if ready is None:
                 if time.monotonic() - pull.asked_at > _READY_TIMEOUT_S:
+                    if not pull.failed:
+                        self._failed(room, "ready_timeout")
                     self.stats["ready_timeout"] += not pull.failed
                     pull.failed = True
                     return False
@@ -538,10 +669,22 @@ class StageRecallOps:
             pull.started = True
             self.stats["refused"] += bool(ready.refused)
             pull.failed = ready.refused or not self._start_reads(room, pull, ready)
+            if pull.failed:
+                self._failed(
+                    room, "decode_refused" if ready.refused else "read_not_started"
+                )
         channel.drain_host_reads()
         done = channel.poll_host_reads(pull.read_ids)
         if done is None:
             return None
+        if not done and not pull.failed and self._tracer is not None:
+            self._tracer.emit_on_change(
+                f"read:{room}",
+                "failed",
+                "recall_failed_here",
+                room=room,
+                reason="read_failed",
+            )
         return bool(done) and not pull.failed
 
     def _start_reads(self, room: int, pull: _Pull, ready: Any) -> bool:

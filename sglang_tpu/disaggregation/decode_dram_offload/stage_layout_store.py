@@ -29,7 +29,7 @@ from __future__ import annotations
 import hashlib
 import struct
 from dataclasses import dataclass, field
-from typing import Dict, Hashable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Hashable, List, Optional, Sequence, Tuple
 
 # Arbitrary: full pages the store holds per page of sliding window, i.e. a
 # stored branch is taken to be this many windows long. A fixed share of the
@@ -197,6 +197,8 @@ class StageLayoutStore:
         # Paths pinned now, by an offer or a landing.
         self._open_pins = 0
         self._clock = 0
+        # With a trace: called with every page about to be evicted.
+        self.on_evict: Optional[Callable[[_Page], None]] = None
         self.stats = dict.fromkeys(
             (
                 "landed",
@@ -369,6 +371,27 @@ class StageLayoutStore:
             window=list(path[-1].window or ())[: len(path)],
         )
 
+    def explain(self, scope: Hashable, tokens: Sequence[int]) -> Dict[str, int]:
+        """For the trace, changing nothing: how many leading pages of
+        ``tokens`` are stored, how many more are landing, and the longest
+        stored prefix that ends with a window (all of it without windows)."""
+        level = self._roots.get(_root_digest(scope), {})
+        stored = landing = resumable = 0
+        for digest in _page_digests(scope, tokens, self.page_size):
+            node = level.get(digest)
+            if node is None:
+                break
+            if node.landing or landing:
+                landing += 1
+            else:
+                stored += 1
+                if not self.window_pages or node.window is not None:
+                    resumable = stored
+            level = node.children
+        return dict(
+            stored_pages=stored, landing_pages=landing, resumable_pages=resumable
+        )
+
     def pin(self, match: Match) -> None:
         """Keep an offered prefix until ``unpin``: a prefill may be reading it."""
         self._pin(match.end)
@@ -447,6 +470,8 @@ class StageLayoutStore:
                 parent = node.parent
                 self.stats["evicted_pages"] += 1
                 self.stats["evicted_windows"] += node.window is not None
+                if self.on_evict is not None:
+                    self.on_evict(node)
                 self._drop(node)
                 if (
                     not self.window_pages

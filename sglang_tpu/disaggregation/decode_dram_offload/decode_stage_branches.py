@@ -28,6 +28,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from sglang_tpu.disaggregation.decode_dram_offload import offload_trace
 from sglang_tpu.disaggregation.decode_dram_offload.stage_layout_store import (
     Landing,
     Match,
@@ -239,6 +240,8 @@ class _StageLanding:
     landing: Landing
     read_ids: List[str] = field(default_factory=list)
     failed: bool = False
+    # With a trace: the store's evictions that made room for this landing.
+    evicted: str = ""
 
 
 class DecodeStageBranchReceiver:
@@ -253,9 +256,16 @@ class DecodeStageBranchReceiver:
         page_size: int,
         log_stats: Callable[[Dict[str, int]], None] = lambda stats: None,
         clock: Callable[[], float] = time.monotonic,
+        tracer: Any = None,
     ) -> None:
         self._channel = channel
         self._lockstep = lockstep
+        # This rank's offload_trace.Tracer, or None; with one, the session a
+        # stored branch's last page belongs to, by that page's id.
+        self.tracer = tracer
+        self._traced_ends: Dict[int, Tuple[str, int]] = {}
+        self._traced_evictions: Dict[str, int] = {}
+        self._evicting_sid = "unknown"
         self._pools = pools
         self._page_size = page_size
         self._log_stats = log_stats
@@ -281,6 +291,9 @@ class DecodeStageBranchReceiver:
             raise RuntimeError("stage pushes are landing; the engine is not idle")
         if self.store is not None:
             self.store.clear()
+        if self.tracer is not None:
+            self._traced_ends.clear()
+            self.tracer.reset()
 
     def counters(self) -> Dict[str, int]:
         return dict(self.stats, **(self.store.counters() if self.store else {}))
@@ -341,6 +354,14 @@ class DecodeStageBranchReceiver:
                 self._first_seen.pop(key)
                 if self._channel.take_stage_push(key) is not None:
                     self.stats["dropped"] += 1
+                    if self.tracer is not None:
+                        self.tracer.emit(
+                            "store_push",
+                            prefill=key[0],
+                            seq=key[1],
+                            result="dropped",
+                            reason="parts_missing_or_ranks_disagree",
+                        )
 
     def _admit(self, key: PushKey, push: StagePush) -> Optional[bool]:
         """Start landing an agreed push. The answer for the prefill when it
@@ -349,26 +370,39 @@ class DecodeStageBranchReceiver:
         hosted = {s: push.parts[s] for s in self._pools.hosted(header.stages)}
         if not self._ensure_store(hosted, header.window_pages):
             self.stats["declined"] += 1
+            self._trace_push(key, header, "declined", "no_store")
             return False
         if not self._lockstep.all(
             self._pools.fits(hosted)
             and header.window_pages in (0, self.store.window_pages)
         ):
             self.stats["layout"] += 1
+            self._trace_push(key, header, "declined", "layout")
             return False
         scope = (header.extra_key, header.cache_salt)
         with_window = bool(header.window_pages)
         if self.store.holds(scope, header.tokens, with_window=with_window):
             self.stats["held"] += 1
+            self._trace_push(key, header, "stored", "already_held")
             return True
         if len(self._landings) >= MAX_INFLIGHT:
             self.stats["declined"] += 1
+            self._trace_push(key, header, "declined", "max_inflight")
             return False
+        busy = self.store.stats["busy"]
         landing = self.store.reserve(scope, header.tokens, with_window=with_window)
+        evicted = self._take_traced_evictions()
         if landing is None:
             self.stats["declined"] += 1
+            self._trace_push(
+                key,
+                header,
+                "declined",
+                "landing_in_flight" if self.store.stats["busy"] > busy else "no_room",
+                evicted=evicted,
+            )
             return False
-        entry = _StageLanding(push=push, landing=landing)
+        entry = _StageLanding(push=push, landing=landing, evicted=evicted)
         started = all(
             self._start_reads(key, stage, part, entry)
             for stage, part in sorted(hosted.items())
@@ -379,6 +413,40 @@ class DecodeStageBranchReceiver:
         self._landings[key] = entry
         self.stats["granted"] += 1
         return None
+
+    def _trace_push(
+        self, key: PushKey, header: Any, result: str, reason: str = "", **fields: Any
+    ) -> None:
+        if self.tracer is None:
+            return
+        store = self.store
+        self.tracer.emit(
+            "store_push",
+            prefill=key[0],
+            seq=key[1],
+            sid=offload_trace.sid(header.tokens),
+            len=len(header.tokens),
+            result=result,
+            reason=reason,
+            used_pages=store.used_pages if store else 0,
+            capacity_pages=store.capacity_pages if store else 0,
+            **fields,
+        )
+
+    def _note_evicted_page(self, page: Any) -> None:
+        """The store evicts leaf first: the first page taken from a branch is
+        its end, which names the session of the pages that follow."""
+        sid, _ = self._traced_ends.pop(id(page), (None, 0))
+        if sid is None:
+            sid = self._evicting_sid
+        self._evicting_sid = sid
+        self._traced_evictions[sid] = self._traced_evictions.get(sid, 0) + 1
+
+    def _take_traced_evictions(self) -> str:
+        """``sid:pages`` of what the store evicted since the last call."""
+        evicted, self._traced_evictions = self._traced_evictions, {}
+        self._evicting_sid = "unknown"
+        return ",".join(f"{sid}:{pages}" for sid, pages in evicted.items())
 
     def _ensure_store(self, hosted: Dict[int, Any], window_pages: int) -> bool:
         if self.store is not None:
@@ -396,6 +464,8 @@ class DecodeStageBranchReceiver:
             window_pages=window_pages,
             windows=sizes[1],
         )
+        if self.tracer is not None:
+            self.store.on_evict = self._note_evicted_page
         return True
 
     def _start_reads(
@@ -466,6 +536,22 @@ class DecodeStageBranchReceiver:
             else:
                 self.store.abort(entry.landing)
                 self.stats["failed"] += 1
+            if self.tracer is not None:
+                header, landing = entry.push.header, entry.landing
+                if received:
+                    self._traced_ends[id(landing.end)] = (
+                        offload_trace.sid(header.tokens),
+                        len(header.tokens),
+                    )
+                self._trace_push(
+                    key,
+                    header,
+                    "stored" if received else "failed",
+                    "" if received else "read_failed",
+                    new_pages=len(landing.new_pages),
+                    reused_pages=landing.first_new_page,
+                    evicted=entry.evicted,
+                )
             self._ack(entry.push, stored=bool(received))
 
     def _ack(self, push: StagePush, *, stored: bool) -> None:
@@ -503,9 +589,27 @@ class DecodeStageBranchOfferer:
         its request for KV goes to the stages. The index is the same on every
         rank, so every rank offers the same page ids."""
         store = self._receiver.store
+        tracer = self._receiver.tracer
         if store is None or room in self.offers:
+            if tracer is not None and store is None:
+                self._trace_offer(room, tokens, 0, "no_store")
             return
         match = store.match(scope, tokens)
+        if tracer is not None:
+            held = store.explain(scope, tokens)
+            self._trace_offer(
+                room,
+                tokens,
+                match.num_pages if match else 0,
+                ""
+                if match
+                else "landing_in_flight"
+                if held["landing_pages"] and not held["stored_pages"]
+                else "window_missing"
+                if held["stored_pages"]
+                else "not_stored",
+                **held,
+            )
         if match is None:
             return
         store.pin(match)
@@ -513,6 +617,20 @@ class DecodeStageBranchOfferer:
         self.stats["offers"] += 1
         self.stats["offered_pages"] += match.num_pages
         self._channel.offer_stage_prefix(room, match.pages, match.window)
+
+    def _trace_offer(
+        self, room: int, tokens: List[int], pages: int, reason: str, **fields: Any
+    ) -> None:
+        """What the decode offered an arriving request, or why nothing."""
+        self._receiver.tracer.emit(
+            "store_offer",
+            room=room,
+            sid=offload_trace.sid(tokens),
+            prompt=len(tokens),
+            offered_pages=pages,
+            reason=reason,
+            **fields,
+        )
 
     def settle_offers(self) -> None:
         """Every decode iteration, every rank."""

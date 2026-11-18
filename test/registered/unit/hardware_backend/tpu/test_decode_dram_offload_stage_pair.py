@@ -18,6 +18,7 @@ from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.disaggregation.decode_dram_offload import (
     decode_stage_branches,
     dram_offload_hooks,
+    offload_trace,
     radix_host_ops,
     stage_pool_builder,
 )
@@ -684,6 +685,177 @@ class TestPageByteCheck(CustomTestCase):
         check.record("s", [1, 2], pool, [0], "full")
         self.assertEqual(check.verify("s", [1, 2], pool, [0], "full"), 0)
         self.assertEqual(sum(check.stats.values()), 0)
+
+
+class TestTrace(CustomTestCase):
+    """SGLANG_PD_OFFLOAD_TRACE: one line per event of a session's way to the
+    decode and back, on stage zero and on the decode's rank zero."""
+
+    SESSION = list(range(100, 116))
+    LOGGER = offload_trace.logger.name
+
+    def setUp(self):
+        self.addCleanup(dram_offload_hooks._traced_prefills.clear)
+        # A session is named by its first tokens: fewer than this one has.
+        patcher = patch.object(offload_trace, "SID_TOKENS", 8)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _push_evict_and_recall(self):
+        """The scenario of the pairing test above: a session is served,
+        pushed, evicted from the prefill's host RAM, and recalled when it
+        returns."""
+        for owner, name, impl in dram_offload_hooks.trace_patch_targets():
+            upstream = getattr(owner, name)
+            patcher = patch.object(
+                owner,
+                name,
+                lambda *args, _impl=impl, _upstream=upstream, **kwargs: _impl(
+                    _upstream, *args, **kwargs
+                ),
+            )
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        pair = _Pair(self)
+        for stage in pair.stages:
+            insert_tokens(stage.cache, stage.allocator, self.SESSION)
+        pair.request(1, self.SESSION)
+        pair.decode_asks_for(1)
+        pair.ring_step(LAG + 2, ready={"rid-1"})
+        for stage in pair.stages:
+            stage.cache.evict(EvictParams(num_tokens=16))
+            stage.scheduler.waiting_queue.append("serving")
+        pair.ring_step(LAG + 2)
+        pair.decode_step()
+        pair.decode_transfers("received")
+        pair.stage_transfers("sent")
+        pair.decode_step()
+        pair.ring_step(LAG + 2)
+        for stage in pair.stages:
+            stage.cache.evict_host(16, FULL)
+        tokens = self.SESSION + [1, 2, 3, 4]
+        reqs = pair.request(7, tokens)
+        pair.decode.queue.queue.append(SimpleNamespace(req=reqs[0]))
+        pair.decode.extension.source.offer_stage_prefix(
+            room=7, tokens=tokens[:-1], scope=(None, None)
+        )
+        pair.decode_asks_for(7)
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        pair.stage_transfers("received")
+        pair.decode_transfers("sent")
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        return pair
+
+    @staticmethod
+    def _events(lines):
+        events = []
+        for line in lines:
+            fields = dict(
+                part.split("=", 1)
+                for part in line.split(offload_trace.PREFIX)[1].split()
+            )
+            events.append(fields)
+        return events
+
+    def test_off_nothing_is_logged_and_the_recall_is_the_same(self):
+        with self.assertNoLogs(self.LOGGER, "INFO"):
+            pair = self._push_evict_and_recall()
+        for stage in pair.stages:
+            self.assertIsNone(stage.extension.push._tracer)
+            self.assertEqual(host_hit(stage.cache, self.SESSION), 16)
+            self.assertEqual(stage.extension.workers.recall.stats["pulled_pages"], 16)
+        self.assertIsNone(pair.decode.extension.landing.tracer)
+        self.assertEqual(dram_offload_hooks._traced_prefills, [])
+
+    def test_on_a_session_is_followed_to_the_decode_and_back(self):
+        with (
+            tpu_envs.SGLANG_PD_OFFLOAD_TRACE.override(True),
+            self.assertLogs(self.LOGGER, "INFO") as logs,
+        ):
+            pair = self._push_evict_and_recall()
+        # The trace changes nothing.
+        for stage in pair.stages:
+            self.assertEqual(host_hit(stage.cache, self.SESSION), 16)
+            self.assertEqual(stage.extension.workers.recall.stats["pulled_pages"], 16)
+        # Stage zero traces, stage one does not.
+        self.assertIsNotNone(pair.stages[0].extension.push._tracer)
+        self.assertIsNone(pair.stages[1].extension.push._tracer)
+        events = self._events(logs.output)
+        by_name = {}
+        for event in events:
+            by_name.setdefault(event["ev"], []).append(event)
+        sid = offload_trace.sid(self.SESSION)
+        first, returning = by_name["bootstrap"]
+        self.assertEqual(
+            (first["room"], first["sid"], first["prompt"], first["recalled"]),
+            ("1", sid, "16", "0"),
+        )
+        (begun,) = by_name["push_begun"]
+        self.assertEqual(
+            (begun["sid"], begun["len"], begun["pages"]), (sid, "16", "16")
+        )
+        (done,) = by_name["push_done"]
+        self.assertEqual((done["sid"], done["stored"]), (sid, "1"))
+        # The decode's side of the push, under the same name.
+        (landed,) = by_name["store_push"]
+        self.assertEqual(
+            (landed["sid"], landed["len"], landed["result"], landed["new_pages"]),
+            (sid, "16", "stored", "16"),
+        )
+        # The prefill's host eviction of a session the decode holds.
+        (evicted,) = by_name["host_evict"]
+        self.assertEqual(
+            (
+                evicted["sid"],
+                evicted["before"],
+                evicted["after"],
+                evicted["stored_len"],
+            ),
+            (sid, "16", "0", "16"),
+        )
+        # The return: offered by the decode, pulled by the prefill.
+        (offer,) = by_name["store_offer"]
+        self.assertEqual(
+            (offer["room"], offer["sid"], offer["offered_pages"]), ("7", sid, "16")
+        )
+        self.assertEqual(by_name["recall_offer"][0]["pages"], "16")
+        (evaluated,) = by_name["recall_eval"]
+        self.assertEqual((evaluated["device"], evaluated["host"]), ("0", "0"))
+        self.assertEqual(by_name["recall_decision"][0]["decision"], "pull")
+        self.assertEqual(by_name["recall_done"][0]["pulled"], "1")
+        self.assertEqual(
+            (
+                returning["room"],
+                returning["sid"],
+                returning["host"],
+                returning["recalled"],
+            ),
+            ("7", sid, "16", "1"),
+        )
+        order = [e["ev"] for e in events]
+        self.assertLess(order.index("push_done"), order.index("host_evict"))
+        self.assertLess(order.index("host_evict"), order.index("recall_decision"))
+
+    def test_decode_says_why_it_offers_nothing(self):
+        with tpu_envs.SGLANG_PD_OFFLOAD_TRACE.override(True):
+            pair = _Pair(self)
+        source = pair.decode.extension.source
+        with self.assertLogs(self.LOGGER, "INFO") as logs:
+            source.offer_stage_prefix(room=3, tokens=self.SESSION, scope=(None, None))
+        (event,) = self._events(logs.output)
+        self.assertEqual(
+            (event["ev"], event["room"], event["offered_pages"], event["reason"]),
+            ("store_offer", "3", "0", "no_store"),
+        )
+
+    def test_only_rank_zero_traces(self):
+        manager = SimpleNamespace(pp_rank=0, attn_tp_rank=0)
+        self.assertIsNone(dram_offload_hooks._tracer_for(manager))
+        with tpu_envs.SGLANG_PD_OFFLOAD_TRACE.override(True):
+            self.assertIsNotNone(dram_offload_hooks._tracer_for(manager))
+            for name in ("pp_rank", "attn_tp_rank"):
+                other = SimpleNamespace(**{"pp_rank": 0, "attn_tp_rank": 0, name: 1})
+                self.assertIsNone(dram_offload_hooks._tracer_for(other))
 
 
 if __name__ == "__main__":
