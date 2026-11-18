@@ -199,6 +199,8 @@ class _Recall:
     phase: str
     lacks_here: bool = False
     failed_here: bool = False
+    # Decided to pull, waiting for landing room.
+    waited: bool = False
 
 
 class StageRecallCore:
@@ -225,7 +227,16 @@ class StageRecallCore:
         self._recalls: Dict[int, _Recall] = {}
         self._done = _Recent()
         self.stats = dict.fromkeys(
-            ("offers", "pulls", "pulled_pages", "held", "over_budget", "failed"), 0
+            (
+                "offers",
+                "pulls",
+                "pulled_pages",
+                "held",
+                "waited",
+                "over_budget",
+                "failed",
+            ),
+            0,
         )
 
     def has_recalls_in_flight(self) -> bool:
@@ -286,11 +297,17 @@ class StageRecallCore:
     def _decide_pull(self, room: int, recall: _Recall, lacking: bool) -> None:
         if not lacking:
             decision = "held"
-        elif self._inflight_pages() + recall.pages > self._max_inflight_pages:
+        elif recall.pages > self._max_inflight_pages:
             decision = "over_budget"
+        elif self._inflight_pages() + recall.pages > self._max_inflight_pages:
+            # The landings in flight leave no room now. The request stays in
+            # bootstrap and this is decided again at every verdict: giving
+            # the offer up computed the whole prompt again (seen: every
+            # third session of four that returned together).
+            decision = "wait"
         else:
             decision = "pull"
-        if self._tracer is not None:
+        if self._tracer is not None and not (decision == "wait" and recall.waited):
             # held: every stage still has the prefix in its own tiers.
             self._tracer.emit(
                 "recall_decision",
@@ -300,6 +317,10 @@ class StageRecallCore:
                 inflight_pages=self._inflight_pages(),
                 budget_pages=self._max_inflight_pages,
             )
+        if decision == "wait":
+            self.stats["waited"] += not recall.waited
+            recall.waited = True
+            return
         if decision == "pull":
             recall.phase = "pull"
             recall.failed_here = not self._ops.start(room, recall.pages)

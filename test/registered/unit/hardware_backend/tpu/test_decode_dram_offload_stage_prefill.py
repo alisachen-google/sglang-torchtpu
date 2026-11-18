@@ -425,7 +425,9 @@ class TestRecall(unittest.TestCase):
         ring.step(12)
         self.assertEqual(ring.logs("lacks", "start"), [[], [], [], []])
 
-    def test_a_pull_over_the_in_flight_budget_is_skipped(self):
+    def test_a_pull_over_the_in_flight_budget_waits_for_room(self):
+        """Its request is in bootstrap anyway; giving the offer up computed
+        the whole prompt again."""
         ring = _Ring(max_inflight_pages=6)
         ring.rooms = [1000, 1001]
         for ops in ring.ops:
@@ -434,8 +436,31 @@ class TestRecall(unittest.TestCase):
         ring.step(12)
         started = ring.same_on_every_stage(self, "start")
         self.assertEqual([e[2] for e in started], [1000])
+        self.assertEqual(ring.same_on_every_stage(self, "resolve"), [])
+        self.assertEqual([s.recall.stats["waited"] for s in ring.stages], [1] * 4)
+        # The first pull lands: the second one starts.
+        for ops in ring.ops:
+            ops.read_outcomes[1000] = True
+        ring.step(12)
+        started = ring.same_on_every_stage(self, "start")
+        self.assertEqual([e[2] for e in started], [1000, 1001])
+        for ops in ring.ops:
+            ops.read_outcomes[1001] = True
+        ring.step(12)
+        committed = ring.same_on_every_stage(self, "commit")
+        self.assertEqual([e[2] for e in committed], [1000, 1001])
+        self.assertEqual([s.recall.stats["over_budget"] for s in ring.stages], [0] * 4)
+        self.assertEqual([s.recall.stats["waited"] for s in ring.stages], [1] * 4)
+
+    def test_a_pull_larger_than_the_whole_budget_is_given_up(self):
+        ring = _Ring(max_inflight_pages=4)
+        for ops in ring.ops:
+            ops.lacking.add(1000)
+            ops.offers[1000] = 5
+        ring.step(12)
+        self.assertEqual(ring.logs("start"), [[], [], [], []])
         resolved = ring.same_on_every_stage(self, "resolve")
-        self.assertEqual([e[2] for e in resolved], [1001])
+        self.assertEqual([e[2] for e in resolved], [1000])
         self.assertEqual([s.recall.stats["over_budget"] for s in ring.stages], [1] * 4)
 
 
