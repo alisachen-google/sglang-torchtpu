@@ -255,6 +255,74 @@ class TestPush(unittest.TestCase):
         self.assertEqual(len(begun), workers.MAX_INFLIGHT)
         self.assertEqual([e[3] for e in begun], [1, 2, 3, 4])
 
+    def test_a_push_over_the_bound_begins_once_one_in_flight_settled(self):
+        """Held back at the verdict, the branch is not given up: it was not
+        stale, and its key is not spent."""
+        ring = _Ring()
+        for n in range(workers.MAX_INFLIGHT + 1):
+            self._propose(ring, key=f"k{n}", leaf=f"leaf{n}")
+            ring.step(5)
+        self.assertEqual(len(ring.same_on_every_stage(self, "begin")), 4)
+        self.assertEqual([s.push.stats["stale"] for s in ring.stages], [0] * 4)
+        for ops in ring.ops:
+            ops.outcomes[1] = True
+        ring.step(8)
+        begun = ring.same_on_every_stage(self, "begin")
+        self.assertEqual(begun[-1][1:], ("begin", f"leaf{workers.MAX_INFLIGHT}", 5))
+
+    def _push_once(self, ring):
+        """Propose, begin and store the branch; then nobody proposes it."""
+        self._propose(ring)
+        ring.step(6)
+        self._started(ring)
+        seq = ring.same_on_every_stage(self, "begin")[-1][3]
+        for ops in ring.ops:
+            ops.outcomes[seq] = True
+        ring.step(6)
+        return seq
+
+    def test_a_branch_that_comes_back_at_the_same_length_is_pushed_again(self):
+        """A session evicted and computed again, or filled again after a
+        cache reset, has the key it had. A key remembered for good dropped
+        every verdict for it from then on, without a count or a log line:
+        on a ladder that reuses its sessions no push began after the first
+        point."""
+        ring = _Ring()
+        self.assertEqual(self._push_once(ring), 1)
+        # Long after its verdict stopped coming, the same key is proposed.
+        ring.step(workers._FORGET_AFTER + 2)
+        self.assertEqual(self._push_once(ring), 2)
+        self.assertEqual([s.push.stats["started"] for s in ring.stages], [2] * 4)
+        self.assertEqual([s.push.stats["stale"] for s in ring.stages], [0] * 4)
+
+    def test_a_repeated_verdict_is_still_applied_once(self):
+        ring = _Ring(lag=9)
+        self._propose(ring)
+        # Every stage keeps casting the key for many slots.
+        ring.step(40)
+        self.assertEqual(len(ring.same_on_every_stage(self, "begin")), 1)
+
+    def test_a_stale_branch_can_be_proposed_again_later(self):
+        ring = _Ring()
+        self._propose(ring)
+        ring.step(1)
+        ring.evicted.add("leaf1")
+        self._started(ring)
+        ring.step(10)
+        self.assertEqual([s.push.stats["stale"] for s in ring.stages], [1] * 4)
+        ring.evicted.clear()
+        ring.step(workers._FORGET_AFTER + 2)
+        self._propose(ring)
+        ring.step(6)
+        self.assertEqual(len(ring.same_on_every_stage(self, "begin")), 1)
+
+    def test_a_cache_reset_makes_every_branch_new(self):
+        ring = _Ring()
+        self.assertEqual(self._push_once(ring), 1)
+        for stage in ring.stages:
+            stage.push.reset()
+        self.assertEqual(self._push_once(ring), 2)
+
 
 class TestRecall(unittest.TestCase):
     ROOM = 1000

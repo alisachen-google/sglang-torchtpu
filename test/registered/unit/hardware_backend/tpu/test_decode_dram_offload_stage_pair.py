@@ -9,7 +9,7 @@ import unittest
 from array import array
 from collections import deque
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -36,8 +36,10 @@ from sglang_tpu.testing.decode_dram_offload import (
     host_hit,
     hybrid_cache,
     insert_tokens,
+    offload_context,
     prefill_manager,
     pushed_req,
+    root_node,
 )
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -685,6 +687,46 @@ class TestPageByteCheck(CustomTestCase):
         check.record("s", [1, 2], pool, [0], "full")
         self.assertEqual(check.verify("s", [1, 2], pool, [0], "full"), 0)
         self.assertEqual(sum(check.stats.values()), 0)
+
+
+class TestStagePushOps(CustomTestCase):
+    """What one stage does to its tree for a push, on a real tree."""
+
+    def setUp(self):
+        from sglang_tpu.disaggregation.decode_dram_offload import stage_prefill_ops
+
+        self.cache, self.allocator = full_cache(kv_size=64, host_capacity=32)
+        self.host = self.cache.cache_controller.host
+        channel = MagicMock()
+        channel.stage_decode_peers.return_value = (1, {0: "tcp://d0"})
+        with patch.object(stage_prefill_ops, "stage_pool_layout", _layout):
+            self.ops = stage_prefill_ops.StagePushOps(
+                offload_context(cache=self.cache, channel=channel),
+                stage=0,
+                stages=1,
+                serving=lambda: True,
+            )
+        self.a, self.b = list(range(100, 108)), list(range(200, 208))
+        for room, tokens in ((1, self.a), (2, self.b)):
+            insert_tokens(self.cache, self.allocator, tokens)
+            self.ops.note_decode_of(
+                pushed_req(room=room, tokens=tokens), recalled=False
+            )
+        self.cache.evict(EvictParams(num_tokens=16))
+
+    def test_a_push_that_began_is_not_begun_again_by_a_late_verdict(self):
+        """A verdict that comes back after a gap is applied again; the tree
+        says that the push of this length began."""
+        key, candidate = self.ops.pick()
+        self.assertIs(candidate.leaf, root_node(self.cache, self.a[0]))
+        self.assertTrue(self.ops.still_pushable(candidate))
+        self.assertTrue(self.ops.begin(candidate, 1))
+        self.assertFalse(self.ops.still_pushable(candidate))
+        self.ops.finish(1, True)
+        self.assertFalse(self.ops.still_pushable(candidate))
+        # After a cache reset the same branch is new.
+        self.ops.release_all()
+        self.assertEqual(len(self.ops._pushed_len), 0)
 
 
 class TestTrace(CustomTestCase):

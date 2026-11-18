@@ -358,6 +358,8 @@ def _release_all(extension: DramOffloadExtension) -> None:
     ):
         extension.push.release_all()
         extension.recall.release_all()
+        if isinstance(extension, PipelinePrefillOffloadExtension):
+            extension.workers.push.reset()
     else:
         extension.landing.release_all()
         extension.source.release_all()

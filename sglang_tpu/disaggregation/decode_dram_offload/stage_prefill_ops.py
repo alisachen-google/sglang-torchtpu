@@ -387,7 +387,12 @@ class StagePushOps:
         held = self._pages_of(node)
         if held is None:
             return "path_not_whole_in_host"
-        return "" if len(held[0]) == candidate.num_tokens else "length_changed"
+        if len(held[0]) != candidate.num_tokens:
+            return "length_changed"
+        # Its push began at an earlier verdict for the same key.
+        if self._pushed_len.get(node) == candidate.num_tokens:
+            return "already_pushed"
+        return ""
 
     def begin(self, candidate: _Candidate, seq: int) -> bool:
         ctx, node = self._ctx, candidate.leaf

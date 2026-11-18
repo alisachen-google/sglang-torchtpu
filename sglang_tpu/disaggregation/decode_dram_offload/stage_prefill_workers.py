@@ -32,12 +32,18 @@ from sglang_tpu.disaggregation.decode_dram_offload.stage_agreement import (
 
 # Arbitrary, as in prefill_dram_victim_pusher: pushes in flight at once.
 MAX_INFLIGHT = 4
-# Verdicts repeat for about one loop; this many keys is far more than a loop.
+# Proposals a stage keeps the leaf of; far more than are in the ring at once.
 _REMEMBERED = 256
+# A verdict repeats in consecutive slots while its votes are in the ring. A
+# key absent from this many verdicts in a row is a new proposal when it comes
+# back: far more slots than a ring has, far fewer than a branch needs to be
+# computed again.
+_FORGET_AFTER = 64
 
 
 class _Recent:
-    """The last keys acted on, so a repeated verdict is applied once."""
+    """The last keys acted on, so a repeated verdict is applied once. For keys
+    that never come back (a room)."""
 
     def __init__(self) -> None:
         self._keys: OrderedDict[str, None] = OrderedDict()
@@ -49,6 +55,41 @@ class _Recent:
         if len(self._keys) > _REMEMBERED:
             self._keys.popitem(last=False)
         return True
+
+
+class _Applied:
+    """The keys acted on whose verdict may still repeat, so that a repeated
+    verdict is applied once. A key is forgotten once its verdict stopped
+    coming: the same branch at the same length is a new proposal later (the
+    session was evicted and computed again, or the cache was reset), and a
+    key kept for good dropped every later verdict for it without a trace."""
+
+    def __init__(self) -> None:
+        # Key -> the number of the last verdict that carried it.
+        self._keys: Dict[str, int] = {}
+        self._verdicts = 0
+
+    def seen(self, keys: Iterable[str]) -> None:
+        """Once per verdict, with every key it carries."""
+        self._verdicts += 1
+        for key in keys:
+            if key in self._keys:
+                self._keys[key] = self._verdicts
+        for key in [
+            key
+            for key, last in self._keys.items()
+            if self._verdicts - last > _FORGET_AFTER
+        ]:
+            del self._keys[key]
+
+    def acted_on(self, key: str) -> bool:
+        return key in self._keys
+
+    def act(self, key: str) -> None:
+        self._keys[key] = self._verdicts
+
+    def clear(self) -> None:
+        self._keys.clear()
 
 
 @dataclass
@@ -63,7 +104,9 @@ class StagePushCore:
         and a key that is equal on stages that picked the same branch at the
         same length; None when it would not push (not serving, no host
         pressure, nothing pushable).
-    still_pushable(leaf) -> bool: from the tree alone.
+    still_pushable(leaf) -> bool: from the tree alone; False also for a leaf
+        whose push at this length began already, which is what keeps a
+        verdict that comes back after a gap from beginning it twice.
     begin(leaf, seq) -> bool: lock the path, then register this stage's pages
         and send its share; False if the registration or the send failed.
     outcome(seq) -> Optional[bool]: None until this stage's registration is
@@ -78,12 +121,17 @@ class StagePushCore:
         self._tracer = tracer
         self._pushes: Dict[int, _Push] = {}
         self._proposed: OrderedDict[str, Any] = OrderedDict()
-        self._begun = _Recent()
+        self._begun = _Applied()
         self._next_seq = 1
         self.stats = dict.fromkeys(("started", "stored", "declined", "stale"), 0)
 
     def has_pushes_in_flight(self) -> bool:
         return bool(self._pushes)
+
+    def reset(self) -> None:
+        """The cache was reset: every branch is new."""
+        self._proposed.clear()
+        self._begun.clear()
 
     def votes(self, votes: Votes) -> None:
         if len(self._pushes) < MAX_INFLIGHT:
@@ -109,25 +157,26 @@ class StagePushCore:
                 del self._pushes[seq]
                 self.stats["stored" if stored else "declined"] += 1
                 self._ops.finish(seq, stored)
-        for name in sorted(verdict.all_of):
-            if not name.startswith("push?") or not self._begun.first_time(name):
+        names = sorted(name for name in verdict.all_of if name.startswith("push?"))
+        self._begun.seen(names)
+        for name in names:
+            if self._begun.acted_on(name):
                 continue
+            if len(self._pushes) >= MAX_INFLIGHT:
+                # No room now, on every stage alike. The key is not spent: a
+                # later verdict begins the push once one in flight settled.
+                if self._tracer is not None:
+                    self._tracer.emit_on_change(
+                        "held", name, "push_held", key=name[5:], reason="max_inflight"
+                    )
+                continue
+            self._begun.act(name)
             # Every stage cast this key, so every stage holds its leaf.
-            leaf = self._proposed.pop(name[5:], None)
-            if (
-                leaf is None
-                or len(self._pushes) >= MAX_INFLIGHT
-                or not self._ops.still_pushable(leaf)
-            ):
-                if self._tracer is not None and (
-                    leaf is None or len(self._pushes) >= MAX_INFLIGHT
-                ):
+            leaf = self._proposed.get(name[5:])
+            if leaf is None or not self._ops.still_pushable(leaf):
+                if self._tracer is not None and leaf is None:
                     self._tracer.emit(
-                        "push_stale",
-                        key=name[5:],
-                        reason=(
-                            "proposal_forgotten" if leaf is None else "max_inflight"
-                        ),
+                        "push_stale", key=name[5:], reason="proposal_forgotten"
                     )
                 self.stats["stale"] += 1
                 continue
