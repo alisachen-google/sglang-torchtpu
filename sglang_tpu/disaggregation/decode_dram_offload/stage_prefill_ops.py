@@ -19,7 +19,7 @@ import logging
 import time
 import weakref
 from array import array
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import msgspec
 
@@ -57,6 +57,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.stage_layout_store import (
 from sglang_tpu.disaggregation.decode_dram_offload.stage_pool_builder import (
     stage_pool_layout,
 )
+from sglang_tpu.envs import envs as tpu_envs
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +155,11 @@ class PageByteCheck:
 _READY_TIMEOUT_S = 30.0
 
 
+# Arbitrary: how many of the coldest host-backed leaves a stage looks at for
+# its proposals of a slot; what eviction left of one session is several.
+_PICK_FROM_COLDEST = 16
+
+
 class _Candidate(msgspec.Struct):
     leaf: Any
     num_tokens: int
@@ -226,6 +232,12 @@ class StagePushOps:
         # recalled prefix. A leaf among them is what eviction left of such a
         # path; its pages are on the decode already.
         self._covered = weakref.WeakSet()
+        self._max_pinned_tokens = int(
+            tpu_envs.SGLANG_PD_OFFLOAD_PUSH_PIN_FRACTION.get() * ctx.host_pool.size
+        )
+        # Leaf -> (path tokens, key, trace name) of its last proposal.
+        self._keys = weakref.WeakKeyDictionary()
+        self._traced_keys: set = set()
         self._tracer = ctx.tracer
 
     # ----- tracking, from the hooks ------------------------------------------------
@@ -271,6 +283,7 @@ class StagePushOps:
         self._routes.clear()
         self._pushed_len.clear()
         self._covered.clear()
+        self._keys.clear()
 
     # ----- ops ---------------------------------------------------------------------
 
@@ -317,18 +330,53 @@ class StagePushOps:
             **fields,
         )
 
-    def pick(self) -> Optional[Tuple[str, _Candidate]]:
+    def _key_of(self, node: Any, length: int) -> Tuple[str, str]:
+        """(the key that names the branch across stages, its trace name). The
+        content is hashed once per node and length, not on every slot."""
+        cached = self._keys.get(node)
+        if cached is None or cached[0] != length:
+            path = path_tokens(self._ctx.cache, node)
+            low, high = push_manifest(path, node.key.extra_key, node.key.cache_salt)
+            sid = offload_trace.sid(path) if self._tracer is not None else ""
+            cached = (length, f"{low:x}.{high:x}:{length}", sid)
+            self._keys[node] = cached
+        return cached[1], cached[2]
+
+    def _held_whole(self, node: Any) -> Optional[int]:
+        """The tokens of a leaf's path when it is whole in host RAM with its
+        window, else None."""
+        ctx = self._ctx
+        pages = host_pages(ctx.cache, ctx.host_pool, node)
+        if pages is None:
+            return None
+        tokens = len(pages) * ctx.page_size
+        window = window_host_pages(
+            ctx.cache,
+            ctx.swa_host_pool,
+            node,
+            tokens=tokens,
+            window_tokens=ctx.window_tokens,
+        )
+        return None if window is None else tokens
+
+    def pick(self, limit: int = 1) -> List[Tuple[str, _Candidate]]:
+        """Up to ``limit`` branches to push, coldest first. More than the
+        coldest: host eviction takes the coldest leaf next, and a verdict
+        comes a ring later, so the coldest alone is proposed, shortened,
+        proposed again and lost, while the sessions behind it wait their
+        turn. Proposed together, those are in flight before eviction reaches
+        them."""
         traced = self._tracer is not None
         if self._namespace is None or not self._serving():
             if traced:
                 self._gate("not_serving")
-            return None
+            return []
         if not self._under_host_pressure():
             if traced:
                 self._gate("no_host_pressure")
-            return None
+            return []
         busy = {push.leaf for push in self._pushes.values()}
-        coldest: List[Tuple[Any, List[int]]] = []
+        leaves = []
         for node, (ranks, endpoints) in list(self._routes.items()):
             pushable = is_live_host_backed_leaf(self._ctx.cache, node)
             if pushable is None:
@@ -340,63 +388,83 @@ class StagePushOps:
                 # keep the path host-locked until the unread registration's
                 # native deadline (seen: 120 s for each of 9 such pushes).
                 continue
-            if coldest and node.last_access_time > coldest[0][0].last_access_time:
-                continue
-            held = self._pages_of(node)
-            if held is None or self._pushed_len.get(node) == len(held[0]):
-                continue
-            if coldest and node.last_access_time < coldest[0][0].last_access_time:
-                coldest = []
-            coldest.append((node, held[0]))
-        if not coldest:
-            if traced:
-                self._gate("nothing_pushable", routes=len(self._routes))
-            return None
-        # The content names the branch across stages; hashed for the coldest
-        # only, and it also orders leaves of one access time the same way.
-        (low, high), node, path = min(
-            (
-                (
-                    push_manifest(path, node.key.extra_key, node.key.cache_salt),
-                    node,
-                    path,
+            leaves.append(node)
+        leaves.sort(key=lambda node: node.last_access_time)
+        picked: List[Tuple[str, _Candidate]] = []
+        short_of_room = 0
+        start = 0
+        # Every slot walks this list: only the coldest few are looked at.
+        leaves = leaves[:_PICK_FROM_COLDEST]
+        while start < len(leaves) and len(picked) < limit:
+            # Leaves of one access time are ordered by content, which is the
+            # same on every stage.
+            end = start + 1
+            stamp = leaves[start].last_access_time
+            while end < len(leaves) and leaves[end].last_access_time == stamp:
+                end += 1
+            group = []
+            for node in leaves[start:end]:
+                tokens = self._held_whole(node)
+                if tokens is None or self._pushed_len.get(node) == tokens:
+                    continue
+                key, sid = self._key_of(node, tokens)
+                group.append((key, _Candidate(node, tokens, sid)))
+            for key, candidate in sorted(group, key=lambda entry: entry[0]):
+                if len(picked) == limit:
+                    break
+                if not self.has_room(candidate, [c for _, c in picked]):
+                    short_of_room += 1
+                    continue
+                picked.append((key, candidate))
+            start = end
+        if traced:
+            keys = {key for key, _ in picked}
+            for key, candidate in picked:
+                if key not in self._traced_keys:
+                    self._tracer.emit(
+                        "push_proposed",
+                        sid=candidate.sid,
+                        len=candidate.num_tokens,
+                        key=key,
+                        host_free=self._ctx.host_pool.available_size(),
+                    )
+            self._traced_keys = keys
+            if not picked:
+                self._gate(
+                    "waits_for_push_in_flight" if short_of_room else "nothing_pushable",
+                    routes=len(self._routes),
                 )
-                for node, path in coldest
-            ),
-            key=lambda entry: entry[0],
-        )
-        candidate = _Candidate(node, len(path))
-        key = f"{low:x}.{high:x}:{len(path)}"
-        if traced:
-            candidate.sid = offload_trace.sid(path)
-        if not self.has_room(candidate):
-            if traced:
-                self._gate(f"waits_for_push_in_flight:{key}", sid=candidate.sid)
-            return None
-        if traced:
-            self._tracer.emit_on_change(
-                "push",
-                f"proposed:{key}",
-                "push_proposed",
-                sid=candidate.sid,
-                len=len(path),
-                key=key,
-                host_free=self._ctx.host_pool.available_size(),
-            )
-        return key, candidate
+            else:
+                self._tracer.emit_on_change(
+                    "push", "proposing", "push_gate", state="proposing"
+                )
+        return picked
 
-    def has_room(self, candidate: _Candidate) -> bool:
-        """Whether a push of the candidate can begin now, given the pushes in
-        flight (the same on every stage). Not while its path shares, with a
-        push in flight, pages the decode does not hold yet: the decode
-        declines a branch that meets a landing, and the declined push's
-        registration stays unread until its deadline."""
-        if not self._pushes:
+    def has_room(
+        self, candidate: _Candidate, beside: Sequence[_Candidate] = ()
+    ) -> bool:
+        """Whether a push of the candidate can begin now beside the pushes in
+        flight (the same on every stage) and those of ``beside``.
+
+        Not while its path shares, with one of them, pages the decode does
+        not hold yet: the decode declines a branch that meets a landing, and
+        the declined push's registration stays unread until its deadline.
+
+        Not over the share of the host pool that pushes may keep locked
+        together: host eviction skips a locked page, so with most of the
+        pool locked it takes warmer sessions and a write-back that finds no
+        room drops its subtree. One push may always run."""
+        others = [(push.leaf, push.tokens) for push in self._pushes.values()]
+        others += [(other.leaf, other.num_tokens) for other in beside]
+        if not others:
             return True
+        pinned = sum(tokens for _, tokens in others)
+        if pinned + candidate.num_tokens > self._max_pinned_tokens:
+            return False
         landing = {
             node
-            for push in self._pushes.values()
-            for node in path_nodes(self._ctx.cache, push.leaf)
+            for leaf, _ in others
+            for node in path_nodes(self._ctx.cache, leaf)
             if node not in self._covered
         }
         return not any(

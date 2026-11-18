@@ -714,10 +714,13 @@ class TestStagePushOps(CustomTestCase):
             )
         self.cache.evict(EvictParams(num_tokens=16))
 
+    def _coldest(self):
+        return self.ops.pick()[0]
+
     def test_a_push_that_began_is_not_begun_again_by_a_late_verdict(self):
         """A verdict that comes back after a gap is applied again; the tree
         says that the push of this length began."""
-        key, candidate = self.ops.pick()
+        key, candidate = self._coldest()
         self.assertIs(candidate.leaf, root_node(self.cache, self.a[0]))
         self.assertTrue(self.ops.still_pushable(candidate))
         self.assertTrue(self.ops.begin(candidate, 1))
@@ -752,28 +755,28 @@ class TestStageDoesNotPushWhatTheDecodeWillNotRead(TestStagePushOps):
     def test_what_eviction_left_of_a_stored_branch_is_not_pushed(self):
         longer = self._two_node_session(recalled=False)
         for seq in (1, 2, 3):
-            _, candidate = self.ops.pick()
+            _, candidate = self._coldest()
             self.assertTrue(self.ops.begin(candidate, seq))
             self.ops.finish(seq, True)
         self.assertEqual(candidate.num_tokens, 8)
         self._evict_the_older_sessions_and_the_end_of(longer)
-        self.assertIsNone(self.ops.pick())
+        self.assertEqual(self.ops.pick(), [])
 
     def test_what_eviction_left_of_a_recalled_branch_is_not_pushed(self):
         longer = self._two_node_session(recalled=True)
         self._evict_the_older_sessions_and_the_end_of(longer)
-        self.assertIsNone(self.ops.pick())
+        self.assertEqual(self.ops.pick(), [])
 
     def test_what_eviction_left_of_an_unpushed_branch_is_pushed(self):
         longer = self._two_node_session(recalled=False)
         self._evict_the_older_sessions_and_the_end_of(longer)
-        _, candidate = self.ops.pick()
+        _, candidate = self._coldest()
         self.assertEqual(candidate.num_tokens, 4)
 
     def test_a_branch_waits_for_the_push_of_the_prefix_it_shares(self):
         """The decode declines a branch that meets a landing in flight."""
         for seq in (1, 2):
-            _, candidate = self.ops.pick()
+            _, candidate = self._coldest()
             self.assertTrue(self.ops.begin(candidate, seq))
             self.ops.finish(seq, True)
         shared = list(range(400, 404))
@@ -784,11 +787,11 @@ class TestStageDoesNotPushWhatTheDecodeWillNotRead(TestStagePushOps):
                 pushed_req(room=room, tokens=tokens), recalled=False
             )
         self.cache.evict(EvictParams(num_tokens=12))
-        _, one = self.ops.pick()
+        _, one = self._coldest()
         self.assertTrue(self.ops.begin(one, 3))
         # The other branch is host-backed and colder than nothing else, yet
         # the decode is still landing the prefix.
-        self.assertIsNone(self.ops.pick())
+        self.assertEqual(self.ops.pick(), [])
         other = next(
             leaf
             for leaf in self.ops._routes
@@ -798,10 +801,89 @@ class TestStageDoesNotPushWhatTheDecodeWillNotRead(TestStagePushOps):
 
         self.assertFalse(self.ops.has_room(stage_prefill_ops._Candidate(other, 8)))
         self.ops.finish(3, True)
-        _, two = self.ops.pick()
+        _, two = self._coldest()
         self.assertIs(two.leaf, other)
         # Once the decode holds the prefix, branches below it land together.
         self.assertTrue(self.ops.has_room(two))
+
+
+class TestStagePushesAheadOfEviction(TestStagePushOps):
+    """Host eviction takes the coldest leaf next and a verdict comes a ring
+    later. A stage proposes the leaves behind the coldest too, as many as
+    pushes may begin, within the share of its host pool that pushes may keep
+    locked."""
+
+    def _leaves(self, picked):
+        return [candidate.leaf for _, candidate in picked]
+
+    def test_several_branches_are_proposed_coldest_first(self):
+        a, b = root_node(self.cache, self.a[0]), root_node(self.cache, self.b[0])
+        self.assertEqual(self.ops._max_pinned_tokens, 16)
+        self.assertEqual(self._leaves(self.ops.pick(4)), [a, b])
+        self.assertEqual(self._leaves(self.ops.pick(1)), [a])
+        # Every stage names a branch by its content and length.
+        (key_a, _), (key_b, _) = self.ops.pick(4)
+        self.assertTrue(key_a.endswith(":8") and key_b.endswith(":8"))
+        self.assertNotEqual(key_a, key_b)
+
+    def test_pushes_in_flight_lock_a_bounded_share_of_the_host_pool(self):
+        """With every host-backed session locked for a push, host eviction
+        finds no victim and a write-back drops its subtree."""
+        self.ops._max_pinned_tokens = 8
+        ((_, first),) = self.ops.pick(4)
+        self.assertTrue(self.ops.begin(first, 1))
+        self.assertEqual(self.ops.pick(4), [])
+        b = root_node(self.cache, self.b[0])
+        other = type(first)(b, 8)
+        self.assertFalse(self.ops.has_room(other))
+        self.ops._max_pinned_tokens = 16
+        self.assertTrue(self.ops.has_room(other))
+        self.assertEqual(self._leaves(self.ops.pick(4)), [b])
+        self.ops._max_pinned_tokens = 8
+        self.ops.finish(1, True)
+        self.assertEqual(self._leaves(self.ops.pick(4)), [b])
+
+    def test_one_push_may_run_whatever_its_size(self):
+        self.ops._max_pinned_tokens = 0
+        self.assertEqual(
+            self._leaves(self.ops.pick(4)), [root_node(self.cache, self.a[0])]
+        )
+
+    def test_share_of_the_host_pool_is_configurable(self):
+        from sglang_tpu.disaggregation.decode_dram_offload import stage_prefill_ops
+
+        with (
+            tpu_envs.SGLANG_PD_OFFLOAD_PUSH_PIN_FRACTION.override(0.25),
+            patch.object(stage_prefill_ops, "stage_pool_layout", _layout),
+        ):
+            ops = stage_prefill_ops.StagePushOps(
+                self.ops._ctx, stage=0, stages=1, serving=lambda: True
+            )
+        self.assertEqual(ops._max_pinned_tokens, 8)
+
+    def test_content_is_hashed_once_per_branch_and_length(self):
+        from sglang_tpu.disaggregation.decode_dram_offload import stage_prefill_ops
+
+        with patch.object(
+            stage_prefill_ops, "push_manifest", wraps=stage_prefill_ops.push_manifest
+        ) as manifest:
+            for _ in range(5):
+                self.ops.pick(4)
+        self.assertEqual(manifest.call_count, 2)
+
+    def test_two_branches_under_one_unpushed_prefix_are_not_proposed_together(self):
+        for seq in (1, 2):
+            _, candidate = self._coldest()
+            self.assertTrue(self.ops.begin(candidate, seq))
+            self.ops.finish(seq, True)
+        shared = list(range(400, 404))
+        for room, tail in ((3, [1, 2, 3, 4]), (4, [5, 6, 7, 8])):
+            insert_tokens(self.cache, self.allocator, shared + tail)
+            self.ops.note_decode_of(
+                pushed_req(room=room, tokens=shared + tail), recalled=False
+            )
+        self.cache.evict(EvictParams(num_tokens=12))
+        self.assertEqual(len(self.ops.pick(4)), 1)
 
 
 class TestTrace(CustomTestCase):

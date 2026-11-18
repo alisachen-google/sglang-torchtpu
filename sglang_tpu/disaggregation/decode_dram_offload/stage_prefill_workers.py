@@ -7,7 +7,7 @@ wire is behind ``ops`` (stage_prefill_ops.py), so this module has no torch
 and its test drives a simulated ring of stages.
 
 Push, per branch:
-    every stage proposes its coldest pushable leaf  ->  all proposed the same:
+    every stage proposes its coldest pushable leaves  ->  all proposed the same:
     each locks the path, registers its pages and sends its share to the decode
     rank that hosts its pool  ->  every stage knows its outcome: the branch is
     stored only if no stage failed.
@@ -100,10 +100,11 @@ class _Push:
 
 class StagePushCore:
     """``ops``:
-    pick() -> Optional[(key, leaf)]: this stage's coldest pushable leaf now,
-        and a key that is equal on stages that picked the same branch at the
-        same length; None when it would not push (not serving, no host
-        pressure, nothing pushable).
+    pick(limit) -> [(key, leaf)]: up to ``limit`` of this stage's pushable
+        leaves now, coldest first, each with a key that is equal on stages
+        that picked the same branch at the same length; none when it would
+        not push (not serving, no host pressure, nothing pushable, no room
+        beside the pushes in flight).
     has_room(leaf) -> bool: whether its push can begin beside the pushes in
         flight; from the tree and those pushes alone.
     still_pushable(leaf) -> bool: from the tree alone; False also for a leaf
@@ -137,9 +138,7 @@ class StagePushCore:
 
     def votes(self, votes: Votes) -> None:
         if len(self._pushes) < MAX_INFLIGHT:
-            picked = self._ops.pick()
-            if picked is not None:
-                key, leaf = picked
+            for key, leaf in self._ops.pick(MAX_INFLIGHT - len(self._pushes)):
                 self._proposed[key] = leaf
                 self._proposed.move_to_end(key)
                 if len(self._proposed) > _REMEMBERED:
@@ -176,7 +175,7 @@ class StagePushCore:
                         name,
                         "push_held",
                         key=name[5:],
-                        reason="max_inflight" if full else "push_in_flight",
+                        reason="max_inflight" if full else "no_room",
                     )
                 continue
             self._begun.act(name)

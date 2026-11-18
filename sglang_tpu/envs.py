@@ -551,6 +551,11 @@ class TpuEnvs:
     # line per push, recall, host eviction of a session and decode offer, on
     # one rank of each engine (disaggregation/decode_dram_offload/offload_trace.py).
     SGLANG_PD_OFFLOAD_TRACE = EnvBool(False)
+    # KV offload to decode DRAM behind a pipeline-parallel prefill: the share
+    # of a stage's host pool that pushes in flight may keep host-locked
+    # together. Host eviction skips a locked page, so the rest stays free for
+    # the stage's own write-backs. One push may always run, whatever its size.
+    SGLANG_PD_OFFLOAD_PUSH_PIN_FRACTION = EnvFloat(0.5)
     # Muse expert layout for the megakernel: tp | ep | auto
     # (auto: ep when the server's EP size > 1). muse_megakernel/moe_mode.py.
     SGLANG_TPU_MUSE_MOE_MODE = EnvStr("auto")

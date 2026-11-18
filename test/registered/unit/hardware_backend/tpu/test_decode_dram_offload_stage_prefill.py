@@ -79,8 +79,9 @@ class _Ops:
         self.log.append((self.ring.slot, *what))
 
     # push
-    def pick(self):
-        return self.pick_result
+    def pick(self, limit=1):
+        picked = self.pick_result or []
+        return ([picked] if isinstance(picked, tuple) else list(picked))[:limit]
 
     def has_room(self, leaf):
         return leaf not in self.ring.no_room
@@ -287,6 +288,26 @@ class TestPush(unittest.TestCase):
         ring.step(5)
         begun = ring.same_on_every_stage(self, "begin")
         self.assertEqual([e[1:] for e in begun], [("begin", "leaf1", 1)])
+
+    def test_branches_proposed_together_begin_together(self):
+        ring = _Ring()
+        for ops in ring.ops:
+            ops.pick_result = [("k1", "leaf1"), ("k2", "leaf2")]
+        ring.step(6)
+        begun = ring.same_on_every_stage(self, "begin")
+        self.assertEqual(
+            [e[1:] for e in begun], [("begin", "leaf1", 1), ("begin", "leaf2", 2)]
+        )
+        self.assertEqual(begun[0][0], begun[1][0])
+
+    def test_a_stage_proposes_no_more_than_pushes_may_begin(self):
+        ring = _Ring()
+        many = [(f"k{n}", f"leaf{n}") for n in range(workers.MAX_INFLIGHT + 3)]
+        for ops in ring.ops:
+            ops.pick_result = many
+        ring.step(12)
+        begun = ring.same_on_every_stage(self, "begin")
+        self.assertEqual(len(begun), workers.MAX_INFLIGHT)
 
     def _push_once(self, ring):
         """Propose, begin and store the branch; then nobody proposes it."""
