@@ -85,6 +85,7 @@ def _manifest(header: Any) -> Tuple[int, int]:
             header.cache_salt,
             header.stages,
             header.window_pages,
+            tuple(getattr(header, "window_ends", ()) or ()),
         )
     )
     digest = hashlib.blake2b(text.encode(), digest_size=16).digest()
@@ -103,8 +104,27 @@ class StagePush:
     parts: Dict[int, Any] = field(default_factory=dict)
     manifest: Optional[Tuple[int, int]] = None
 
+    def window_ends(self, page_size: int) -> List[int]:
+        """The pages of the branch each pushed window ends after, ascending;
+        the last is the whole branch. One window, at the end, unless the
+        header names more."""
+        pages = len(self.header.tokens) // page_size
+        ends = list(getattr(self.header, "window_ends", ()) or ())
+        return ends if ends and ends[-1] == pages and ends == sorted(ends) else [pages]
+
+    def window_spans(self, page_size: int) -> Dict[int, Tuple[int, int]]:
+        """Window end -> (offset, pages) of that window in a part's
+        ``swa_blocks``; a window is whole, or the branch up to there when
+        that is shorter."""
+        spans, offset = {}, 0
+        for end in self.window_ends(page_size):
+            pages = min(end, self.header.window_pages)
+            spans[end] = (offset, pages)
+            offset += pages
+        return spans
+
     def window_len(self, page_size: int) -> int:
-        return min(len(self.header.tokens) // page_size, self.header.window_pages)
+        return sum(pages for _, pages in self.window_spans(page_size).values())
 
 
 class StagePoolSet:
@@ -322,6 +342,9 @@ class DecodeStageBranchReceiver:
             stage in push.parts
             and len(push.parts[stage].blocks) == pages
             and len(push.parts[stage].swa_blocks) == push.window_len(self._page_size)
+            # Every stage brings the same windows.
+            and list(getattr(push.parts[stage], "window_ends", ()) or ())
+            == list(getattr(header, "window_ends", ()) or ())
             for stage in hosted
         )
 
@@ -390,7 +413,12 @@ class DecodeStageBranchReceiver:
             self._trace_push(key, header, "declined", "max_inflight")
             return False
         busy = self.store.stats["busy"]
-        landing = self.store.reserve(scope, header.tokens, with_window=with_window)
+        landing = self.store.reserve(
+            scope,
+            header.tokens,
+            with_window=with_window,
+            window_ends=push.window_ends(self._page_size)[:-1],
+        )
         evicted = self._take_traced_evictions()
         if landing is None:
             self.stats["declined"] += 1
@@ -478,11 +506,18 @@ class DecodeStageBranchReceiver:
         # sidecar's pages have the ids of the pool it follows on both sides.
         reads = []
         full = (part.blocks[landing.first_new_page :], landing.new_pages)
-        window = (
-            (part.swa_blocks, landing.window[: len(part.swa_blocks)])
-            if landing.window is not None
-            else None
-        )
+        # The windows this landing takes, of those the part brings: the ones
+        # inside the branch that the index lacks, then the one at its end.
+        spans = entry.push.window_spans(self._page_size)
+        taken = list(landing.checkpoints)
+        if landing.window is not None:
+            taken.append((max(spans), landing.window))
+        remote, local = [], []
+        for end, ids in taken:
+            offset, pages = spans[end]
+            remote += part.swa_blocks[offset : offset + pages]
+            local += ids[:pages]
+        window = (remote, local) if remote else None
         if landing.new_pages:
             reads.append((False, False, part.address, *full))
             if getattr(part, "draft_layout", None) is not None:
@@ -550,6 +585,7 @@ class DecodeStageBranchReceiver:
                     "" if received else "read_failed",
                     new_pages=len(landing.new_pages),
                     reused_pages=landing.first_new_page,
+                    windows=len(landing.checkpoints) + (landing.window is not None),
                     evicted=entry.evicted,
                 )
             self._ack(entry.push, stored=bool(received))

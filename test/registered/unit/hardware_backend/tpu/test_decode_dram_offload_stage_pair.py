@@ -987,6 +987,97 @@ class TestStagePushesASharedPrefixByItself(_StagePushOpsFixture, CustomTestCase)
         self.assertFalse(self.ops.still_pushable(fork))
 
 
+class TestStagePushesTheWindowsInsideABranch(_StagePushOpsFixture, CustomTestCase):
+    """A hybrid model resumes only where a window ends. The prefill keeps the
+    window of every evicted node, so a push brings the windows that end
+    inside its branch too, and a request that parts from the branch can
+    resume at the last one it shares. This tree has no windows: the lookups
+    of window pages are doubles."""
+
+    def setUp(self):
+        from sglang_tpu.disaggregation.decode_dram_offload import stage_prefill_ops
+
+        super().setUp()
+        self.module = stage_prefill_ops
+        self.session = list(range(300, 312))
+        for end in (4, 8, 12):
+            insert_tokens(self.cache, self.allocator, self.session[:end])
+        self.ops.note_decode_of(pushed_req(room=3, tokens=self.session), recalled=False)
+        self.cache.evict(EvictParams(num_tokens=12))
+        for seq in (1, 2):
+            _, candidate = self._coldest()
+            self.assertTrue(self.ops.begin(candidate, seq))
+            self.ops.finish(seq, True)
+        self.ops._window_checkpoints = True
+        real = stage_prefill_ops.host_pages
+        self.missing = set()
+
+        def host_pages(cache, pool, node, *, component=FULL, tail_tokens=None):
+            if component == FULL:
+                return real(cache, pool, node)
+            depth = len(radix_host_ops.path_tokens(cache, node))
+            return None if depth in self.missing else [9000 + depth]
+
+        for name, double in (
+            ("host_pages", host_pages),
+            ("window_host_pages", lambda *args, **kwargs: [7000]),
+            ("_WINDOW_SPACING_TOKENS", 4),
+        ):
+            patcher = patch.object(stage_prefill_ops, name, double)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_the_push_brings_every_window_the_stage_holds(self):
+        ((key, candidate),) = self.ops.pick(4)
+        self.assertEqual(candidate.window_ends, (4, 8))
+        self.assertIn(":w", key)
+        self.assertTrue(self.ops.still_pushable(candidate))
+        self.assertTrue(self.ops.begin(candidate, 3))
+        sent = self.ops._ctx.channel.send_stage_push.call_args.kwargs
+        self.assertEqual(sent["window_ends"], [4, 8, 12])
+        self.assertEqual(sent["swa_blocks"], [9004, 9008, 7000])
+        registered = [
+            call.args[2]
+            for call in self.ops._ctx.channel.register_host_read.call_args_list
+            if call.kwargs.get("swa")
+        ]
+        self.assertEqual(registered[-1], [9004, 9008, 7000])
+
+    def test_stages_agree_on_the_windows_through_the_key(self):
+        ((with_both, _),) = self.ops.pick(4)
+        self.missing.add(8)
+        ((with_one, candidate),) = self.ops.pick(4)
+        self.assertEqual(candidate.window_ends, (4,))
+        self.assertNotEqual(with_both, with_one)
+
+    def test_windows_that_changed_before_the_verdict_make_the_proposal_stale(self):
+        ((_, candidate),) = self.ops.pick(4)
+        self.missing.add(4)
+        self.assertFalse(self.ops.still_pushable(candidate))
+
+    def test_switched_off_the_push_brings_the_window_at_its_end(self):
+        self.ops._window_checkpoints = False
+        ((key, candidate),) = self.ops.pick(4)
+        self.assertEqual(candidate.window_ends, ())
+        self.assertNotIn(":w", key)
+        self.assertTrue(self.ops.begin(candidate, 3))
+        sent = self.ops._ctx.channel.send_stage_push.call_args.kwargs
+        self.assertEqual((sent["window_ends"], sent["swa_blocks"]), ([], [7000]))
+
+    def test_the_switch_is_read_at_start_and_needs_a_hybrid_model(self):
+        self.assertFalse(
+            self.module.StagePushOps.__init__.__defaults__ is None
+            and tpu_envs.SGLANG_PD_OFFLOAD_WINDOW_CHECKPOINTS.get() is False
+        )
+        with patch.object(self.module, "stage_pool_layout", _layout):
+            ops = self.module.StagePushOps(
+                self.ops._ctx, stage=0, stages=1, serving=lambda: True
+            )
+        # A full-attention model has no window to bring.
+        self.assertFalse(ops._window_checkpoints)
+        self.assertFalse(ops._push_forks)
+
+
 class TestTrace(CustomTestCase):
     """SGLANG_PD_OFFLOAD_TRACE: one line per event of a session's way to the
     decode and back, on stage zero and on the decode's rank zero."""

@@ -155,6 +155,9 @@ class PageByteCheck:
 _READY_TIMEOUT_S = 30.0
 
 
+# Arbitrary: tokens between two windows pushed from inside a branch. A request
+# that parts from the branch computes at most this much, and a node, again.
+_WINDOW_SPACING_TOKENS = 4096
 # Arbitrary: the free share of a stage's host pool below which it pushes.
 # A stage computes about 25k to 50k tokens a second and a push needs about
 # 3 s from its proposal: a quarter of a 565k-token pool is that lead.
@@ -172,6 +175,8 @@ class _Candidate(msgspec.Struct):
     # For a fork (a shared prefix, pushed ahead of the branches below it):
     # the decode ranks of one of those branches. None for a leaf.
     fork_peers: Any = None
+    # The pages after which the windows inside the branch end, as proposed.
+    window_ends: Tuple[int, ...] = ()
 
 
 class _PushState(msgspec.Struct):
@@ -248,7 +253,13 @@ class StagePushOps:
         # A hybrid model resumes only where a window ends, and a pushed
         # branch brings one window, at its end: a prefix that branches share
         # is pushed by itself first, or no other branch could resume from it.
-        self._push_forks = bool(ctx.window_tokens)
+        # With the windows inside a branch pushed along (below), any length
+        # they end at is resumable and the prefix needs no push of its own.
+        self._window_checkpoints = (
+            bool(ctx.window_tokens)
+            and tpu_envs.SGLANG_PD_OFFLOAD_WINDOW_CHECKPOINTS.get()
+        )
+        self._push_forks = bool(ctx.window_tokens) and not self._window_checkpoints
         self._tracer = ctx.tracer
 
     # ----- tracking, from the hooks ------------------------------------------------
@@ -375,6 +386,41 @@ class StagePushOps:
         )
         return None if window is None else tokens
 
+    def _windows_inside(self, leaf: Any) -> List[Tuple[int, List[int]]]:
+        """(pages it ends after, its SWA host pages) of every window that
+        ends at a node end inside the path of ``leaf`` and is whole in host
+        RAM, at least ``_WINDOW_SPACING_TOKENS`` apart. A hybrid model
+        resumes only where a window ends: pushed with the branch, these let
+        a request that shares only its beginning resume from it. The
+        prefill keeps upstream's window of every evicted node, so they are
+        there to send; none can be computed later from the pages alone."""
+        ctx = self._ctx
+        if not self._window_checkpoints:
+            return []
+        found, depth, last = [], 0, 0
+        nodes = path_nodes(ctx.cache, leaf)
+        total = sum(len(node.key) for node in nodes)
+        for node in reversed(nodes[1:]):
+            depth += len(node.key)
+            if (
+                depth < ctx.window_tokens
+                or depth - last < _WINDOW_SPACING_TOKENS
+                # Not into the window at the end of the branch.
+                or total - depth < ctx.window_tokens
+            ):
+                continue
+            pages = host_pages(
+                ctx.cache,
+                ctx.swa_host_pool,
+                node,
+                component=ComponentType.SWA,
+                tail_tokens=ctx.window_tokens,
+            )
+            if pages is not None:
+                found.append((depth // ctx.page_size, pages))
+                last = depth
+        return found
+
     def _decode_holds(self, node: Any) -> bool:
         """Whether the node is on a path the decode holds. A split puts a new
         node above the old one, which keeps its place in ``_covered``: the
@@ -458,7 +504,12 @@ class StagePushOps:
                     group.append((key, _Candidate(node, tokens, sid, peers)))
                     continue
                 key, sid = self._key_of(node, tokens)
-                group.append((key, _Candidate(node, tokens, sid)))
+                ends = tuple(end for end, _ in self._windows_inside(node))
+                if ends:
+                    # The stages must bring the same windows: part of the key.
+                    digest = hashlib.blake2b(repr(ends).encode(), digest_size=4)
+                    key += f":w{digest.hexdigest()}"
+                group.append((key, _Candidate(node, tokens, sid, window_ends=ends)))
             for key, candidate in sorted(group, key=lambda entry: entry[0]):
                 if len(picked) == limit:
                     break
@@ -547,6 +598,8 @@ class StagePushOps:
             return "path_not_whole_in_host"
         if len(held[0]) != candidate.num_tokens:
             return "length_changed"
+        if candidate.window_ends != tuple(e for e, _ in self._windows_inside(node)):
+            return "windows_changed"
         # Its push began at an earlier verdict for the same key.
         if self._pushed_len.get(node) == candidate.num_tokens:
             return "already_pushed"
@@ -555,6 +608,11 @@ class StagePushOps:
     def begin(self, candidate: _Candidate, seq: int) -> bool:
         ctx, node = self._ctx, candidate.leaf
         path, pages, swa_pages = self._pages_of(node)
+        # The windows that end inside the branch go first, then the one at
+        # its end.
+        inside = self._windows_inside(node) if swa_pages else []
+        windows = [page for _, window in inside for page in window] + swa_pages
+        window_ends = [end for end, _ in inside] + [len(pages)] if inside else []
         # Not again at this length, stored or not.
         self._pushed_len[node] = len(path)
         push = _PushState(
@@ -574,17 +632,18 @@ class StagePushOps:
                 sid=push.sid,
                 len=len(path),
                 pages=len(pages),
-                swa_pages=len(swa_pages),
+                swa_pages=len(windows),
+                windows=len(inside) + bool(swa_pages),
                 pushes_inflight=len(self._pushes),
             )
         uuid = prefill_dram_victim_pusher._transfer_uuid(self._namespace, seq)
         # (window, draft sidecar, page ids): a sidecar is registered at the
         # ids of the pool it follows, under the same UUID.
-        kinds = [(False, False, pages), (True, False, swa_pages)]
+        kinds = [(False, False, pages), (True, False, windows)]
         if self._draft_pool is not None:
             kinds.append((False, True, pages))
         if self._draft_swa_pool is not None:
-            kinds.append((True, True, swa_pages))
+            kinds.append((True, True, windows))
         for swa, draft, part in kinds:
             if not part:
                 continue
@@ -619,7 +678,8 @@ class StagePushOps:
             stages=self._stages,
             tokens=path,
             blocks=pages,
-            swa_blocks=swa_pages,
+            swa_blocks=windows,
+            window_ends=window_ends,
             uuid=uuid,
             extra_key=node.key.extra_key,
             cache_salt=node.key.cache_salt,

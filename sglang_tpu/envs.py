@@ -551,6 +551,12 @@ class TpuEnvs:
     # line per push, recall, host eviction of a session and decode offer, on
     # one rank of each engine (disaggregation/decode_dram_offload/offload_trace.py).
     SGLANG_PD_OFFLOAD_TRACE = EnvBool(False)
+    # KV offload to decode DRAM behind a pipeline-parallel prefill, hybrid
+    # sliding-window models: a push also brings the windows that end inside
+    # its branch, where the prefill holds them, so that a request that shares
+    # only the beginning of the branch can resume from it. 0: the window at
+    # the end of the branch alone.
+    SGLANG_PD_OFFLOAD_WINDOW_CHECKPOINTS = EnvBool(True)
     # KV offload to decode DRAM behind a pipeline-parallel prefill: the share
     # of a stage's host pool that pushes in flight may keep host-locked
     # together. Host eviction skips a locked page, so the rest stays free for
