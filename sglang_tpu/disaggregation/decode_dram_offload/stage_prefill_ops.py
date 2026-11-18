@@ -165,6 +165,9 @@ class _Candidate(msgspec.Struct):
     num_tokens: int
     # With a trace: the session's name (offload_trace.sid).
     sid: str = ""
+    # For a fork (a shared prefix, pushed ahead of the branches below it):
+    # the decode ranks of one of those branches. None for a leaf.
+    fork_peers: Any = None
 
 
 class _PushState(msgspec.Struct):
@@ -238,6 +241,10 @@ class StagePushOps:
         # Leaf -> (path tokens, key, trace name) of its last proposal.
         self._keys = weakref.WeakKeyDictionary()
         self._traced_keys: set = set()
+        # A hybrid model resumes only where a window ends, and a pushed
+        # branch brings one window, at its end: a prefix that branches share
+        # is pushed by itself first, or no other branch could resume from it.
+        self._push_forks = bool(ctx.window_tokens)
         self._tracer = ctx.tracer
 
     # ----- tracking, from the hooks ------------------------------------------------
@@ -359,6 +366,32 @@ class StagePushOps:
         )
         return None if window is None else tokens
 
+    def _decode_holds(self, node: Any) -> bool:
+        """Whether the node is on a path the decode holds. A split puts a new
+        node above the old one, which keeps its place in ``_covered``: the
+        new one is the beginning of the same path."""
+        if node in self._covered:
+            return True
+        if any(child in self._covered for child in node.children.values()):
+            self._covered.add(node)
+            return True
+        return False
+
+    def _unpushed_fork(self, leaf: Any) -> Optional[Tuple[Any, int]]:
+        """(node, tokens) of the shallowest node above ``leaf`` where branches
+        part, whose path the decode does not hold and which is whole in host
+        RAM with the window that ends there; None if there is none. The
+        shallowest first: a deeper one pushed first would bring the pages of
+        this one without its window, and it would be left without for good."""
+        found = None
+        for node in path_nodes(self._ctx.cache, leaf)[1:]:
+            if len(node.children) < 2 or self._decode_holds(node):
+                continue
+            tokens = self._held_whole(node)
+            if tokens is not None and self._pushed_len.get(node) != tokens:
+                found = (node, tokens)
+        return found
+
     def pick(self, limit: int = 1) -> List[Tuple[str, _Candidate]]:
         """Up to ``limit`` branches to push, coldest first. More than the
         coldest: host eviction takes the coldest leaf next, and a verdict
@@ -407,6 +440,14 @@ class StagePushOps:
                 tokens = self._held_whole(node)
                 if tokens is None or self._pushed_len.get(node) == tokens:
                     continue
+                fork = self._unpushed_fork(node) if self._push_forks else None
+                if fork is not None:
+                    peers, (node, tokens) = self._routes[node], fork
+                    key, sid = self._key_of(node, tokens)
+                    if node in busy or any(key == k for k, _ in group + picked):
+                        continue
+                    group.append((key, _Candidate(node, tokens, sid, peers)))
+                    continue
                 key, sid = self._key_of(node, tokens)
                 group.append((key, _Candidate(node, tokens, sid)))
             for key, candidate in sorted(group, key=lambda entry: entry[0]):
@@ -426,6 +467,7 @@ class StagePushOps:
                         sid=candidate.sid,
                         len=candidate.num_tokens,
                         key=key,
+                        fork=candidate.fork_peers is not None,
                         host_free=self._ctx.host_pool.available_size(),
                     )
             self._traced_keys = keys
@@ -465,7 +507,7 @@ class StagePushOps:
             node
             for leaf, _ in others
             for node in path_nodes(self._ctx.cache, leaf)
-            if node not in self._covered
+            if not self._decode_holds(node)
         }
         return not any(
             node in landing for node in path_nodes(self._ctx.cache, candidate.leaf)
@@ -483,7 +525,11 @@ class StagePushOps:
         """Empty when the candidate is the branch it was proposed as."""
         node = candidate.leaf
         live = is_live_host_backed_leaf(self._ctx.cache, node)
-        if not live:
+        if candidate.fork_peers is not None:
+            # A fork has branches below it; one that lost them all is a leaf.
+            if live is None:
+                return "fork_evicted"
+        elif not live:
             if live is None:
                 return "leaf_evicted"
             return "leaf_extended" if node.children else "leaf_not_in_host"
@@ -557,7 +603,7 @@ class StagePushOps:
                     scope, path, ctx.swa_host_pool, swa_pages, "window"
                 )
         sent = ctx.channel.send_stage_push(
-            peers=self._routes[node],
+            peers=candidate.fork_peers or self._routes[node],
             prefill=self._namespace,
             seq=seq,
             stage=self._stage,

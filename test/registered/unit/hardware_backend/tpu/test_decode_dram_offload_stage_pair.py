@@ -689,8 +689,9 @@ class TestPageByteCheck(CustomTestCase):
         self.assertEqual(sum(check.stats.values()), 0)
 
 
-class TestStagePushOps(CustomTestCase):
-    """What one stage does to its tree for a push, on a real tree."""
+class _StagePushOpsFixture:
+    """One stage's push ops on a real tree that holds two sessions in host
+    RAM, ``a`` colder than ``b``."""
 
     def setUp(self):
         from sglang_tpu.disaggregation.decode_dram_offload import stage_prefill_ops
@@ -717,6 +718,10 @@ class TestStagePushOps(CustomTestCase):
     def _coldest(self):
         return self.ops.pick()[0]
 
+
+class TestStagePushOps(_StagePushOpsFixture, CustomTestCase):
+    """What one stage does to its tree for a push, on a real tree."""
+
     def test_a_push_that_began_is_not_begun_again_by_a_late_verdict(self):
         """A verdict that comes back after a gap is applied again; the tree
         says that the push of this length began."""
@@ -732,7 +737,9 @@ class TestStagePushOps(CustomTestCase):
         self.assertEqual(len(self.ops._pushed_len), 0)
 
 
-class TestStageDoesNotPushWhatTheDecodeWillNotRead(TestStagePushOps):
+class TestStageDoesNotPushWhatTheDecodeWillNotRead(
+    _StagePushOpsFixture, CustomTestCase
+):
     """A registration the decode reads nothing of ends only at its native
     deadline, and the path stays host-locked until then."""
 
@@ -807,7 +814,7 @@ class TestStageDoesNotPushWhatTheDecodeWillNotRead(TestStagePushOps):
         self.assertTrue(self.ops.has_room(two))
 
 
-class TestStagePushesAheadOfEviction(TestStagePushOps):
+class TestStagePushesAheadOfEviction(_StagePushOpsFixture, CustomTestCase):
     """Host eviction takes the coldest leaf next and a verdict comes a ring
     later. A stage proposes the leaves behind the coldest too, as many as
     pushes may begin, within the share of its host pool that pushes may keep
@@ -884,6 +891,88 @@ class TestStagePushesAheadOfEviction(TestStagePushOps):
             )
         self.cache.evict(EvictParams(num_tokens=12))
         self.assertEqual(len(self.ops.pick(4)), 1)
+
+
+class TestStagePushesASharedPrefixByItself(_StagePushOpsFixture, CustomTestCase):
+    """A hybrid sliding-window model resumes only where a window ends, and a
+    pushed branch brings one window, at its end. Two requests that share a
+    document and then differ could not resume from the other's branch: the
+    decode held the document's pages without a window at its end (seen:
+    "window_missing" on every second visit of a document). The prefix where
+    branches part is pushed first, with its window."""
+
+    def setUp(self):
+        super().setUp()
+        # The older sessions are stored and out of the way.
+        for seq in (1, 2):
+            _, candidate = self._coldest()
+            self.assertTrue(self.ops.begin(candidate, seq))
+            self.ops.finish(seq, True)
+        self.shared = list(range(400, 404))
+        self.visits = [self.shared + [1, 2, 3, 4], self.shared + [5, 6, 7, 8]]
+        # As on a hybrid model; this tree has no window to bring.
+        self.ops._push_forks = True
+
+    def _visit(self, room, tokens):
+        insert_tokens(self.cache, self.allocator, tokens)
+        self.ops.note_decode_of(pushed_req(room=room, tokens=tokens), recalled=False)
+
+    def _store(self, candidate, seq):
+        self.assertTrue(self.ops.still_pushable(candidate))
+        self.assertTrue(self.ops.begin(candidate, seq))
+        self.ops.finish(seq, True)
+
+    def test_prefix_goes_first_then_the_branches_together(self):
+        for room, tokens in enumerate(self.visits, 3):
+            self._visit(room, tokens)
+        self.cache.evict(EvictParams(num_tokens=12))
+        ((key, fork),) = self.ops.pick(4)
+        self.assertEqual(fork.num_tokens, 4)
+        self.assertEqual(len(fork.leaf.children), 2)
+        self.assertTrue(key.endswith(":4"))
+        self.assertTrue(self.ops.begin(fork, 3))
+        sent = self.ops._ctx.channel.send_stage_push.call_args.kwargs
+        self.assertEqual((sent["tokens"], len(sent["blocks"])), (self.shared, 4))
+        self.assertEqual(sent["peers"], (1, {0: "tcp://d0"}))
+        # The branches wait for the prefix they share.
+        self.assertEqual(self.ops.pick(4), [])
+        self.ops.finish(3, True)
+        branches = self.ops.pick(4)
+        self.assertEqual([c.num_tokens for _, c in branches], [8, 8])
+        self.assertTrue(all(c.fork_peers is None for _, c in branches))
+
+    def test_a_single_branch_is_pushed_whole(self):
+        self._visit(3, self.visits[0])
+        self.cache.evict(EvictParams(num_tokens=8))
+        ((_, branch),) = self.ops.pick(4)
+        self.assertEqual((branch.num_tokens, branch.fork_peers), (8, None))
+
+    def test_a_prefix_the_decode_holds_is_not_pushed_again(self):
+        self._visit(3, self.visits[0])
+        self.cache.evict(EvictParams(num_tokens=8))
+        self._store(self._coldest()[1], 3)
+        self._visit(4, self.visits[1])
+        self.cache.evict(EvictParams(num_tokens=8))
+        ((_, branch),) = self.ops.pick(4)
+        self.assertEqual((branch.num_tokens, branch.fork_peers), (8, None))
+
+    def test_full_attention_model_pushes_no_prefix_by_itself(self):
+        self.ops._push_forks = False
+        for room, tokens in enumerate(self.visits, 3):
+            self._visit(room, tokens)
+        self.cache.evict(EvictParams(num_tokens=12))
+        ((_, branch),) = self.ops.pick(4)
+        self.assertEqual((branch.num_tokens, branch.fork_peers), (8, None))
+
+    def test_fork_that_was_evicted_before_the_verdict_is_stale(self):
+        for room, tokens in enumerate(self.visits, 3):
+            self._visit(room, tokens)
+        self.cache.evict(EvictParams(num_tokens=12))
+        ((_, fork),) = self.ops.pick(4)
+        self.assertTrue(self.ops.still_pushable(fork))
+        self.cache.evict_host(28, FULL)
+        self.assertEqual(host_hit(self.cache, self.visits[0]), 0)
+        self.assertFalse(self.ops.still_pushable(fork))
 
 
 class TestTrace(CustomTestCase):
