@@ -12,6 +12,11 @@ How: one greppable line per event, ``[dram-offload-trace] ev=<event> k=v ...``,
      sent; ``len`` is the tokens of the branch the event is about, ``room``
      the bootstrap room of a request.
 
+``bootstrap`` is what the prefill's tiers hold of a request's prompt when it
+leaves bootstrap (after a recall was inserted); ``admit`` is what the request
+was served from, at its first checkpoint: the two differ when the prefix
+arrived or left in between, and a request aborted in between has no ``admit``.
+
 A worker holds a ``Tracer`` or None and emits only with one, so the offload
 does nothing more with the trace off. No torch and no transport here.
 """

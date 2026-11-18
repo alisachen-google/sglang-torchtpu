@@ -661,6 +661,24 @@ def _checkpoint(upstream, cache, req, **kwargs):
         extension, (PrefillDramOffloadExtension, PipelinePrefillOffloadExtension)
     ):
         extension.push.track_host_leaf(req)
+        tracer = extension.push._tracer
+        if isinstance(tracer, offload_trace.Tracer) and not getattr(
+            req, "_pd_offload_admit_traced", False
+        ):
+            # The first checkpoint of an admitted request: what it was served
+            # from, which is what the engine's cached-token metric counts. A
+            # prefix can arrive between bootstrap and admission (a request of
+            # the same document that ran first), and a request can be
+            # aborted in between.
+            req._pd_offload_admit_traced = True
+            tracer.emit(
+                "admit",
+                room=req.bootstrap_room,
+                sid=offload_trace.sid(req.origin_input_ids),
+                prompt=len(req.origin_input_ids),
+                device=req.cached_tokens_device,
+                host=req.cached_tokens_host,
+            )
     return result
 
 

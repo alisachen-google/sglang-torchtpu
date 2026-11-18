@@ -1136,6 +1136,29 @@ class TestTrace(CustomTestCase):
         self.assertLess(order.index("push_done"), order.index("host_evict"))
         self.assertLess(order.index("host_evict"), order.index("recall_decision"))
 
+    def test_admission_says_what_a_request_was_served_from(self):
+        with tpu_envs.SGLANG_PD_OFFLOAD_TRACE.override(True):
+            pair = _Pair(self)
+        stage = pair.stages[0]
+        req = pushed_req(room=5, tokens=self.SESSION)
+        req.cached_tokens_device, req.cached_tokens_host = 4, 8
+        with self.assertLogs(self.LOGGER, "INFO") as logs:
+            for _ in range(2):
+                dram_offload_hooks._checkpoint(
+                    lambda cache, req: None, stage.cache, req
+                )
+        (event,) = [e for e in self._events(logs.output) if e["ev"] == "admit"]
+        self.assertEqual(
+            (event["room"], event["prompt"], event["device"], event["host"]),
+            ("5", "16", "4", "8"),
+        )
+        # Untraced stages and engines emit nothing.
+        other = pushed_req(room=6, tokens=self.SESSION)
+        with self.assertNoLogs(self.LOGGER, "INFO"):
+            dram_offload_hooks._checkpoint(
+                lambda cache, req: None, pair.stages[1].cache, other
+            )
+
     def test_decode_says_why_it_offers_nothing(self):
         with tpu_envs.SGLANG_PD_OFFLOAD_TRACE.override(True):
             pair = _Pair(self)
