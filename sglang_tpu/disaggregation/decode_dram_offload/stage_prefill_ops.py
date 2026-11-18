@@ -155,6 +155,10 @@ class PageByteCheck:
 _READY_TIMEOUT_S = 30.0
 
 
+# Arbitrary: the free share of a stage's host pool below which it pushes.
+# A stage computes about 25k to 50k tokens a second and a push needs about
+# 3 s from its proposal: a quarter of a 565k-token pool is that lead.
+_PUSH_LEAD_POOL_FRACTION = 0.25
 # Arbitrary: how many of the coldest host-backed leaves a stage looks at for
 # its proposals of a slot; what eviction left of one session is several.
 _PICK_FROM_COLDEST = 16
@@ -295,15 +299,20 @@ class StagePushOps:
     # ----- ops ---------------------------------------------------------------------
 
     def _under_host_pressure(self) -> bool:
+        """Whether to push now. Ahead of the first eviction: a push takes a
+        ring for its verdict and seconds for its pages, and until it settles
+        its path is locked, so that eviction takes the next session instead.
+        Begun with ``_PUSH_LEAD_POOL_FRACTION`` of the pool still free, it
+        is stored before the pool is full."""
         ctx = self._ctx
-        return (
-            ctx.host_pool.available_size()
-            < prefill_dram_victim_pusher._PUSH_FULL_FREE_TOKENS
-            or (
-                ctx.swa_host_pool is not None
-                and ctx.swa_host_pool.available_size()
-                < prefill_dram_victim_pusher._PUSH_SWA_FREE_WINDOWS * ctx.window_tokens
-            )
+        lead = max(
+            prefill_dram_victim_pusher._PUSH_FULL_FREE_TOKENS,
+            int(_PUSH_LEAD_POOL_FRACTION * ctx.host_pool.size),
+        )
+        return ctx.host_pool.available_size() < lead or (
+            ctx.swa_host_pool is not None
+            and ctx.swa_host_pool.available_size()
+            < prefill_dram_victim_pusher._PUSH_SWA_FREE_WINDOWS * ctx.window_tokens
         )
 
     def _pages_of(self, node: Any) -> Optional[Tuple[List[int], List[int], List[int]]]:

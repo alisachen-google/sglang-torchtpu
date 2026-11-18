@@ -19,6 +19,7 @@ from sglang_tpu.disaggregation.decode_dram_offload import (
     decode_stage_branches,
     dram_offload_hooks,
     offload_trace,
+    prefill_dram_victim_pusher,
     radix_host_ops,
     stage_pool_builder,
 )
@@ -849,6 +850,17 @@ class TestStagePushesAheadOfEviction(_StagePushOpsFixture, CustomTestCase):
         self.ops._max_pinned_tokens = 8
         self.ops.finish(1, True)
         self.assertEqual(self._leaves(self.ops.pick(4)), [b])
+
+    def test_pushes_begin_while_a_share_of_the_pool_is_still_free(self):
+        """Begun only once the pool is full, a push locks its path while
+        eviction already needs room, and eviction takes the next session."""
+        with patch.object(prefill_dram_victim_pusher, "_PUSH_FULL_FREE_TOKENS", 0):
+            # Half of the 32-token pool is free.
+            self.assertEqual(self.ops.pick(4), [])
+            self.host.alloc(8)
+            self.assertEqual(self.ops.pick(4), [])
+            self.host.alloc(1)
+            self.assertEqual(len(self.ops.pick(4)), 2)
 
     def test_one_push_may_run_whatever_its_size(self):
         self.ops._max_pinned_tokens = 0
