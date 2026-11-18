@@ -729,6 +729,81 @@ class TestStagePushOps(CustomTestCase):
         self.assertEqual(len(self.ops._pushed_len), 0)
 
 
+class TestStageDoesNotPushWhatTheDecodeWillNotRead(TestStagePushOps):
+    """A registration the decode reads nothing of ends only at its native
+    deadline, and the path stays host-locked until then."""
+
+    def _two_node_session(self, *, recalled):
+        longer = list(range(300, 308))
+        insert_tokens(self.cache, self.allocator, longer[:4])
+        # As a prefill chunk's checkpoint tracks the leaf of the moment.
+        self.ops.note_decode_of(pushed_req(room=3, tokens=longer[:4]), recalled=False)
+        insert_tokens(self.cache, self.allocator, longer)
+        self.cache.evict(EvictParams(num_tokens=8))
+        self.ops.note_decode_of(pushed_req(room=3, tokens=longer), recalled=recalled)
+        return longer
+
+    def _evict_the_older_sessions_and_the_end_of(self, longer):
+        """Host eviction takes the two older sessions, then the last node of
+        ``longer``: what is left of it is a host-backed leaf again."""
+        self.cache.evict_host(20, FULL)
+        self.assertEqual(host_hit(self.cache, longer), 4)
+
+    def test_what_eviction_left_of_a_stored_branch_is_not_pushed(self):
+        longer = self._two_node_session(recalled=False)
+        for seq in (1, 2, 3):
+            _, candidate = self.ops.pick()
+            self.assertTrue(self.ops.begin(candidate, seq))
+            self.ops.finish(seq, True)
+        self.assertEqual(candidate.num_tokens, 8)
+        self._evict_the_older_sessions_and_the_end_of(longer)
+        self.assertIsNone(self.ops.pick())
+
+    def test_what_eviction_left_of_a_recalled_branch_is_not_pushed(self):
+        longer = self._two_node_session(recalled=True)
+        self._evict_the_older_sessions_and_the_end_of(longer)
+        self.assertIsNone(self.ops.pick())
+
+    def test_what_eviction_left_of_an_unpushed_branch_is_pushed(self):
+        longer = self._two_node_session(recalled=False)
+        self._evict_the_older_sessions_and_the_end_of(longer)
+        _, candidate = self.ops.pick()
+        self.assertEqual(candidate.num_tokens, 4)
+
+    def test_a_branch_waits_for_the_push_of_the_prefix_it_shares(self):
+        """The decode declines a branch that meets a landing in flight."""
+        for seq in (1, 2):
+            _, candidate = self.ops.pick()
+            self.assertTrue(self.ops.begin(candidate, seq))
+            self.ops.finish(seq, True)
+        shared = list(range(400, 404))
+        first, second = shared + [1, 2, 3, 4], shared + [5, 6, 7, 8]
+        for room, tokens in ((3, first), (4, second)):
+            insert_tokens(self.cache, self.allocator, tokens)
+            self.ops.note_decode_of(
+                pushed_req(room=room, tokens=tokens), recalled=False
+            )
+        self.cache.evict(EvictParams(num_tokens=12))
+        _, one = self.ops.pick()
+        self.assertTrue(self.ops.begin(one, 3))
+        # The other branch is host-backed and colder than nothing else, yet
+        # the decode is still landing the prefix.
+        self.assertIsNone(self.ops.pick())
+        other = next(
+            leaf
+            for leaf in self.ops._routes
+            if leaf is not one.leaf and leaf.parent is one.leaf.parent
+        )
+        from sglang_tpu.disaggregation.decode_dram_offload import stage_prefill_ops
+
+        self.assertFalse(self.ops.has_room(stage_prefill_ops._Candidate(other, 8)))
+        self.ops.finish(3, True)
+        _, two = self.ops.pick()
+        self.assertIs(two.leaf, other)
+        # Once the decode holds the prefix, branches below it land together.
+        self.assertTrue(self.ops.has_room(two))
+
+
 class TestTrace(CustomTestCase):
     """SGLANG_PD_OFFLOAD_TRACE: one line per event of a session's way to the
     decode and back, on stage zero and on the decode's rank zero."""

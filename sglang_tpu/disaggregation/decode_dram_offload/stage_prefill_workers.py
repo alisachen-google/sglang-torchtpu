@@ -104,6 +104,8 @@ class StagePushCore:
         and a key that is equal on stages that picked the same branch at the
         same length; None when it would not push (not serving, no host
         pressure, nothing pushable).
+    has_room(leaf) -> bool: whether its push can begin beside the pushes in
+        flight; from the tree and those pushes alone.
     still_pushable(leaf) -> bool: from the tree alone; False also for a leaf
         whose push at this length began already, which is what keeps a
         verdict that comes back after a gap from beginning it twice.
@@ -162,17 +164,22 @@ class StagePushCore:
         for name in names:
             if self._begun.acted_on(name):
                 continue
-            if len(self._pushes) >= MAX_INFLIGHT:
+            # Every stage cast this key, so every stage holds its leaf.
+            leaf = self._proposed.get(name[5:])
+            full = len(self._pushes) >= MAX_INFLIGHT
+            if full or (leaf is not None and not self._ops.has_room(leaf)):
                 # No room now, on every stage alike. The key is not spent: a
                 # later verdict begins the push once one in flight settled.
                 if self._tracer is not None:
                     self._tracer.emit_on_change(
-                        "held", name, "push_held", key=name[5:], reason="max_inflight"
+                        "held",
+                        name,
+                        "push_held",
+                        key=name[5:],
+                        reason="max_inflight" if full else "push_in_flight",
                     )
                 continue
             self._begun.act(name)
-            # Every stage cast this key, so every stage holds its leaf.
-            leaf = self._proposed.get(name[5:])
             if leaf is None or not self._ops.still_pushable(leaf):
                 if self._tracer is not None and leaf is None:
                     self._tracer.emit(

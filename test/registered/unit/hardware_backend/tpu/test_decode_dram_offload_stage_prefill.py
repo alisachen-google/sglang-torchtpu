@@ -82,6 +82,9 @@ class _Ops:
     def pick(self):
         return self.pick_result
 
+    def has_room(self, leaf):
+        return leaf not in self.ring.no_room
+
     def still_pushable(self, leaf):
         return leaf not in self.ring.evicted
 
@@ -123,6 +126,9 @@ class _Ring:
     def __init__(self, stages=4, lag=3, max_inflight_pages=100):
         self.slot = 0
         self.evicted = set()
+        # Leaves whose push cannot begin beside the pushes in flight; a fact
+        # of the tree and of those pushes, so the same on every stage.
+        self.no_room = set()
         self.rooms = [1000]
         self.ops = [_Ops(self, s) for s in range(stages)]
         self.stages = [
@@ -269,6 +275,18 @@ class TestPush(unittest.TestCase):
         ring.step(8)
         begun = ring.same_on_every_stage(self, "begin")
         self.assertEqual(begun[-1][1:], ("begin", f"leaf{workers.MAX_INFLIGHT}", 5))
+
+    def test_a_push_without_room_begins_once_the_room_is_back(self):
+        ring = _Ring()
+        ring.no_room.add("leaf1")
+        self._propose(ring)
+        ring.step(10)
+        self.assertEqual(ring.logs("begin"), [[], [], [], []])
+        self.assertEqual([s.push.stats["stale"] for s in ring.stages], [0] * 4)
+        ring.no_room.clear()
+        ring.step(5)
+        begun = ring.same_on_every_stage(self, "begin")
+        self.assertEqual([e[1:] for e in begun], [("begin", "leaf1", 1)])
 
     def _push_once(self, ring):
         """Propose, begin and store the branch; then nobody proposes it."""

@@ -41,6 +41,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
     leaf_of,
     lock_host_path,
     offer_limit,
+    path_nodes,
     path_tokens,
     prefix_radix_key,
     unlock_host_path,
@@ -221,6 +222,10 @@ class StagePushOps:
         self._routes = weakref.WeakKeyDictionary()
         self._pushed_len = weakref.WeakKeyDictionary()
         self._pushes: Dict[int, _PushState] = {}
+        # Nodes of the paths the decode holds: of a stored push and of a
+        # recalled prefix. A leaf among them is what eviction left of such a
+        # path; its pages are on the decode already.
+        self._covered = weakref.WeakSet()
         self._tracer = ctx.tracer
 
     # ----- tracking, from the hooks ------------------------------------------------
@@ -258,12 +263,14 @@ class StagePushOps:
             self._routes[node] = peers
             if on_decode:
                 self._pushed_len[node] = len(path_tokens(self._ctx.cache, node))
+                self._covered.update(path_nodes(self._ctx.cache, node))
 
     def release_all(self) -> None:
         if self._pushes:
             raise RuntimeError("stage pushes are in flight; the engine is not idle")
         self._routes.clear()
         self._pushed_len.clear()
+        self._covered.clear()
 
     # ----- ops ---------------------------------------------------------------------
 
@@ -328,6 +335,11 @@ class StagePushOps:
                 self._routes.pop(node, None)
             if not pushable or node in busy or len(endpoints) < ranks:
                 continue
+            if node in self._covered:
+                # The decode would read no page of it: the push would only
+                # keep the path host-locked until the unread registration's
+                # native deadline (seen: 120 s for each of 9 such pushes).
+                continue
             if coldest and node.last_access_time > coldest[0][0].last_access_time:
                 continue
             held = self._pages_of(node)
@@ -357,6 +369,11 @@ class StagePushOps:
         key = f"{low:x}.{high:x}:{len(path)}"
         if traced:
             candidate.sid = offload_trace.sid(path)
+        if not self.has_room(candidate):
+            if traced:
+                self._gate(f"waits_for_push_in_flight:{key}", sid=candidate.sid)
+            return None
+        if traced:
             self._tracer.emit_on_change(
                 "push",
                 f"proposed:{key}",
@@ -367,6 +384,24 @@ class StagePushOps:
                 host_free=self._ctx.host_pool.available_size(),
             )
         return key, candidate
+
+    def has_room(self, candidate: _Candidate) -> bool:
+        """Whether a push of the candidate can begin now, given the pushes in
+        flight (the same on every stage). Not while its path shares, with a
+        push in flight, pages the decode does not hold yet: the decode
+        declines a branch that meets a landing, and the declined push's
+        registration stays unread until its deadline."""
+        if not self._pushes:
+            return True
+        landing = {
+            node
+            for push in self._pushes.values()
+            for node in path_nodes(self._ctx.cache, push.leaf)
+            if node not in self._covered
+        }
+        return not any(
+            node in landing for node in path_nodes(self._ctx.cache, candidate.leaf)
+        )
 
     def still_pushable(self, candidate: _Candidate) -> bool:
         why = self._why_not_pushable(candidate)
@@ -501,6 +536,8 @@ class StagePushOps:
         channel.forget_host_reads(push.read_ids)
         channel.forget_victim(seq)
         unlock_host_path(self._ctx.cache, push.locks)
+        if stored:
+            self._covered.update(path_nodes(self._ctx.cache, push.leaf))
         if self._tracer is not None:
             if stored:
                 self._tracer.stored[push.sid] = max(
