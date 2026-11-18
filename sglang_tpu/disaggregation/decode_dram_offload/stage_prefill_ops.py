@@ -155,9 +155,13 @@ class PageByteCheck:
 _READY_TIMEOUT_S = 30.0
 
 
-# Arbitrary: tokens between two windows pushed from inside a branch. A request
-# that parts from the branch computes at most this much, and a node, again.
-_WINDOW_SPACING_TOKENS = 4096
+# Tokens between two windows pushed from inside a branch. A request that
+# parts from the branch computes at most this much, and a node, again. The
+# stages' nodes end every 2048 tokens (seen), and the stages resume at any of
+# those ends from their own host RAM: at 4096 a recalled session resumed 2048
+# tokens earlier (128000 of 131072 shared tokens, against 130048 locally).
+# A window is two pages on gpt-oss, so every node end costs 6% more pages.
+_WINDOW_SPACING_TOKENS = 2048
 # Arbitrary: the free share of a stage's host pool below which it pushes.
 # A stage computes about 25k to 50k tokens a second and a push needs about
 # 3 s from its proposal: a quarter of a 565k-token pool is that lead.
