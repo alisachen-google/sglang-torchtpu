@@ -562,6 +562,11 @@ class TpuEnvs:
     # together. Host eviction skips a locked page, so the rest stays free for
     # the stage's own write-backs. One push may always run, whatever its size.
     SGLANG_PD_OFFLOAD_PUSH_PIN_FRACTION = EnvFloat(0.5)
+    # Prefill KV offload to decode DRAM, pipeline stages: push with a full
+    # host pool also while no request is being served (the ring steps on an
+    # idle engine too). 0: only while serving, so that what sits in host RAM
+    # when the load stops is pushed when the next request arrives.
+    SGLANG_PD_OFFLOAD_PUSH_WHILE_IDLE = EnvBool(True)
     # Muse expert layout for the megakernel: tp | ep | auto
     # (auto: ep when the server's EP size > 1). muse_megakernel/moe_mode.py.
     SGLANG_TPU_MUSE_MOE_MODE = EnvStr("auto")

@@ -246,6 +246,7 @@ class StagePushOps:
         self._covered = weakref.WeakSet()
         # The decodes this stage told its pool layouts.
         self._announced: set = set()
+        self._push_while_idle = tpu_envs.SGLANG_PD_OFFLOAD_PUSH_WHILE_IDLE.get()
         self._max_pinned_tokens = int(
             tpu_envs.SGLANG_PD_OFFLOAD_PUSH_PIN_FRACTION.get() * ctx.host_pool.size
         )
@@ -493,7 +494,12 @@ class StagePushOps:
         turn. Proposed together, those are in flight before eviction reaches
         them."""
         traced = self._tracer is not None
-        if self._namespace is None or not self._serving():
+        # An idle engine pushes too: its ring steps all the same, and what
+        # the load left in a full host pool is evicted first when the load
+        # comes back, by then too late to push (seen: three sessions sat
+        # unpushed through 41 idle seconds and were pushed as they returned).
+        # It ends by itself: a branch is pushed once at a length.
+        if self._namespace is None or not (self._push_while_idle or self._serving()):
             if traced:
                 self._gate("not_serving")
             return []

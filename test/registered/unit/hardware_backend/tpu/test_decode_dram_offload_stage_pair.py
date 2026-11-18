@@ -280,6 +280,48 @@ class TestPipelinePrefillAgainstTensorParallelDecode(CustomTestCase):
         )
         pair.decode_step()
 
+    def _serve_then_idle(self, pair):
+        for stage in pair.stages:
+            insert_tokens(stage.cache, stage.allocator, self.SESSION)
+        pair.request(1, self.SESSION)
+        pair.decode_asks_for(1)
+        pair.ring_step(LAG + 2, ready={"rid-1"})
+        for stage in pair.stages:
+            stage.cache.evict(EvictParams(num_tokens=16))
+            self.assertFalse(stage.scheduler.waiting_queue)
+            stage.scheduler.disagg_prefill_bootstrap_queue.queue.clear()
+        pair.ring_step(LAG + 2)
+        pair.decode_step()
+        pair.ring_step(2)
+
+    def test_an_idle_engine_pushes_what_the_load_left_in_host_ram(self):
+        """The ring steps on an idle engine too. Pushed only while serving,
+        what a full host pool holds when the load stops is pushed when the
+        load comes back, as host eviction takes it."""
+        pair = _Pair(self)
+        self._serve_then_idle(pair)
+        self.assertEqual(
+            [s.extension.workers.push.stats["started"] for s in pair.stages], [1, 1]
+        )
+        self.assertEqual(pair.holds(), ([True, True], True))
+        pair.decode_transfers("received")
+        pair.stage_transfers("sent")
+        pair.decode_step()
+        # Pushed once: the idle engine settles and can be flushed.
+        pair.ring_step(2 * (LAG + 2))
+        self.assertEqual(
+            [s.extension.workers.push.stats["started"] for s in pair.stages], [1, 1]
+        )
+        self.assertFalse(any(s.extension.workers.busy() for s in pair.stages))
+
+    def test_an_idle_engine_pushes_nothing_with_the_switch_off(self):
+        with patch.dict("os.environ", {"SGLANG_PD_OFFLOAD_PUSH_WHILE_IDLE": "0"}):
+            pair = _Pair(self)
+        self._serve_then_idle(pair)
+        self.assertEqual(
+            [s.extension.workers.push.stats["started"] for s in pair.stages], [0, 0]
+        )
+
     def test_a_cold_branch_is_pushed_stage_by_stage_and_recalled(self):
         pair = _Pair(self)
         self._serve_and_push(pair)
