@@ -177,6 +177,10 @@ class VictimPush(WireMessage, omit_defaults=True):
     # ``window_ends`` the pages of the branch each ends after, ascending,
     # the last being the whole branch. Empty: the trailing window alone.
     window_ends: list[int] = msgspec.field(default_factory=list)
+    # A pipeline stage tells its decode the layout of its pools ahead of its
+    # first push, with no tokens and no pages, so that the decode builds the
+    # pools then and not while a push waits.
+    announce: bool = False
     # A pipeline-parallel prefill (``stages`` > 0) pushes a branch as one
     # message per stage to the decode rank that hosts the stage's pool, plus
     # stage zero's to every rank. ``tokens`` come from stage zero only;

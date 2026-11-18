@@ -244,6 +244,8 @@ class StagePushOps:
         # recalled prefix. A leaf among them is what eviction left of such a
         # path; its pages are on the decode already.
         self._covered = weakref.WeakSet()
+        # The decodes this stage told its pool layouts.
+        self._announced: set = set()
         self._max_pinned_tokens = int(
             tpu_envs.SGLANG_PD_OFFLOAD_PUSH_PIN_FRACTION.get() * ctx.host_pool.size
         )
@@ -271,7 +273,43 @@ class StagePushOps:
         peers = self._ctx.channel.stage_decode_peers(req.bootstrap_room)
         if peers is not None:
             req._pd_victim_decode_peer = peers
+            self._announce_layouts(peers)
         self.track_host_leaf(req, on_decode=recalled, bootstrap=True)
+
+    def _announce_layouts(self, peers: Tuple[int, Dict[int, str]]) -> None:
+        """Tell a decode this stage's pool layouts at the first request it
+        serves, once: it builds its stage pools then. Built at the first
+        push, the allocation stalled its loop for seconds mid-traffic."""
+        ranks, endpoints = peers
+        if len(endpoints) < ranks:
+            return
+        decode = tuple(sorted(endpoints.items()))
+        if decode in self._announced:
+            return
+        ctx = self._ctx
+        if ctx.channel.send_stage_push(
+            peers=peers,
+            prefill=self._namespace,
+            seq=0,
+            stage=self._stage,
+            stages=self._stages,
+            tokens=[],
+            blocks=[],
+            swa_blocks=[],
+            # Nonzero: the message carries this stage's part, with no page.
+            uuid=1,
+            extra_key=None,
+            cache_salt=None,
+            window_pages=ctx.window_tokens // ctx.page_size,
+            layout=self._layout,
+            swa_layout=self._swa_layout,
+            draft_layout=self._draft_layout,
+            draft_swa_layout=self._draft_swa_layout,
+            announce=True,
+        ):
+            self._announced.add(decode)
+        # No answer comes to an announcement.
+        ctx.channel.forget_victim(0)
 
     def track_host_leaf(
         self, req: Any, *, on_decode: bool = False, bootstrap: bool = False

@@ -333,6 +333,25 @@ class TestLanding(unittest.TestCase):
             )
             self.assertEqual(store.capacity_pages, 16)
 
+    def test_announced_layouts_build_the_pools_before_the_first_push(self):
+        """The stages tell the decode their layouts at the prefill's first
+        request, with no tokens and no pages. Built at the first push, the
+        pools' allocation stalled the decode loop while it served requests."""
+        decode = _Decode(ranks=2, stages=2)
+        decode.push(0, [])
+        decode.round()
+        self.assertEqual([len(built) for built in decode.built], [1, 1])
+        for receiver in decode.receivers:
+            self.assertIsNotNone(receiver.store)
+            self.assertEqual(receiver.stats["announced"], 1)
+            self.assertFalse(receiver.has_host_landings())
+        # Nothing was read and nothing is answered.
+        self.assertEqual([c.started for c in decode.channels], [[], []])
+        self.assertEqual(decode.acks(), {})
+        decode.land(1, _tokens(1, 2, 3))
+        self.assertEqual([len(built) for built in decode.built], [1, 1])
+        self.assertEqual(decode.acks(), {"stage0": [True], "stage1": [True]})
+
     def test_a_rank_hosts_several_stages_or_none(self):
         for ranks, stages in ((4, 8), (2, 8), (4, 2), (1, 8)):
             with self.subTest(ranks=ranks, stages=stages):

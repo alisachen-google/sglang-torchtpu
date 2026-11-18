@@ -297,7 +297,16 @@ class DecodeStageBranchReceiver:
         self._first_seen: Dict[PushKey, float] = {}
         self._landings: Dict[PushKey, _StageLanding] = {}
         self.stats = dict.fromkeys(
-            ("received", "granted", "declined", "held", "failed", "dropped", "layout"),
+            (
+                "received",
+                "announced",
+                "granted",
+                "declined",
+                "held",
+                "failed",
+                "dropped",
+                "layout",
+            ),
             0,
         )
 
@@ -391,6 +400,14 @@ class DecodeStageBranchReceiver:
         does not land (True: the decode holds it already), None when it does."""
         header = push.header
         hosted = {s: push.parts[s] for s in self._pools.hosted(header.stages)}
+        if not header.tokens:
+            # The stages announced their layouts: the pools are built now,
+            # at the prefill's first request, on every rank in this round.
+            # Built at the first push, the allocation (tens of GB a rank)
+            # stalled the decode loop while requests were being served.
+            self._ensure_store(hosted, header.window_pages)
+            self.stats["announced"] += 1
+            return None
         if not self._ensure_store(hosted, header.window_pages):
             self.stats["declined"] += 1
             self._trace_push(key, header, "declined", "no_store")

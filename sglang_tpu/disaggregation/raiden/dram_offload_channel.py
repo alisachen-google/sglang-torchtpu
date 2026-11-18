@@ -603,6 +603,7 @@ class DramOffloadChannel:
         draft_layout: Optional[StagePoolLayout] = None,
         draft_swa_layout: Optional[StagePoolLayout] = None,
         window_ends: Sequence[int] = (),
+        announce: bool = False,
     ) -> bool:
         """Offer this stage's registered host pages to the decode rank that
         hosts its pool. Stage zero also sends the branch's tokens to every
@@ -644,6 +645,7 @@ class DramOffloadChannel:
                     extra_key=extra_key,
                     cache_salt=cache_salt,
                     window_ends=list(window_ends),
+                    announce=announce,
                     stage=stage,
                     stages=stages,
                     window_pages=window_pages,
@@ -1006,7 +1008,7 @@ class DramOffloadChannel:
                 self._pushes[(push.prefill, push.seq)] = push
                 return
             entry = self._stage_pushes.setdefault((push.prefill, push.seq), StagePush())
-            if push.tokens:
+            if push.tokens or (push.announce and push.stage == 0):
                 entry.header = push
             if push.uuid:
                 entry.parts[push.stage] = StagePushPart.of(push)

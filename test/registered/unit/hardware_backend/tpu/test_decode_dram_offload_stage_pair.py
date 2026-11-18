@@ -344,6 +344,38 @@ class TestPipelinePrefillAgainstTensorParallelDecode(CustomTestCase):
             [s.extension.workers.push.stats["started"] for s in pair.stages], [1, 1]
         )
 
+    def test_the_decode_builds_its_stage_pools_at_the_first_request(self):
+        pair = _Pair(self)
+        landing = pair.decode.extension.landing
+        for stage in pair.stages:
+            insert_tokens(stage.cache, stage.allocator, self.SESSION)
+        pair.request(1, self.SESSION)
+        pair.decode_asks_for(1)
+        pair.ring_step(LAG + 2, ready={"rid-1"})
+        self.assertIsNone(landing.store)
+        pair.decode_step()
+        # Before any push: every stage announced its layout.
+        self.assertIsNotNone(landing.store)
+        self.assertEqual(landing.stats["announced"], 1)
+        self.assertEqual(
+            sorted(landing._pools._pools), [(0, False, False), (1, False, False)]
+        )
+        self.assertEqual(pair.holds(), ([False, False], False))
+        for stage in pair.stages:
+            self.assertEqual(len(stage.extension.push._announced), 1)
+            self.assertEqual(stage.extension.workers.push.stats["started"], 0)
+        # A second request to the same decode announces nothing more.
+        sent = [len(s.mgr._send_multipart_locked.call_args_list) for s in pair.stages]
+        pair.request(2, list(range(200, 216)))
+        pair.decode_asks_for(2)
+        pair.ring_step(LAG + 2, ready={"rid-2"})
+        pair.decode_step()
+        self.assertEqual(landing.stats["announced"], 1)
+        self.assertEqual(
+            [len(s.mgr._send_multipart_locked.call_args_list) for s in pair.stages],
+            sent,
+        )
+
     def test_a_recall_that_fails_on_one_stage_is_given_up_by_all(self):
         pair = _Pair(self)
         self._serve_and_push(pair)
