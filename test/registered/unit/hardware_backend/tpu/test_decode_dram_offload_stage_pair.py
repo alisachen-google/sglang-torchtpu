@@ -1007,6 +1007,22 @@ class TestStagePushesAheadOfEviction(_StagePushOpsFixture, CustomTestCase):
         self.ops.finish(1, True)
         self.assertEqual(self._leaves(self.ops.pick(4)), [b])
 
+    def test_with_the_page_check_on_one_push_runs_at_a_time(self):
+        """The check digests every pushed page at the begin, on every stage
+        in turn: two pushes in the ring together reached the last stage after
+        the decode had given up waiting for their parts (seen: 14 of 34)."""
+        ((_, first),) = self.ops.pick(1)
+        other = type(first)(root_node(self.cache, self.b[0]), 8)
+        self.assertEqual(len(self.ops.pick(4)), 2)
+        self.ops._byte_check = MagicMock()
+        self.assertEqual(self._leaves(self.ops.pick(4)), [first.leaf])
+        self.assertTrue(self.ops.begin(first, 1))
+        self.assertFalse(self.ops.has_room(other))
+        self.assertEqual(self.ops.pick(4), [])
+        self.ops.finish(1, True)
+        self.assertTrue(self.ops.has_room(other))
+        self.assertEqual(self._leaves(self.ops.pick(4)), [other.leaf])
+
     def test_pushes_begin_while_a_share_of_the_pool_is_still_free(self):
         """Begun only once the pool is full, a push locks its path while
         eviction already needs room, and eviction takes the next session."""

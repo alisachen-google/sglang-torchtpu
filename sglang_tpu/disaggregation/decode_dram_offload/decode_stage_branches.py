@@ -46,8 +46,11 @@ _CADENCE = 16
 # apply a verdict one after the other along the ring, a forward apart, so
 # their parts arrive seconds apart on a large model; counting agreement
 # rounds dropped such pushes (seen live), since an idle decode runs many
-# rounds a second.
-_MAX_WAIT_S = 20.0
+# rounds a second. Seen: eight stages 2 s apart, 16 s for one push, and two
+# pushes begun in one slot (each stage sends both, one after the other) past
+# 20 s: dropped, the stages' registrations left unread to their deadline.
+# Below the prefill's wait for the answer (60 s), less the time to read.
+_MAX_WAIT_S = 45.0
 MAX_INFLIGHT = 4
 
 PushKey = Tuple[str, int]

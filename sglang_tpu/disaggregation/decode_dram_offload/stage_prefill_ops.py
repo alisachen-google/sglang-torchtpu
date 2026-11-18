@@ -694,6 +694,14 @@ class StagePushOps:
         others += [(other.leaf, other.num_tokens) for other in beside]
         if not others:
             return True
+        if self._byte_check is not None:
+            # The page check digests every pushed page when a push begins, in
+            # the scheduler thread: about 2 s a stage for a 139k-token branch
+            # (seen), and a verdict reaches the next stage after that. Two
+            # pushes in the ring together reached the last stage more than
+            # 20 s after the first stage's header, and the decode had dropped
+            # them. With the check on, one push at a time.
+            return False
         pinned = sum(tokens for _, tokens in others)
         if pinned + candidate.num_tokens > self._max_pinned_tokens:
             return False
