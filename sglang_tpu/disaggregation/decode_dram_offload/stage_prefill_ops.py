@@ -980,6 +980,14 @@ class StageRecallOps:
         if req is None:
             # The offer can arrive before the request reaches this stage.
             return 0
+        peers = self._ctx.channel.stage_decode_peers(room)
+        if peers is None or len(peers[1]) < peers[0]:
+            # The offer comes with the first decode rank's request, and a
+            # stage asks the rank that hosts its pool, whose request may not
+            # be in yet: asked then, the stage gave the recall up for every
+            # stage (seen once: 131072 tokens computed again). The room
+            # leaves bootstrap only once every decode rank asked anyway.
+            return 0
         page = self._ctx.page_size
         if not 0 < len(blocks) * page <= offer_limit(req=req, page_size=page) or len(
             swa_blocks

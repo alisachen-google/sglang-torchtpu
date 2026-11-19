@@ -506,6 +506,42 @@ class TestPipelinePrefillAgainstTensorParallelDecode(CustomTestCase):
             sent,
         )
 
+    def test_a_recall_waits_for_every_decode_rank_to_ask(self):
+        """The offer comes with the first decode rank's request; each stage
+        asks the rank that hosts its pool. Decided before that rank asked, a
+        stage could not ask and the recall was given up on every stage."""
+        pair = _Pair(self)
+        self._serve_and_push(pair)
+        pair.decode_transfers("received")
+        pair.stage_transfers("sent")
+        pair.decode_step()
+        pair.ring_step(LAG + 2)
+        for stage in pair.stages:
+            stage.cache.evict_host(16, FULL)
+        tokens = self.SESSION + [1, 2, 3, 4]
+        pair.request(2, tokens)
+        channel = pair.decode.mgr.dram_offload_channel
+        pair.decode.extension.source.offer_stage_prefix(
+            room=2, tokens=tokens, scope=(None, None)
+        )
+        fields = channel.pipeline_consumer_fields(2)
+        # A decode of two ranks: the first asks, with the offer.
+        for stage in pair.stages:
+            stage.channel.on_pipeline_request(
+                2, pair.decode.endpoint, dict(attn_tp_size=2, attn_tp_rank=0, **fields)
+            )
+        pair.ring_step(2 * (LAG + 2))
+        for stage in pair.stages:
+            self.assertEqual(stage.extension.workers.recall.stats["offers"], 0)
+        for stage in pair.stages:
+            stage.channel.on_pipeline_request(
+                2, pair.decode.endpoint, dict(attn_tp_size=2, attn_tp_rank=1, **fields)
+            )
+        pair.ring_step(2 * (LAG + 2))
+        for stage in pair.stages:
+            stats = stage.extension.workers.recall.stats
+            self.assertEqual((stats["offers"], stats["failed"]), (1, 0))
+
     def test_a_recall_that_fails_on_one_stage_is_given_up_by_all(self):
         pair = _Pair(self)
         self._serve_and_push(pair)
