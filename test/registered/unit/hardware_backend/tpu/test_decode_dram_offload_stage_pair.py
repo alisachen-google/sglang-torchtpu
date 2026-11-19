@@ -10,8 +10,9 @@ from array import array
 from collections import deque
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+import torch
 
-from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertParams
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -381,8 +382,10 @@ class TestPipelinePrefillAgainstTensorParallelDecode(CustomTestCase):
             self.assertEqual(stage.host.transfer.registrations, {})
         self.assertEqual(pair.holds(), ([False, False], False))
 
-    def test_a_device_session_stays_where_it_is_by_default(self):
-        pair = _Pair(self)
+    def test_a_device_session_stays_where_it_is_with_the_switch_off(self):
+        name = "SGLANG_PD_OFFLOAD_STAGE_IDLE_DEVICE_SESSIONS"
+        with patch.dict("os.environ", {name: "0"}):
+            pair = _Pair(self)
         self._serve_on_the_device_then_idle(pair)
         for stage in pair.stages:
             self.assertEqual(stage.extension.push.stats["staged"], 0)
@@ -469,7 +472,10 @@ class TestPipelinePrefillAgainstTensorParallelDecode(CustomTestCase):
         )
 
     def test_the_decode_builds_its_stage_pools_at_the_first_request(self):
-        pair = _Pair(self)
+        # Staging off: an idle pair would push its session, a message too.
+        name = "SGLANG_PD_OFFLOAD_STAGE_IDLE_DEVICE_SESSIONS"
+        with patch.dict("os.environ", {name: "0"}):
+            pair = _Pair(self)
         landing = pair.decode.extension.landing
         for stage in pair.stages:
             insert_tokens(stage.cache, stage.allocator, self.SESSION)
@@ -606,6 +612,48 @@ class TestHybridWindowTravelsStageByStage(CustomTestCase):
     """A hybrid sliding-window model: every stage pushes and recalls the
     window that ends where the branch ends, through its own SWA host pool and
     the decode's window pool of that stage."""
+
+    def test_an_idle_engine_stages_a_hybrid_device_session_with_its_windows(self):
+        """Staged from the device, a hybrid branch is copied with the window
+        at its end and those inside it, as a device eviction's write-back
+        would copy them, and pushed with them."""
+        page, window = HYBRID_PAGE, 2 * HYBRID_PAGE
+        pair = _Pair(self, lambda: hybrid_cache(window=window), page_size=page)
+        session = list(range(4 * page))
+        for stage in pair.stages:
+            stage.cache.insert(
+                InsertParams(
+                    key=RadixKey(array("q", session)),
+                    value=torch.arange(1, 1 + len(session), dtype=torch.int64),
+                )
+            )
+        pair.request(1, session)
+        pair.decode_asks_for(1)
+        pair.ring_step(LAG + 2, ready={"rid-1"})
+        for stage in pair.stages:
+            self.assertEqual(stage.host.used, 0)
+            stage.scheduler.disagg_prefill_bootstrap_queue.queue.clear()
+        pair.ring_step(2 * LAG + 4)
+        pair.decode_step()
+        for stage in pair.stages:
+            self.assertEqual(stage.extension.push.stats["staged"], 1)
+            self.assertEqual(stage.host.used, len(session))
+            # Copied, and still on the device.
+            self.assertEqual(device_hit(stage.cache, session), len(session))
+        landing = pair.decode.extension.landing
+        for index in range(STAGES):
+            (full,) = landing._pools.transfer(index).reads.values()
+            (swa,) = landing._pools.transfer(index, swa=True).reads.values()
+            self.assertEqual(len(full["remote_block_ids"]), 4)
+            self.assertEqual(len(swa["remote_block_ids"]), 2)
+        pair.decode_transfers("received")
+        pair.stage_transfers("sent")
+        pair.decode_step()
+        pair.ring_step(LAG + 2)
+        self.assertEqual((landing.store.used_pages, landing.store.used_windows), (4, 1))
+        for stage in pair.stages:
+            self.assertEqual(stage.extension.workers.push.stats["stored"], 1)
+        self.assertEqual(pair.holds(), ([False, False], False))
 
     def test_a_hybrid_branch_is_pushed_and_recalled_with_its_window(self):
         page, window = HYBRID_PAGE, 2 * HYBRID_PAGE

@@ -567,14 +567,14 @@ class TpuEnvs:
     # idle engine too). 0: only while serving, so that what sits in host RAM
     # when the load stops is pushed when the next request arrives.
     SGLANG_PD_OFFLOAD_PUSH_WHILE_IDLE = EnvBool(True)
-    # Prefill KV offload to decode DRAM, pipeline stages (opt-in): an idle
-    # engine with a full host pool, once nothing in host RAM is left to push,
-    # also copies the sessions that are only on the device to host RAM, one at
-    # a time, and pushes them. Without it such a session reaches host RAM
-    # when the load comes back and is evicted from there within a second,
-    # before a push can begin. It costs the host copies of colder sessions,
-    # which the decode holds by then and which return as recalls.
-    SGLANG_PD_OFFLOAD_STAGE_IDLE_DEVICE_SESSIONS = EnvBool(False)
+    # Prefill KV offload to decode DRAM, pipeline stages: an idle engine with
+    # a full host pool, once nothing in host RAM is left to push, also copies
+    # the sessions that are only on the device to host RAM, one at a time,
+    # and pushes them. Without it such a session reaches host RAM when the
+    # load comes back and is evicted from there within a second, before a
+    # push can begin. It costs the host copies of colder sessions, which the
+    # decode holds by then and which return as recalls. 0: off.
+    SGLANG_PD_OFFLOAD_STAGE_IDLE_DEVICE_SESSIONS = EnvBool(True)
     # Muse expert layout for the megakernel: tp | ep | auto
     # (auto: ep when the server's EP size > 1). muse_megakernel/moe_mode.py.
     SGLANG_TPU_MUSE_MOE_MODE = EnvStr("auto")
