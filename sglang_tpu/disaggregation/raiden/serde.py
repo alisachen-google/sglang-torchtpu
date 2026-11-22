@@ -139,6 +139,8 @@ class PrefixReady(WireMessage, omit_defaults=True):
     # registered, under ``uuid`` and ``swa_uuid`` and at the same page ids.
     draft_endpoint: str = ""
     draft_swa_endpoint: str = ""
+    page_metadata: list[bytes] = msgspec.field(default_factory=list)
+    swa_page_metadata: list[bytes] = msgspec.field(default_factory=list)
 
     def __post_init__(self) -> None:
         require_non_negative(self.room, "room")
@@ -193,6 +195,8 @@ class VictimPush(WireMessage, omit_defaults=True):
     draft_swa_address: str = ""
     draft_swa_layout: list = msgspec.field(default_factory=list)
     draft_swa_page_bytes: int = 0
+    page_metadata: list[bytes] = msgspec.field(default_factory=list)
+    swa_page_metadata: list[bytes] = msgspec.field(default_factory=list)
 
 
 class VictimAck(WireMessage):

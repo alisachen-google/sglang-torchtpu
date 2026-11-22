@@ -40,6 +40,9 @@ from sglang.srt.mem_cache.pool_host.base import (
 )
 from sglang.srt.mem_cache.pool_host.common import ALLOC_MEMORY_FUNCS
 from sglang.srt.utils import next_power_of_2
+from sglang_tpu.disaggregation.decode_dram_offload.host_page_metadata import (
+    discard_host_page_metadata,
+)
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.tpu_dma_hicache import (
     TransferEvent,
@@ -503,6 +506,7 @@ class TpuDMAHostKVPool(HostKVCache):
 
     def clear(self) -> None:
         with self.lock:
+            discard_host_page_metadata(self)
             # Free list of host *pages*. Page 0..page_num-1.
             self.free_pages = deque(range(self.page_num))
 
@@ -532,6 +536,7 @@ class TpuDMAHostKVPool(HostKVCache):
     def free(self, indices: torch.Tensor) -> int:
         page_ids = torch.unique(indices.cpu() // self.page_size).tolist()
         with self.lock:
+            discard_host_page_metadata(self, page_ids)
             self.free_pages.extend(page_ids)
         return len(indices)
 
@@ -554,6 +559,7 @@ class TpuDMAHostKVPool(HostKVCache):
         """D2H for all layers in one engine call; returns its future-event."""
         device_pages = self._to_page_ids(device_indices)
         host_pages = self._to_page_ids(host_indices)
+        discard_host_page_metadata(self, host_pages)
         if not (self.coalesce_pages and device_pages):
             return self.transfer.backup(device_pages, host_pages)
         device_starts, host_starts, num_pages = page_runs(device_pages, host_pages)

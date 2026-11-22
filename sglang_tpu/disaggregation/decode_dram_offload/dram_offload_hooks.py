@@ -129,7 +129,9 @@ def attach_dram_offload_extension(
     )
     host_pool = anchor_host_pool(cache)
     swa_pool = None if stage_store_decode else swa_host_pool(cache)
-    channel.bind_host_pools(host_pool, swa_pool)
+    channel.bind_host_pools(
+        host_pool, swa_pool, retain_metadata=decode_queue is not None
+    )
     page_size = int(scheduler.token_to_kv_pool_allocator.page_size)
     manager = getattr(channel, "_mgr", None)
     if decode_queue is None and getattr(manager, "pp_size", 1) > 1:
