@@ -262,11 +262,20 @@ def _create_tree_cache(upstream: Callable, ctx: TreeCacheBuildContext):
                 "PD decode SWA HiCache needs the unified radix tree with a "
                 f"full-attention + SWA pool, got {type(cache).__name__}."
             )
-        if draft_plan is not None:
+        # An all-SWA draft keeps its KV in the target's SWA slots, which stay on device
+        # like the target's window; only a full-attention draft joins the host stack.
+        # (From junyanxu/agentx-08-pd-draft 8e2080ca28.)
+        if draft_plan is not None and not _is_swa_draft(draft_plan):
             kv_cache_builder.maybe_register_hicache_draft(
                 tree_cache=cache, draft_plan=draft_plan
             )
     return cache
+
+
+def _is_swa_draft(draft_plan: HiCacheDraftPlan) -> bool:
+    from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+
+    return any(isinstance(pool, BaseSWAKVPool) for pool in draft_plan.device_pools)
 
 
 def _build_full_only_host_stack(
