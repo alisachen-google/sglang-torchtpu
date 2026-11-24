@@ -202,11 +202,29 @@ _PD_MK_DECODE_ENV: dict[str, str] = {
 def _pd_config(concurrency: int) -> dict:
     """Haolin's ms-v11 AgentX config, run by the experimental worker at the P/D running cap."""
     running = _PD_RUNNING[concurrency]
-    # The PP8 prefill host runs no megakernel prefill program.
-    config = agentx.config_for(concurrency, mk_prefill=False, mk_qblock=0)
+    # Local tuning: MUSE_PD_PROFILE="running:verify:interval" serves the P/D pair on the
+    # submission's fixed-width experimental-worker profile (guard filter, golden AL of the
+    # width); MUSE_PD_QBLOCK / MUSE_PD_MK_PREFILL pass agentx.py's --mk-qblock / --mk-prefill.
+    import os
+
+    profile = os.environ.get("MUSE_PD_PROFILE")
+    verify = DRAFT_TOKENS
+    if profile:
+        running, verify, interval = map(int, profile.split(":"))
+        agentx.PROFILES[concurrency] = (running, verify, interval, None)
+        agentx.EXP_WORKER_HICACHE_GB[concurrency] = 56
+    config = agentx.config_for(
+        concurrency,
+        mk_qblock=int(os.environ.get("MUSE_PD_QBLOCK") or 0),
+        mk_prefill=os.environ.get("MUSE_PD_MK_PREFILL") == "1",
+    )
     args, env = config["server_args"], config["runtime_env"]
-    if args["speculative_num_draft_tokens"] != DRAFT_TOKENS:
-        raise ValueError(f"P/D runs {DRAFT_TOKENS}-token verify blocks")
+    if args["speculative_num_draft_tokens"] != verify:
+        raise ValueError(f"P/D runs {verify}-token verify blocks")
+    if profile:
+        # The profile already carries its worker, rows and batch buckets.
+        env.update(_PD_MK_DECODE_ENV)
+        return config
     # Only the experimental worker runs DFlash on a PP prefill; it simulates acceptance
     # with fixed draft tokens and has no adaptive verify width.
     env.pop("SGLANG_TPU_DFLASH_ADAPTIVE_VERIFY", None)
@@ -358,7 +376,9 @@ def main(argv: list[str] | None = None) -> int:
         help="P/D: draft on batched RPA (SEQ_ALONG_LANE draft KV shipped by Raiden)",
     )
     args = parser.parse_args(argv)
-    config = get_config(args.concurrency, mode=args.mode, sal_draft=args.sal_draft)
+    import os as _os
+    sal = args.sal_draft or _os.environ.get("MUSE_PD_SAL_DRAFT") == "1"
+    config = get_config(args.concurrency, mode=args.mode, sal_draft=sal)
     config["server_args"].update(
         model_path=str(MODEL_ROOT / MODEL),
         served_model_name=MODEL,
@@ -366,6 +386,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.mode == "mixed":
         config["server_args"].update(host="0.0.0.0", port=PORT)
+    # Local tuning hook: JSON objects merged over the rendered config; null drops a key.
+    import os
+
+    for section, var in (("server_args", "MUSE_PD_ARGS_JSON"), ("runtime_env", "MUSE_PD_ENV_JSON")):
+        for key, value in json.loads(os.environ.get(var) or "{}").items():
+            if value is None:
+                config[section].pop(key, None)
+            else:
+                config[section][key] = value
     print(json.dumps(config, indent=1))
     if args.dry_run:
         return 0
