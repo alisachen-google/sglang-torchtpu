@@ -390,10 +390,22 @@ def _pop_bootstrapped(upstream: Callable, queue: Any, *args, **kwargs) -> Any:
     extension = _extension(scheduler.tree_cache)
     if isinstance(extension, PipelinePrefillOffloadExtension):
         return _pop_bootstrapped_on_a_stage(upstream, queue, extension, *args, **kwargs)
-    extension.recall.advance(queue.queue, waiting_reqs=scheduler.waiting_queue)
-    extension.push.advance(
-        serving=bool(queue.queue or scheduler.waiting_queue)
+    serving = (
+        bool(queue.queue or scheduler.waiting_queue)
         or not scheduler.running_batch.is_empty()
+    )
+    # Intake and queue moves are synchronized across attention-TP ranks. Only
+    # their shared idle state can skip selection without a pressure vote.
+    # With bootstrap requests, piggyback the vote on recall-status agreement.
+    selection_agreed = extension.recall.advance(
+        queue.queue,
+        waiting_reqs=scheduler.waiting_queue,
+        push_under_pressure=extension.push._under_host_pressure()
+        if queue.queue
+        else None,
+    )
+    extension.push.advance(
+        serving=serving, selection_agreed=selection_agreed if queue.queue else True
     )
     result = upstream(queue, *args, **kwargs)
     # With return_failed_reqs the result is (bootstrapped, failed). Core
