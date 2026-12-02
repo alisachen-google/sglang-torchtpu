@@ -152,12 +152,14 @@ def layout_fingerprint(
     *,
     ships_pd_hidden: bool,
     seq_along_lane: bool,
+    draft_kv: dict | None = None,
 ) -> str:
     """Compare per-class page geometry and materialized layout across layer
     subsets; the per-rank head count is left out so a tensor-parallel consumer
     matches its producer. ships_pd_hidden makes both ends agree on
     SGLANG_TPU_PD_DECODE_DRAFT_PREFILL, which the skipped pdhid pools cannot."""
     classes = {}
+    draft_classes = {}
     schema = "sglang-fused-kv-v2"
     for pool, tensor in zip(pools, tensors):
         # Only the last stage holds the PD hidden pool, whose pages match no target
@@ -195,15 +197,48 @@ def layout_fingerprint(
         )
         # A draft page matches its target class, so a stage without the draft
         # fingerprints like one with it.
-        kind = pool_kind(pool["tag"]).removeprefix("draft.")
+        kind = pool_kind(pool["tag"])
+        if kind.startswith("draft."):
+            if kind in draft_classes and draft_classes[kind] != signature:
+                raise ValueError(
+                    f"Raiden {kind} layers have differing page layouts: {pool['tag']} "
+                    f"{signature} vs {draft_classes[kind]}"
+                )
+            draft_classes[kind] = signature
+            continue
         if kind in classes and classes[kind] != signature:
-            raise ValueError(f"Raiden {kind} layers have differing page layouts")
+            raise ValueError(
+                f"Raiden {kind} layers have differing page layouts: {pool['tag']} "
+                f"{signature} (shape {list(tensor.shape)}) vs {classes[kind]}"
+            )
         classes[kind] = signature
     fields = dict(schema=schema, classes=classes)
     if ships_pd_hidden:
         fields["pd_hidden"] = True
+    if draft_kv is not None:
+        fields["draft_kv"] = draft_kv
     value = json.dumps(fields, sort_keys=True)
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _draft_kv_geometry() -> dict | None:
+    """Draft KV geometry from the draft config, the same on every rank: stages
+    without the draft hold no draft pool to fingerprint."""
+    from sglang.srt.runtime_context import get_spec
+
+    spec = get_spec()
+    if spec.speculative_algorithm is None or _ships_pd_hidden():
+        return None
+    path = spec.speculative_draft_model_path
+    if path is None:
+        return None
+    with open(os.path.join(path, "config.json")) as f:
+        config = json.load(f)
+    config = config.get("text_config", config)
+    return {
+        key: config.get(key)
+        for key in ("num_hidden_layers", "num_key_value_heads", "head_dim")
+    }
 
 
 def _ships_pd_hidden() -> bool:
@@ -681,6 +716,7 @@ class PipelineTransfer:
             tpu_torch_compile.get_device_layout_if_materialized,
             ships_pd_hidden=_ships_pd_hidden(),
             seq_along_lane=self.seq_along_lane,
+            draft_kv=_draft_kv_geometry(),
         )
         client.register_work_unit(
             unit=unit,
