@@ -13,6 +13,7 @@ the KV pools) and then ``kv_write_call`` (local, scatters this step's K/V rows i
 place). Steps of more than BASE_STEP_MAX_ROWS rows run the megakernel's row-tiled program.
 """
 
+import os
 import logging
 import math
 
@@ -1477,6 +1478,12 @@ def _compact_arms(
     return (1, 2, 3, 4) if rows <= 8 else (1, 2, 3, 5)
 
 
+def _q4_tuned_rows() -> tuple:
+    """Rows that take the q4 plan; SGLANG_TPU_MUSE_MK_DEV_Q4_ROWS (comma list) overrides for sweeps."""
+    raw = os.environ.get("SGLANG_TPU_MUSE_MK_DEV_Q4_ROWS", "")
+    return tuple(int(x) for x in raw.split(",") if x) if raw else _Q4_TUNED_ROWS
+
+
 def _q4_tuned(*, opt: bool, moe_mode: MoeMode, rows: int, q: int) -> bool:
     """4-token verify TP steps of 4, 8 or 16 requests with qblock fp4 experts: paired expert
     arms, depth-5 expert ring, group-end y sends, unpaired row-tiled y blocks, fp8 QK and the
@@ -1485,7 +1492,7 @@ def _q4_tuned(*, opt: bool, moe_mode: MoeMode, rows: int, q: int) -> bool:
         opt
         and moe_mode == "tp"
         and q == 4
-        and rows in _Q4_TUNED_ROWS
+        and rows in _q4_tuned_rows()
         and tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.get()
     )
 
