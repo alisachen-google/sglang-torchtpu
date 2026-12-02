@@ -324,6 +324,59 @@ class SchedulePolicy:
         running_batch: Optional[ScheduleBatch] = None,
         processed_tokens: int = 0,
     ) -> None:
+        self._calc_priority_base(waiting_queue, running_batch, processed_tokens)
+        if os.environ.get("MUSE_PREFILL_CTX_SWEEP", "0") == "1":
+            self._sort_by_context_sweep(waiting_queue)
+
+    def _sort_by_context_sweep(self, waiting_queue: List[Req]) -> None:
+        """Order the queue as an elevator sweep over total context length.
+
+        Under pipeline parallelism the stage hand-off is a lockstep wave, so each tick costs
+        the slowest of the batches in the pipeline, and forward cost grows with context.
+        Serving neighbours in context length keeps the batches in flight alike. The sweep
+        continues from the last head in the current direction and turns round at the end,
+        so no request waits more than two sweeps.
+
+        Every PP rank runs this on its own copy of the queue and the ranks must agree, so the
+        order may depend only on the queue contents: no clocks, ties broken by queue position.
+        """
+        if len(waiting_queue) < 2:
+            if waiting_queue:
+                self._ctx_sweep_pos = len(waiting_queue[0].origin_input_ids)
+            return
+        pos = getattr(self, "_ctx_sweep_pos", 0)
+        up = getattr(self, "_ctx_sweep_up", True)
+        ahead, behind = [], []
+        for i, r in enumerate(waiting_queue):
+            n = len(r.origin_input_ids)
+            if (n >= pos) if up else (n <= pos):
+                ahead.append((n, i, r))
+            else:
+                behind.append((n, i, r))
+        if not ahead:
+            up = not up
+            ahead, behind = behind, []
+        ahead.sort(key=lambda t: (t[0], t[1]) if up else (-t[0], t[1]))
+        behind.sort(key=lambda t: (-t[0], t[1]) if up else (t[0], t[1]))
+        ordered = [t[2] for t in ahead] + [t[2] for t in behind]
+        waiting_queue[:] = ordered
+        self._ctx_sweep_up = up
+        self._ctx_sweep_pos = len(ordered[0].origin_input_ids)
+        n_calls = getattr(self, "_ctx_sweep_calls", 0) + 1
+        self._ctx_sweep_calls = n_calls
+        if n_calls % 256 == 1:
+            logger.info(
+                "context sweep: queue=%d dir=%s head_ctx=%d",
+                len(ordered), "up" if up else "down",
+                len(ordered[0].origin_input_ids),
+            )
+
+    def _calc_priority_base(
+        self,
+        waiting_queue: List[Req],
+        running_batch: Optional[ScheduleBatch] = None,
+        processed_tokens: int = 0,
+    ) -> None:
         policy = self._determine_active_policy(waiting_queue)
 
         # Populate req.num_matched_prefix_tokens at schedule time. Cache-aware policies

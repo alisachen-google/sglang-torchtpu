@@ -12,6 +12,7 @@ while engine reachability excludes failing candidates.
 
 import asyncio
 import collections
+import hashlib
 import logging
 import random
 from typing import (
@@ -275,6 +276,35 @@ class SessionTable:
         self._pins.move_to_end(key)
         if len(self._pins) > self._max_keys:
             self._pins.popitem(last=False)
+
+
+class SessionHashPolicy:
+    """Every request of one routing key goes to the same prefill and the same
+    decode: rendezvous hashing over each pool's engines, so an engine that
+    leaves or joins moves only its own keys. A request without a key gets a
+    uniform choice. No load is read."""
+
+    def __init__(self, rng: Optional[random.Random] = None):
+        self._rng = rng if rng is not None else random.Random()
+
+    @staticmethod
+    def _score(key: str, url: str) -> int:
+        digest = hashlib.blake2b(f"{key}\0{url}".encode(), digest_size=8).digest()
+        return int.from_bytes(digest, "big")
+
+    def pick(self, urls: List[str], routing_key: Optional[str]) -> str:
+        if routing_key is None:
+            return urls[self._rng.randrange(len(urls))]
+        return max(urls, key=lambda url: self._score(routing_key, url))
+
+    def select(
+        self,
+        *,
+        prefill_urls: List[str],
+        decode_urls: List[str],
+        routing_key: Optional[str],
+    ) -> Tuple[str, str]:
+        return self.pick(prefill_urls, routing_key), self.pick(decode_urls, routing_key)
 
 
 class SessionAffinityPolicy:

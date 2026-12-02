@@ -232,17 +232,26 @@ def tile(
             ):
                 qt = qt_ref[kv_head, :, cs]  # [hd, lanes] fp8
                 o_t = None
+                # Dev aid, timing only (results are wrong): SGLANG_TPU_RPA_ABLATE drops one
+                # stage of the chunk to show which unit binds: "qk" (no QK matmul), "exp"
+                # (no exponential), "pv" (no PV matmul; a column sum keeps p live).
+                ablate = os.environ.get("SGLANG_TPU_RPA_ABLATE", "")
                 for c0 in range(0, bkv, kc):
-                    s = lax.dot_general(
-                        kh[:, c0 : c0 + kc],
-                        qt,
-                        (((0,), (0,)), ((), ())),
-                        preferred_element_type=(
-                            jnp.bfloat16
-                            if cfgs.serve.transposed_s_bf16
-                            else jnp.float32
-                        ),
-                    ).astype(jnp.bfloat16)  # [kc, lanes]
+                    if ablate == "qk":
+                        s = jnp.broadcast_to(
+                            qt[:1, :].astype(jnp.bfloat16), (kc, qt.shape[1])
+                        )
+                    else:
+                        s = lax.dot_general(
+                            kh[:, c0 : c0 + kc],
+                            qt,
+                            (((0,), (0,)), ((), ())),
+                            preferred_element_type=(
+                                jnp.bfloat16
+                                if cfgs.serve.transposed_s_bf16
+                                else jnp.float32
+                            ),
+                        ).astype(jnp.bfloat16)  # [kc, lanes]
                     if apply_mask:
                         diff = q_kv_diff[c0 : c0 + kc]
                         mask = diff >= offset - bq_start
@@ -252,7 +261,9 @@ def tile(
                             )
                         s = jnp.where(mask, s, cfgs.model.mask_value)
                     every = cfgs.serve.transposed_valu_exp2_every
-                    if every and (c0 // kc) % every == every - 1:
+                    if ablate == "exp":
+                        p = s
+                    elif every and (c0 // kc) % every == every - 1:
                         p = _exp2_valu(s)  # this chunk's exponentials on the VALU
                     else:
                         p = jnp.exp2(s)  # [kc, lanes] bf16 on the EUP
@@ -268,12 +279,32 @@ def tile(
                         )
                     else:
                         vt_c = vt[:, c0 : c0 + kc]
-                    part = lax.dot_general(
-                        vt_c,
-                        p,
-                        (((1,), (0,)), ((), ())),
-                        preferred_element_type=jnp.float32,
-                    )  # [acc rows, lanes]
+                    if ablate == "pv":
+                        part = jnp.broadcast_to(
+                            jnp.sum(p.astype(jnp.float32), axis=0, keepdims=True),
+                            (vt_c.shape[0], p.shape[1]),
+                        )
+                    elif ablate == "pv8":
+                        # PV with 8 output rows instead of all: p is still consumed whole.
+                        part = jnp.concatenate(
+                            [
+                                lax.dot_general(
+                                    vt_c[:8],
+                                    p,
+                                    (((1,), (0,)), ((), ())),
+                                    preferred_element_type=jnp.float32,
+                                )
+                            ]
+                            * (vt_c.shape[0] // 8),
+                            axis=0,
+                        )
+                    else:
+                        part = lax.dot_general(
+                            vt_c,
+                            p,
+                            (((1,), (0,)), ((), ())),
+                            preferred_element_type=jnp.float32,
+                        )  # [acc rows, lanes]
                     o_t = part if o_t is None else o_t + part
                 acc_ref[kv_head, :, cs] = acc_ref[kv_head, :, cs] + o_t
 

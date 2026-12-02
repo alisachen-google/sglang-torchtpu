@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import atexit
 import logging
 import threading
@@ -1148,11 +1149,21 @@ class UnifiedRadixCache(BasePrefixCache):
         # the request can no longer free (about half a long prompt at 4096-token
         # chunks and a 2048 window). Kept request-owned, the chunk advances like an
         # unpublished request, which frees only below the window and the SWA branch.
+        # A streaming session resumes from its last chunk, so its chunks must be published. A
+        # header session (--session-id-header) is an ordinary request with an id: with
+        # SGLANG_SESSION_ID_DEFERS_CHUNKS=1 it defers like one, instead of leaving a 2048-token
+        # SWA window in the tree at every 4096-token chunk.
+        streaming = getattr(req, "session", None) is not None
+        has_session = (
+            streaming
+            if os.environ.get("SGLANG_SESSION_ID_DEFERS_CHUNKS") == "1"
+            else req.session_id is not None
+        )
         if (
             self.disable
             or not self.supports_swa()
             or self.supports_mamba()
-            or req.session_id is not None
+            or has_session
             or req.finished()
         ):
             return False

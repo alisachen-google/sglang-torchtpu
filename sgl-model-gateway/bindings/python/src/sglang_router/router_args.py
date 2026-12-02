@@ -34,7 +34,7 @@ _POLICY_CHOICES = (
 )
 
 # MiniLB routing policies, implemented in mini_lb.py and mini_lb_policy.py.
-MINI_LB_POLICY_CHOICES = ("random", "session_affinity")
+MINI_LB_POLICY_CHOICES = ("random", "session_affinity", "session_hash")
 
 
 @dataclasses.dataclass
@@ -47,6 +47,7 @@ class RouterArgs:
     # PD-specific configuration
     mini_lb: bool = False
     mini_lb_policy: str = "random"
+    mini_lb_session_header: Optional[str] = None
     test_external_dp_routing: bool = False
     pd_disaggregation: bool = False  # Enable PD disaggregated mode
     prefill_urls: List[tuple] = dataclasses.field(
@@ -387,7 +388,21 @@ class RouterArgs:
             "x-routing-key header to a prefill engine, spills it to a less loaded "
             "engine when the pinned one is overloaded, sends decode to the least "
             "loaded sampled engine, and answers 429 when every sampled engine is "
-            "over a load guardrail.",
+            "over a load guardrail. 'session_hash' sends every request of one "
+            "routing key to the same prefill and the same decode (rendezvous "
+            "hashing over the healthy engines of each pool), and picks both "
+            "uniformly for a request without one.",
+        )
+        pd_group.add_argument(
+            f"--{prefix}mini-lb-session-header",
+            type=str,
+            default=RouterArgs.mini_lb_session_header,
+            help="(MiniLB only) A request header that names its session, e.g. "
+            "X-Correlation-ID: its value is the routing key when the request has "
+            "no x-routing-key, and on the OpenAI endpoints it becomes the body's "
+            "session_id when the body has neither session_id nor session_params, "
+            "so that engines started with --session-id-header see it (MiniLB "
+            "forwards bodies, not headers).",
         )
         pd_group.add_argument(
             f"--{prefix}test-external-dp-routing",

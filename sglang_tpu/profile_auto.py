@@ -152,6 +152,30 @@ def _profile_batch_predicate(
         # Not ours to capture. Upstream would also end a running decode
         # capture early on the first prefill batch after prefill's capture.
         return
+    # Local profiling override: let MUSE_PROFILE_SKIP_DECODE decode batches of at least
+    # SGLANG_PROFILE_BY_STAGE_DECODE_MIN_BS rows pass before the decode capture opens, so the
+    # trace shows steady serving and not the first batches after launch.
+    # Same for the prefill: MUSE_PROFILE_SKIP_PREFILL prefill batches pass before its capture opens.
+    if pending is not None and stage == "prefill" and self.profiler_prefill_ct == 0:
+        import os
+
+        seen = getattr(self, "_muse_profile_seen_prefill", 0)
+        if seen < int(os.environ.get("MUSE_PROFILE_SKIP_PREFILL", "0")):
+            self._muse_profile_seen_prefill = seen + 1
+            return
+        logger.info("Auto profiling: prefill capture opens after %d batches", seen)
+    if pending is not None and stage == "decode" and self.profiler_decode_ct == 0:
+        import os
+
+        skip = int(os.environ.get("MUSE_PROFILE_SKIP_DECODE", "0"))
+        if batch.batch_size() >= envs.SGLANG_PROFILE_BY_STAGE_DECODE_MIN_BS.get():
+            seen = getattr(self, "_muse_profile_seen", 0)
+            if seen < skip:
+                self._muse_profile_seen = seen + 1
+                return
+            if seen == skip:
+                self._muse_profile_seen = seen + 1
+                logger.info("Auto profiling: decode capture opens at batch size %d", batch.batch_size())
     upstream(self, batch)
 
 

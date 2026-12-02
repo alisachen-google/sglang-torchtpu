@@ -382,6 +382,30 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.mode == "mixed":
         config["server_args"].update(host="0.0.0.0", port=PORT)
+    # Local benchmark override (not part of the recipe): the decode's own HiCache host tier in GB per rank, to make
+    # room for the offload's stage store on a 900 GiB host.
+    import os as _os
+    if args.mode == "decode" and _os.environ.get("MUSE_DECODE_HICACHE_GB"):
+        config["server_args"]["hicache_size"] = int(_os.environ["MUSE_DECODE_HICACHE_GB"])
+    # Local benchmark override: the prefill's HiCache write policy (the recipe uses write_through, whose host pool
+    # duplicates the device pool; write_back makes device + host additive).
+    if args.mode == "prefill" and _os.environ.get("MUSE_PREFILL_WRITE_POLICY"):
+        config["server_args"]["hicache_write_policy"] = _os.environ["MUSE_PREFILL_WRITE_POLICY"]
+    # Local benchmark override: the decode's running-request cap (the compile buckets stay those of the
+    # recipe's cap, so a lower cap needs no new programs).
+    if args.mode == "decode" and _os.environ.get("MUSE_DECODE_MAX_RUNNING"):
+        config["server_args"]["max_running_requests"] = int(_os.environ["MUSE_DECODE_MAX_RUNNING"])
+    # Local benchmark override: JSON objects merged over the rendered config of one role
+    # (MUSE_PD_ARGS_JSON -> server_args, MUSE_PD_ENV_JSON -> runtime_env; null drops a key; values go
+    # through os.path.expandvars). MUSE_LIBTPU_EXTRA is appended to LIBTPU_INIT_ARGS.
+    for section, var in (("server_args", "MUSE_PD_ARGS_JSON"), ("runtime_env", "MUSE_PD_ENV_JSON")):
+        for key, value in json.loads(_os.environ.get(var) or "{}").items():
+            if value is None:
+                config[section].pop(key, None)
+            else:
+                config[section][key] = _os.path.expandvars(value) if isinstance(value, str) else value
+    if _os.environ.get("MUSE_LIBTPU_EXTRA"):
+        config["runtime_env"]["LIBTPU_INIT_ARGS"] += " " + _os.environ["MUSE_LIBTPU_EXTRA"]
     print(json.dumps(config, indent=1))
     if args.dry_run:
         return 0

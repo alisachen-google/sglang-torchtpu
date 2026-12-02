@@ -681,6 +681,42 @@ class SchedulerMetricsReporter:
         self.spec_num_block_accept_tokens = 0
         self.spec_num_cap_tokens = 0
 
+    def _trace_prefill_batch(self, batch, batch_iter) -> None:
+        """Dev aid: with MUSE_PREFILL_BATCH_TRACE=<dir>, record one line per prefill batch in
+        <dir>/prefill-batches-<pid>.tsv: wall time (ms), iteration, then per request
+        total_len:extend_len:prefix_len. Complete where the sampled server log is not.
+
+        <dir> is a gcsfuse mount, where an open file reaches the bucket only on close and the
+        pod is killed without one. So lines go to a local file and the whole file is copied
+        into <dir> (open, write, close) every 60 s.
+        """
+        import os
+        import shutil
+
+        d = os.environ.get("MUSE_PREFILL_BATCH_TRACE")
+        if not d or batch is None:
+            return
+        try:
+            f = getattr(self, "_prefill_batch_trace_file", None)
+            name = f"prefill-batches-{os.getpid()}.tsv"
+            local = os.path.join("/dev/shm", name)
+            if f is None:
+                os.makedirs(d, exist_ok=True)
+                f = open(local, "a", buffering=1)
+                self._prefill_batch_trace_file = f
+                self._prefill_batch_trace_sync = time.time()
+            reqs = " ".join(
+                f"{getattr(getattr(r, 'extend_range', None), 'end', -1)}:{getattr(r, 'extend_input_len', -1)}:{len(r.prefix_indices)}"
+                for r in batch.reqs
+            )
+            now = time.time()
+            f.write(f"{now * 1000:.1f}\t{batch_iter}\t{reqs}\n")
+            if now - self._prefill_batch_trace_sync > 60.0:
+                self._prefill_batch_trace_sync = now
+                shutil.copyfile(local, os.path.join(d, name))
+        except Exception:  # never disturb serving
+            pass
+
     def report_prefill_stats(
         self,
         batch: Optional[ScheduleBatch],
@@ -727,6 +763,7 @@ class SchedulerMetricsReporter:
             f"#pending-token: {prefill_stats.num_pending_tokens}, "
         )
 
+        self._trace_prefill_batch(batch, batch_iter)
         if prefill_stats.log_replay_tokens:
             msg += f"#replay-token: {prefill_stats.log_replay_tokens}, "
         if self.scheduler.disaggregation_mode == DisaggregationMode.PREFILL:

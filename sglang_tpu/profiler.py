@@ -57,7 +57,8 @@ def _tpu_profile_options(*, with_cpu: bool):
     # python 0). python_tracer_level is the expensive one -- profile() turns it
     # on whenever CPU activity is requested.
     levels = {
-        "device_tracer_level": 1,
+        # Local profiling override: in-kernel region spans need a device tracer level above 1.
+        "device_tracer_level": int(__import__("os").environ.get("MUSE_PROFILE_DEVICE_TRACER_LEVEL", "1")),
         "host_tracer_level": 2 if with_cpu else 0,
         "python_tracer_level": 1 if envs.SGLANG_TPU_PROFILE_PYTHON_TRACER.get() else 0,
     }

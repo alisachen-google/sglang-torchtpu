@@ -18,12 +18,13 @@ from typing import Dict, List, Optional, Set, Tuple
 import aiohttp
 import orjson
 import uvicorn
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import ORJSONResponse, Response, StreamingResponse
 from sglang_router.mini_lb_policy import (
     EngineOverloaded,
     LoadPoller,
     SessionAffinityPolicy,
+    SessionHashPolicy,
 )
 from sglang_router.router_args import MINI_LB_POLICY_CHOICES, RouterArgs
 
@@ -168,6 +169,12 @@ class MiniLoadBalancer:
             if router_args.mini_lb_policy == "session_affinity"
             else None
         )
+        self.hash_policy = (
+            SessionHashPolicy()
+            if router_args.mini_lb_policy == "session_hash"
+            else None
+        )
+        self.session_header = getattr(router_args, "mini_lb_session_header", None)
         self._load_poller = (
             LoadPoller(
                 loads=self.affinity_policy.loads,
@@ -411,7 +418,14 @@ class MiniLoadBalancer:
         decode_urls = self._routable("decode", self.decode_urls)
         assert prefill_urls, "No prefill servers available"
         assert decode_urls, "No decode servers available"
-        if self.affinity_policy is None:
+        hash_policy = getattr(self, "hash_policy", None)
+        if hash_policy is not None:
+            prefill, decode = hash_policy.select(
+                prefill_urls=prefill_urls,
+                decode_urls=decode_urls,
+                routing_key=routing_key,
+            )
+        elif self.affinity_policy is None:
             prefill = prefill_urls[random.randint(0, len(prefill_urls) - 1)]
             decode = decode_urls[random.randint(0, len(decode_urls) - 1)]
         else:
@@ -542,7 +556,6 @@ class MiniLoadBalancer:
     async def generate_stream(
         self, modified_request, prefill_server, decode_server, endpoint="generate"
     ):
-
         if self.test_external_dp_routing:
             warnings.warn("--test-external-dp-routing is not supported with streaming")
 
@@ -912,16 +925,40 @@ async def get_model_info():
     return await _get_model_info_impl()
 
 
+def _session_of(request: Optional[Request]) -> Optional[str]:
+    """The value of --mini-lb-session-header, if set and sent."""
+    header = getattr(lb, "session_header", None)
+    if not header or request is None:
+        return None
+    return request.headers.get(header) or None
+
+
 @app.post("/generate")
 async def handle_generate_request(
-    request_data: dict, x_routing_key: Optional[str] = Header(default=None)
+    request_data: dict,
+    x_routing_key: Optional[str] = Header(default=None),
+    request: Request = None,
 ):
-    return await _forward_to_backend(request_data, "generate", x_routing_key)
+    # The native endpoint has no session_id field: the header only routes.
+    return await _forward_to_backend(
+        request_data, "generate", x_routing_key or _session_of(request)
+    )
 
 
 async def _forward_to_backend(
-    request_data: dict, endpoint_name: str, routing_key: Optional[str]
+    request_data: dict,
+    endpoint_name: str,
+    routing_key: Optional[str],
+    session_id: Optional[str] = None,
 ):
+    if (
+        session_id is not None
+        and request_data.get("session_id") is None
+        and request_data.get("session_params") is None
+    ):
+        # Engines read a session header only from the request they are sent,
+        # and MiniLB forwards the body alone.
+        request_data = {**request_data, "session_id": session_id}
     batch_size = _get_request_batch_size(request_data)
     bootstrap_rooms = [
         _generate_bootstrap_room()
@@ -972,16 +1009,26 @@ async def _forward_to_backend(
 
 @app.post("/v1/chat/completions")
 async def handle_chat_completion_request(
-    request_data: dict, x_routing_key: Optional[str] = Header(default=None)
+    request_data: dict,
+    x_routing_key: Optional[str] = Header(default=None),
+    request: Request = None,
 ):
-    return await _forward_to_backend(request_data, "v1/chat/completions", x_routing_key)
+    session = _session_of(request)
+    return await _forward_to_backend(
+        request_data, "v1/chat/completions", x_routing_key or session, session
+    )
 
 
 @app.post("/v1/completions")
 async def handle_completion_request(
-    request_data: dict, x_routing_key: Optional[str] = Header(default=None)
+    request_data: dict,
+    x_routing_key: Optional[str] = Header(default=None),
+    request: Request = None,
 ):
-    return await _forward_to_backend(request_data, "v1/completions", x_routing_key)
+    session = _session_of(request)
+    return await _forward_to_backend(
+        request_data, "v1/completions", x_routing_key or session, session
+    )
 
 
 def _generate_bootstrap_room():

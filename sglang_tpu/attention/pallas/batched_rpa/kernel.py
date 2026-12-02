@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import dataclasses
+import os
 import functools
 import math
 
@@ -741,6 +742,17 @@ def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
             name += "-spq"
         if cfgs.serve.no_max:
             name += "-nm"
+        # Tile variants that change the program without changing the block sizes.
+        if cfgs.serve.transposed_key_chunk:
+            name += f"-kc{cfgs.serve.transposed_key_chunk}"
+        if cfgs.serve.transposed_valu_exp2_every:
+            name += f"-ve{cfgs.serve.transposed_valu_exp2_every}"
+        if cfgs.serve.transposed_s_bf16:
+            name += "-sbf"
+        if cfgs.serve.transposed_chunk_vt:
+            name += "-cvt"
+        if os.environ.get("SGLANG_TPU_RPA_ABLATE"):
+            name += "-ab" + os.environ["SGLANG_TPU_RPA_ABLATE"]
     return name
 
 
