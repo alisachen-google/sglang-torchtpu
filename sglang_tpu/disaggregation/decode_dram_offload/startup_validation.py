@@ -22,6 +22,11 @@ class UnsupportedDramOffloadConfig(ValueError):
     """The switch is on with a setting the offload does not support."""
 
 
+def _prefix_pull_on() -> bool:
+    switch = getattr(tpu_envs, "SGLANG_TPU_PD_PREFIX_PULL", None)
+    return bool(switch is not None and switch.get())
+
+
 def _missing_tpu_sync_host_api() -> List[str]:
     """Host-to-host read parameters the installed tpu-sync lacks."""
     from tpu_sync.api.torch import kv_cache_manager
@@ -237,9 +242,10 @@ def _problems(*, role: str, scheduler: Any) -> List[str]:
             # Both would hold one request in bootstrap and fetch its prefix
             # from the decode, each into its own place (prefix_pull_prefill.py
             # loads device pages, a recall lands host pages).
-            not tpu_envs.SGLANG_TPU_PD_PREFIX_PULL.get(),
+            # This tree has no P/D prefix pull (the switch does not exist here).
+            not _prefix_pull_on(),
             "the P/D prefix pull is not supported together with the offload "
-            f"(unset {tpu_envs.SGLANG_TPU_PD_PREFIX_PULL.name})",
+            "(unset SGLANG_TPU_PD_PREFIX_PULL)",
         ),
         (
             # The prefill then writes the draft's input hidden rows into the PD

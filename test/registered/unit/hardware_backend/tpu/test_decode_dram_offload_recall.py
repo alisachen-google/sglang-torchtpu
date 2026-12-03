@@ -117,9 +117,7 @@ def _rank_coordination_worker(rank, store_path):
         ):
 
             def step():
-                return dram_offload_hooks._move_bootstrapped(
-                    lambda q, dst: [], queue, []
-                )
+                return dram_offload_hooks._pop_bootstrapped(lambda q: [], queue)
 
             # Different local pressure cannot send an idle peer into selection.
             if rank == 1:
@@ -739,7 +737,7 @@ class TestPushThenRecallBetweenTwoEngines(CustomTestCase):
         )
         queue = SimpleNamespace(queue=reqs, scheduler=scheduler)
         with patch.object(dram_offload_hooks, "_extension", return_value=prefill):
-            dram_offload_hooks._move_bootstrapped(lambda q, dst: [], queue, [])
+            dram_offload_hooks._pop_bootstrapped(lambda q: [], queue)
 
     @staticmethod
     def _commit(prefill, req):

@@ -385,8 +385,16 @@ class DramOffloadChannel:
         (of its SWA pool with ``swa``); no device page and no staging slot is
         involved."""
         pool = self._host_pool(swa=swa, draft=draft)
+        # Page metadata (#2235) is kept for the full and SWA pools only; a draft
+        # sidecar has none to discard.
         return self._start_read(
-            req_id, uuid, endpoint, remote, local, pool.transfer, pool=pool
+            req_id,
+            uuid,
+            endpoint,
+            remote,
+            local,
+            pool.transfer,
+            pool=None if draft else pool,
         )
 
     def _start_read(

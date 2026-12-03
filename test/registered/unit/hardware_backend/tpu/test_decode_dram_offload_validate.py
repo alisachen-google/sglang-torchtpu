@@ -231,6 +231,15 @@ def _draft_worker(mode=HiCacheDraftMode.SIDECAR, layers=5):
     )
 
 
+def _agentx_config(role):
+    """The P/D config as this tree serves it with the offload: the fixed-width
+    profile (MUSE_PD_PROFILE; without one this tree's P/D config refuses the
+    default 4-token verify) and the draft KV shipped by the prefill
+    (--sal-draft; the PD hidden pool is refused by the offload)."""
+    with patch.dict("os.environ", {"MUSE_PD_PROFILE": "16:4:64"}):
+        return agentic.get_config(32, role, sal_draft=True)
+
+
 def _agentx_engine(role, *, stage_hosts_draft=True):
     """The engine benchmark/tpu/recipe/configs/muse_spark/agentic.py serves at
     concurrency 32, as start-up validation sees it, with its runtime
@@ -240,7 +249,7 @@ def _agentx_engine(role, *, stage_hosts_draft=True):
     the prefill has upstream's hybrid host stack (full pool, SWA pool, and the
     windowed draft's ``draft_swa`` sidecar on the stage that hosts the draft);
     the decode has pd_decode_swa_hicache's full-only host tier."""
-    config = agentic.get_config(32, role)
+    config = _agentx_config(role)
     args = config["server_args"]
     env = {k: v for k, v in config["runtime_env"].items() if v is not None}
     engine = supported_engine()
@@ -303,7 +312,7 @@ class TestMuseSparkAgentxPair(CustomTestCase):
             validate_engine_as(engine, role=role)
 
     def test_the_recipe_is_the_pairing_the_tests_assume(self):
-        prefill, decode = (agentic.get_config(32, role) for role in ("prefill", "decode"))
+        prefill, decode = (_agentx_config(role) for role in ("prefill", "decode"))
         for name, value in (
             ("pp_size", 8),
             ("tp_size", 1),
@@ -343,14 +352,6 @@ class TestMuseSparkAgentxPair(CustomTestCase):
                 "SGLANG_PD_OFFLOAD_ALLOW_DRAFT=1 on both roles",
             ):
                 self._validate(role)
-
-    def test_the_prefix_pull_and_the_offload_do_not_run_together(self):
-        for role in ("prefill", "decode"):
-            with self.subTest(role=role), self.assertRaisesRegex(
-                startup_validation.UnsupportedDramOffloadConfig,
-                r"P/D prefix pull is not supported .*unset SGLANG_TPU_PD_PREFIX_PULL",
-            ):
-                self._validate(role, {**self.OPT_IN, "SGLANG_TPU_PD_PREFIX_PULL": "1"})
 
     def test_the_pd_hidden_pool_is_refused(self):
         """With it the prefill writes hidden rows instead of draft KV, into a
