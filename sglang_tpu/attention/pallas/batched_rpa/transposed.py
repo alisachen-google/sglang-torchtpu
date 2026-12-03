@@ -235,9 +235,16 @@ def tile(
                 # Dev aid, timing only (results are wrong): SGLANG_TPU_RPA_ABLATE drops one
                 # stage of the chunk to show which unit binds: "qk" (no QK matmul), "exp"
                 # (no exponential), "pv" (no PV matmul; a column sum keeps p live).
-                ablate = os.environ.get("SGLANG_TPU_RPA_ABLATE", "")
+                # Several stages can be dropped at once ("qk,exp,pv"); "empty" skips the
+                # whole compute block (kernel fixed cost: K/V pipeline, loop, store);
+                # "acc" writes the block's result without reading the accumulator.
+                ablate = set(
+                    os.environ.get("SGLANG_TPU_RPA_ABLATE", "").replace("+", ",").split(",")
+                )
+                if "empty" in ablate:
+                    return
                 for c0 in range(0, bkv, kc):
-                    if ablate == "qk":
+                    if "qk" in ablate:
                         s = jnp.broadcast_to(
                             qt[:1, :].astype(jnp.bfloat16), (kc, qt.shape[1])
                         )
@@ -261,7 +268,7 @@ def tile(
                             )
                         s = jnp.where(mask, s, cfgs.model.mask_value)
                     every = cfgs.serve.transposed_valu_exp2_every
-                    if ablate == "exp":
+                    if "exp" in ablate:
                         p = s
                     elif every and (c0 // kc) % every == every - 1:
                         p = _exp2_valu(s)  # this chunk's exponentials on the VALU
@@ -279,12 +286,12 @@ def tile(
                         )
                     else:
                         vt_c = vt[:, c0 : c0 + kc]
-                    if ablate == "pv":
+                    if "pv" in ablate:
                         part = jnp.broadcast_to(
                             jnp.sum(p.astype(jnp.float32), axis=0, keepdims=True),
                             (vt_c.shape[0], p.shape[1]),
                         )
-                    elif ablate == "pv8":
+                    elif "pv8" in ablate:
                         # PV with 8 output rows instead of all: p is still consumed whole.
                         part = jnp.concatenate(
                             [
@@ -306,7 +313,10 @@ def tile(
                             preferred_element_type=jnp.float32,
                         )  # [acc rows, lanes]
                     o_t = part if o_t is None else o_t + part
-                acc_ref[kv_head, :, cs] = acc_ref[kv_head, :, cs] + o_t
+                if "acc" in ablate:
+                    acc_ref[kv_head, :, cs] = o_t
+                else:
+                    acc_ref[kv_head, :, cs] = acc_ref[kv_head, :, cs] + o_t
 
             n_qc = cfgs.bq_sz // cfgs.bq_c_sz
             loop_unroll = int(os.environ.get("SGLANG_TPU_RPA_QCHUNK_LOOP", "0"))

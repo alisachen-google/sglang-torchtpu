@@ -752,7 +752,7 @@ def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
         if cfgs.serve.transposed_chunk_vt:
             name += "-cvt"
         if os.environ.get("SGLANG_TPU_RPA_ABLATE"):
-            name += "-ab" + os.environ["SGLANG_TPU_RPA_ABLATE"]
+            name += "-ab" + "".join(c if c.isalnum() else "_" for c in os.environ["SGLANG_TPU_RPA_ABLATE"])
     return name
 
 
