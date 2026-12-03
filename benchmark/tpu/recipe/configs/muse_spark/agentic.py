@@ -401,8 +401,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.mode == "mixed":
         config["server_args"].update(host="0.0.0.0", port=PORT)
-    # Local tuning hook: JSON objects merged over the rendered config; null drops a key.
     import os
+
+    # Local benchmark overrides (not part of the recipe), ported from the write-back tree.
+    # MUSE_DECODE_HICACHE_GB: the decode's own HiCache host tier in GB per rank, to make room for
+    # the offload's stage store on a 900 GiB host.
+    if args.mode == "decode" and os.environ.get("MUSE_DECODE_HICACHE_GB"):
+        config["server_args"]["hicache_size"] = int(os.environ["MUSE_DECODE_HICACHE_GB"])
+    # MUSE_PREFILL_WRITE_POLICY: the prefill's HiCache write policy (write_through's host pool
+    # duplicates the device pool; write_back makes device + host additive).
+    if args.mode == "prefill" and os.environ.get("MUSE_PREFILL_WRITE_POLICY"):
+        config["server_args"]["hicache_write_policy"] = os.environ["MUSE_PREFILL_WRITE_POLICY"]
+    # MUSE_DECODE_MAX_RUNNING: the decode's running-request cap (the compile buckets stay those
+    # of the profile's cap, so a lower cap needs no new programs).
+    if args.mode == "decode" and os.environ.get("MUSE_DECODE_MAX_RUNNING"):
+        config["server_args"]["max_running_requests"] = int(os.environ["MUSE_DECODE_MAX_RUNNING"])
+    # Local tuning hook: JSON objects merged over the rendered config; null drops a key.
 
     for section, var in (("server_args", "MUSE_PD_ARGS_JSON"), ("runtime_env", "MUSE_PD_ENV_JSON")):
         for key, value in json.loads(os.environ.get(var) or "{}").items():
