@@ -337,7 +337,22 @@ def get_config(
     else:
         config = _pd_config(concurrency)
     if mode != "mixed":
-        patches = (_PD, _ROLES[mode]) + ((_SAL_DRAFT,) if sal_draft else ())
+        role = _ROLES[mode]
+        import os
+
+        if os.environ.get("MUSE_PD_PREFILL_TP8") == "1":
+            # Local tuning: a TP8 prefill engine (megakernel on, so MUSE_PD_MK_PREFILL=1 runs the
+            # SP + TP megakernel prefill program) feeding the TP8 decode over plain Raiden, with no
+            # pipeline producer on either side.
+            role = (
+                {"server_args": {"disaggregation_mode": "prefill"}, "runtime_env": {}}
+                if mode == "prefill"
+                else {"server_args": dict(_ROLES["decode"]["server_args"]), "runtime_env": {}}
+            )
+            # The hidden-row draft path (pd_hidden_pool) needs a prefill that holds every KV head
+            # per stage; a TP8 prefill ships the draft KV itself, as --sal-draft does.
+            sal_draft = True
+        patches = (_PD, role) + ((_SAL_DRAFT,) if sal_draft else ())
         for patch in patches:
             for section, overrides in patch.items():
                 config[section].update(deepcopy(overrides))
