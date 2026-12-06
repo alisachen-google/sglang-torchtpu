@@ -4434,7 +4434,9 @@ class Scheduler(
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
         # Get requests from the waiting queue to a new prefill batch
+        fill_diag = {"stop": "queue_end", "prefetch": 0, "share_skip": 0, "seen": 0}
         for req in self.waiting_queue:
+            fill_diag["seen"] += 1
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
                 continue
 
@@ -4467,6 +4469,7 @@ class Scheduler(
                 if not self.enable_priority_preemption or not adder.preempt_to_schedule(
                     req
                 ):
+                    fill_diag["stop"] = "batch_is_full"
                     break
 
             if self.enable_hicache_storage or self.enable_lmcache:
@@ -4475,6 +4478,7 @@ class Scheduler(
                 )
                 if not prefetch_done:
                     # skip staging requests that are ongoing prefetch
+                    fill_diag["prefetch"] += 1
                     continue
                 # Pop the L3-loaded span. Unified cache exposes its absolute
                 # start so cache-mode L2/L3 attribution survives L3-tail eviction.
@@ -4494,6 +4498,7 @@ class Scheduler(
                 and not self.policy.fits_shared_chunk(req, adder.rem_chunk_tokens or 0)
             ):
                 # A long prompt waits for its own turn instead of ending the scan.
+                fill_diag["share_skip"] += 1
                 continue
             req.init_next_round_input(self.tree_cache)
             if self.enable_hicache_storage and (
@@ -4517,6 +4522,11 @@ class Scheduler(
                 running_loras.add(req.lora_id)
 
             if res != AddReqResult.CONTINUE:
+                fill_diag["stop"] = (
+                    f"{res.name}:chunked={self.chunked_req is not None}"
+                    f":new_chunked={adder.new_chunked_req is not None}"
+                    f":added={bool(adder.can_run_list) and req is adder.can_run_list[-1]}"
+                )
                 if res == AddReqResult.NO_TOKEN:
                     if (
                         self.enable_hierarchical_cache
@@ -4549,6 +4559,30 @@ class Scheduler(
 
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
+        if (
+            envs.SGLANG_PREFILL_FILL_DIAG.get()
+            and self.metrics_reporter.is_stats_logging_rank
+            and adder.can_run_list
+        ):
+            new_tokens = sum(r.extend_range.length for r in adder.can_run_list)
+            left = len(self.waiting_queue) - len(adder.can_run_list) + (
+                continuing_req is not None and continuing_req in adder.can_run_list
+            )
+            if left > 0 and new_tokens + 1024 <= (self.chunked_prefill_size or 0):
+                logger.info(
+                    "Prefill fill diag: new_tokens=%d reqs=%d left=%d continuing=%s "
+                    "stop=%s seen=%d prefetch=%d share_skip=%d rem_chunk=%s rem_input=%s",
+                    new_tokens,
+                    len(adder.can_run_list),
+                    left,
+                    continuing_req is not None,
+                    fill_diag["stop"],
+                    fill_diag["seen"],
+                    fill_diag["prefetch"],
+                    fill_diag["share_skip"],
+                    adder.rem_chunk_tokens,
+                    adder.rem_input_tokens,
+                )
         if (
             diag_min := envs.SGLANG_RECOMPUTE_DIAG_MIN_TOKENS.get()
         ) and self.metrics_reporter.is_stats_logging_rank:

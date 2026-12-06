@@ -640,6 +640,9 @@ class Envs:
     # tokens, so a prefill batch runs exactly chunked_prefill_size and the dense
     # GEMMs get an aligned M. gfx95 only; see PrefillAdder.exact_chunk_fill.
     SGLANG_EXACT_CHUNK_FILL = EnvBool(True)
+    # Debugging: log why a prefill batch left tokens of its chunk budget unused
+    # while requests were waiting.
+    SGLANG_PREFILL_FILL_DIAG = EnvBool(False)
 
     # ===================================================================
     # Scheduler polling, timeouts, and output
