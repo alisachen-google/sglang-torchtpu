@@ -272,7 +272,7 @@ _ROLES: dict[str, dict[str, dict]] = {
             # whose 2048-token SWA window was gone: every chunk leaves a window, which
             # flushed the 1.37M-token SWA host pool every ~5 min. Grow its share (SWA
             # ~2.6M, full ~8.1M tokens) and let session refs order device SWA eviction.
-            # 76 GB against 60: +3.8% tok/s/chip at concurrency 48 (27,294 against 26,276 at
+            # 76 GB against 60: +11% tok/s/chip at concurrency 48 (27,294 against 24,485 at
             # the same interactivity), the prefill recomputes less evicted prefix.
             "hicache_size": 76,
             "session_coverage_host_only": False,
