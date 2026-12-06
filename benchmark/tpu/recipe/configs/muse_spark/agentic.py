@@ -272,7 +272,9 @@ _ROLES: dict[str, dict[str, dict]] = {
             # whose 2048-token SWA window was gone: every chunk leaves a window, which
             # flushed the 1.37M-token SWA host pool every ~5 min. Grow its share (SWA
             # ~2.6M, full ~8.1M tokens) and let session refs order device SWA eviction.
-            "hicache_size": 60,
+            # 76 GB against 60: +3.8% tok/s/chip at concurrency 48 (27,294 against 26,276 at
+            # the same interactivity), the prefill recomputes less evicted prefix.
+            "hicache_size": 76,
             "session_coverage_host_only": False,
             # PP ranks above 0 skipping request recvs desync the stage relay; drop when the
             # recv skipper is limited to PP rank 0.
@@ -290,6 +292,10 @@ _ROLES: dict[str, dict[str, dict]] = {
             "disable_overlap_schedule": True,
         },
         "runtime_env": {
+            # Each stage registers its share of the closing transfer at launch instead of
+            # waiting for the release vote: mean TTFT 10.0 s to 8.6 s and +4.1% tok/s/chip at
+            # concurrency 48 (three runs each side), +1% to +4.5% across concurrency 32 to 56.
+            "SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE": "1",
             # The megakernel runs the whole decoder in one kernel, so it cannot be staged.
             "SGLANG_TPU_MUSE_MEGAKERNEL": "0",
             # Sequence-parallel prefill shards tokens over TP, which is 1 here.
