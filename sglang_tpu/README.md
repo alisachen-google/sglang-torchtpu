@@ -262,6 +262,12 @@ full-attention host pool below which pushes start (default 65536 tokens), and
 full pages the store holds per window page (default 4, i.e. branches of four
 windows).
 
+A prefill whose host pool stays full (more live sessions than it holds) should also set
+`SGLANG_PD_OFFLOAD_PUSH_AHEAD_TOKENS` to a few prompts' worth of tokens: only the
+coldest branches adding up to that many are pushed, the ones eviction takes next.
+Unset, every cold branch is pushed and the decode's store fills with sessions the
+prefill still holds.
+
 The installed tpu-sync must have the host-to-host read API
 (`register_read(source=)`, `start_read(destination=)`); the wheel this branch
 pins, `tpu-sync-torch==0.0.1.dev20261029081917`, does not, and the engine

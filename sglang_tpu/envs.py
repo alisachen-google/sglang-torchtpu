@@ -366,6 +366,12 @@ class TpuEnvs:
     # host pool has fewer free tokens than this. 0 keeps the default (65536,
     # about two short sessions); set it to a few of the workload's prompts.
     SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS = EnvInt(0)
+    # The same prefill pushes only the branches its host pool evicts next: the
+    # coldest whose tokens add up to this many. 0 pushes every cold branch,
+    # which suits a pool that is full now and then; a pool that stays full
+    # (more live sessions than it holds) needs a bound of a few prompts, or
+    # the decode's store fills with the sessions the prefill still holds.
+    SGLANG_PD_OFFLOAD_PUSH_AHEAD_TOKENS = EnvInt(0)
     # Debugging: a pipeline prefill hashes the bytes of every host page it
     # pushes to decode DRAM and of every page it recalls, and counts the
     # recalled pages whose bytes it never pushed.

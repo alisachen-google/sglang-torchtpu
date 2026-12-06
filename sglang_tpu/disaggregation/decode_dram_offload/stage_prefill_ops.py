@@ -307,12 +307,15 @@ class StagePushOps:
             return None
         busy = {push.leaf for push in self._pushes.values()}
         cache = self._ctx.cache
+        horizon = self._eviction_horizon()
         coldest: List[Tuple[Any, int]] = []
         for node, (ranks, endpoints) in list(self._routes.items()):
             pushable = is_live_host_backed_leaf(cache, node)
             if pushable is None:
                 self._routes.pop(node, None)
             if not pushable or node in busy or len(endpoints) < ranks:
+                continue
+            if horizon is not None and node.last_access_time > horizon:
                 continue
             if coldest and node.last_access_time > coldest[0][0].last_access_time:
                 continue
@@ -335,6 +338,35 @@ class StagePushOps:
             key=lambda entry: entry[0],
         )
         return f"{low:x}.{high:x}:{tokens}", _Candidate(node, tokens)
+
+    def _eviction_horizon(self) -> Optional[float]:
+        """The access time up to which a branch is pushed, None for no bound.
+
+        A host pool that stays full is under pressure all the time, and with
+        no bound every branch is pushed as soon as it is the coldest not yet
+        pushed: the decode then stores the sessions the prefill used last,
+        the same ones the prefill still holds, and evicts the ones the
+        prefill has lost. With ``SGLANG_PD_OFFLOAD_PUSH_AHEAD_TOKENS`` set,
+        only the branches eviction takes first are pushed: the coldest whose
+        tokens add up to that many. Stored branches wait there as the next
+        victims, so pushes pause while enough of them are ready to go."""
+        ahead = tpu_envs.SGLANG_PD_OFFLOAD_PUSH_AHEAD_TOKENS.get()
+        if not ahead:
+            return None
+        cache = self._ctx.cache
+        by_time: Dict[float, int] = {}
+        for node in list(self._routes):
+            if is_live_host_backed_leaf(cache, node):
+                stamp = node.last_access_time
+                by_time[stamp] = by_time.get(stamp, 0) + path_len(cache, node)
+        horizon, before = None, 0
+        # Leaves of one access time fall on the same side on every stage.
+        for stamp in sorted(by_time):
+            if before >= ahead:
+                break
+            horizon = stamp
+            before += by_time[stamp]
+        return horizon if horizon is not None else float("-inf")
 
     def _held_whole(self, node: Any, tokens: int) -> bool:
         """Whether ``_pages_of`` would return the leaf's pages: its path and
