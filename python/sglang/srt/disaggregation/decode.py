@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import time
 from collections import deque
 from concurrent.futures import Future
@@ -155,6 +156,9 @@ def _bind_root_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
     req.num_matched_prefix_tokens = 0
     req.host_hit_length = 0
 
+
+# Measurement only (SGLANG_DECODE_STEP_DELAY_MS): host sleep after each launched decode step.
+_STEP_DELAY_S = max(0.0, float(os.environ.get("SGLANG_DECODE_STEP_DELAY_MS", "0") or 0)) / 1e3
 
 class DecodeReqToTokenPool:
     """
@@ -3107,6 +3111,8 @@ class SchedulerDisaggregationDecodeMixin:
             # Launch the current batch
             if batch:
                 result = self.run_batch(batch)
+                if _STEP_DELAY_S:
+                    time.sleep(_STEP_DELAY_S)
                 self.process_batch_result(batch, result)
             else:
                 # When the server is idle, do self-check and re-init some states
@@ -3163,6 +3169,9 @@ class SchedulerDisaggregationDecodeMixin:
             # Launch the current batch
             if batch:
                 batch_result = self.run_batch(batch)
+                if _STEP_DELAY_S:
+                    # measurement only: a host sleep per launched step
+                    time.sleep(_STEP_DELAY_S)
                 self._apply_war_barrier()
                 self.result_queue.append((batch.copy(), batch_result))
                 if self.kv_free_fence is not None:
