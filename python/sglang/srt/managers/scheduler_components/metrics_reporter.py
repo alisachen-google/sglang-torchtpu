@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import dataclasses
 import logging
 import math
@@ -61,6 +62,9 @@ GEN_THROUGHPUT_STALENESS_SECONDS = 30.0
 # Update scheduler time counters every 1 second.
 _SCHEDULER_TIME_ACCOUNTING_INTERVAL_NS = 1_000_000_000
 
+
+# Diagnostic: one log line per 10 s with the scheduler wall time by stage.
+_SCHED_STAGE_LOG = os.environ.get("SGLANG_SCHED_STAGE_LOG", "0") == "1"
 
 class _CacheHitRateWindow:
     def __init__(self) -> None:
@@ -310,6 +314,10 @@ class SchedulerMetricsReporter:
             )
         # PDMux event polling across green-context streams is not validated;
         # keep its overlap label at `none` without disabling forward timing.
+        self._sched_stage_log_ns = {}
+        self._sched_stage_log_idle_ns = 0
+        self._sched_stage_log_cpu_ns = 0
+        self._sched_stage_log_start_ns = 0
         self.scheduler_stage_metrics = SchedulerStageMetricsRecorder(
             enabled=self.enable_metrics,
             query_forward_active=(
@@ -1404,6 +1412,30 @@ class SchedulerMetricsReporter:
             self.metrics_collector.increment_scheduler_stage_seconds(
                 stage=stage, seconds=elapsed_wall_ns / 1e9, forward_overlap=overlap
             )
+            if _SCHED_STAGE_LOG:
+                self._sched_stage_log_ns[stage] = (
+                    self._sched_stage_log_ns.get(stage, 0) + elapsed_wall_ns
+                )
+        if _SCHED_STAGE_LOG:
+            self._sched_stage_log_idle_ns += accounting.accumulate_idle_ns
+            self._sched_stage_log_cpu_ns += elapsed_process_cpu_ns
+            if self._sched_stage_log_start_ns == 0:
+                self._sched_stage_log_start_ns = now_wall_ns
+            elif now_wall_ns - self._sched_stage_log_start_ns >= 10_000_000_000:
+                logger.info(
+                    "SCHEDSTAGE window_ms=%.0f idle_ms=%.0f cpu_ms=%.0f %s",
+                    (now_wall_ns - self._sched_stage_log_start_ns) / 1e6,
+                    self._sched_stage_log_idle_ns / 1e6,
+                    self._sched_stage_log_cpu_ns / 1e6,
+                    " ".join(
+                        f"{k}={v / 1e6:.0f}"
+                        for k, v in sorted(self._sched_stage_log_ns.items())
+                    ),
+                )
+                self._sched_stage_log_ns.clear()
+                self._sched_stage_log_idle_ns = 0
+                self._sched_stage_log_cpu_ns = 0
+                self._sched_stage_log_start_ns = now_wall_ns
         accounting.reset(now_wall_ns, now_process_cpu_ns, is_idle)
 
     def _reset_device_timer_window(self):
