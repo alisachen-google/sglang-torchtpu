@@ -1,6 +1,7 @@
 import json
 import sys
 import threading
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -560,6 +561,26 @@ class TestDecodePreallocQueuePriority(unittest.TestCase):
             [call.args[0] for call in queue._pre_alloc.call_args_list],
             [reqs[0].req, reqs[2].req],
         )
+
+    def test_max_transfer_reqs_limits_requests_in_transfer(self):
+        reqs = [self._new_decode_req(f"r{i}", 10 - i) for i in range(4)]
+        queue = self._new_queue(reqs)
+        in_transfer = self._new_decode_req("in-transfer", 0)
+        in_transfer.host_staged = True
+        in_transfer.prefix_match = None
+        queue.transfer_queue.queue = [in_transfer]
+
+        with patch.dict(os.environ, {"SGLANG_DECODE_MAX_TRANSFER_REQS": "3"}):
+            preallocated, failed = queue.pop_preallocated()
+
+        # one already in transfer: two more are admitted, in priority order
+        self.assertEqual(preallocated, reqs[:2])
+        self.assertEqual(failed, [])
+        self.assertEqual(queue.queue, reqs[2:])
+
+        with patch.dict(os.environ, {"SGLANG_DECODE_MAX_TRANSFER_REQS": "0"}):
+            preallocated, _ = queue.pop_preallocated()
+        self.assertEqual(preallocated, reqs[2:])
 
     def test_prealloc_queue_schedules_higher_priority_values_first_by_default(self):
         reqs = [
