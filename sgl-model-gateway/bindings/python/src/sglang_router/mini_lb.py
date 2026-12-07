@@ -5,9 +5,11 @@ Minimal HTTP load balancer for prefill and decode servers for testing.
 import asyncio
 import contextlib
 import functools
+import hashlib
 import ipaddress
 import logging
 import math
+import os
 import random
 import urllib
 import warnings
@@ -18,7 +20,7 @@ from typing import Dict, List, Optional, Set, Tuple
 import aiohttp
 import orjson
 import uvicorn
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import ORJSONResponse, Response, StreamingResponse
 from sglang_router.mini_lb_policy import (
     EngineOverloaded,
@@ -411,7 +413,12 @@ class MiniLoadBalancer:
         decode_urls = self._routable("decode", self.decode_urls)
         assert prefill_urls, "No prefill servers available"
         assert decode_urls, "No decode servers available"
-        if self.affinity_policy is None:
+        if self.affinity_policy is None and routing_key and _SESSION_HASH_HEADER:
+            # SGLANG_MINI_LB_SESSION_HASH_HEADER: every request of one session goes
+            # to one prefill and one decode (rendezvous hash, no load read).
+            prefill = max(prefill_urls, key=lambda url: _hash_score(routing_key, url))
+            decode = max(decode_urls, key=lambda url: _hash_score(routing_key, url))
+        elif self.affinity_policy is None:
             prefill = prefill_urls[random.randint(0, len(prefill_urls) - 1)]
             decode = decode_urls[random.randint(0, len(decode_urls) - 1)]
         else:
@@ -912,11 +919,36 @@ async def get_model_info():
     return await _get_model_info_impl()
 
 
+_SESSION_HASH_HEADER = os.environ.get("SGLANG_MINI_LB_SESSION_HASH_HEADER", "")
+_session_hash_seen = 0
+
+
+def _hash_score(key: str, url: str) -> int:
+    digest = hashlib.blake2b(f"{key}\0{url}".encode(), digest_size=8).digest()
+    return int.from_bytes(digest, "big")
+
+
+def _routing_key(x_routing_key: Optional[str], request: Optional[Request]):
+    """x-routing-key, else the session header named by SGLANG_MINI_LB_SESSION_HASH_HEADER."""
+    global _session_hash_seen
+    if x_routing_key or not _SESSION_HASH_HEADER or request is None:
+        return x_routing_key
+    key = request.headers.get(_SESSION_HASH_HEADER) or None
+    _session_hash_seen += 1
+    if _session_hash_seen <= 20 or _session_hash_seen % 500 == 0:
+        logger.warning("[MiniLB] session hash: request %d key=%s", _session_hash_seen, key)
+    return key
+
+
 @app.post("/generate")
 async def handle_generate_request(
-    request_data: dict, x_routing_key: Optional[str] = Header(default=None)
+    request_data: dict,
+    x_routing_key: Optional[str] = Header(default=None),
+    request: Request = None,
 ):
-    return await _forward_to_backend(request_data, "generate", x_routing_key)
+    return await _forward_to_backend(
+        request_data, "generate", _routing_key(x_routing_key, request)
+    )
 
 
 async def _forward_to_backend(
@@ -972,16 +1004,24 @@ async def _forward_to_backend(
 
 @app.post("/v1/chat/completions")
 async def handle_chat_completion_request(
-    request_data: dict, x_routing_key: Optional[str] = Header(default=None)
+    request_data: dict,
+    x_routing_key: Optional[str] = Header(default=None),
+    request: Request = None,
 ):
-    return await _forward_to_backend(request_data, "v1/chat/completions", x_routing_key)
+    return await _forward_to_backend(
+        request_data, "v1/chat/completions", _routing_key(x_routing_key, request)
+    )
 
 
 @app.post("/v1/completions")
 async def handle_completion_request(
-    request_data: dict, x_routing_key: Optional[str] = Header(default=None)
+    request_data: dict,
+    x_routing_key: Optional[str] = Header(default=None),
+    request: Request = None,
 ):
-    return await _forward_to_backend(request_data, "v1/completions", x_routing_key)
+    return await _forward_to_backend(
+        request_data, "v1/completions", _routing_key(x_routing_key, request)
+    )
 
 
 def _generate_bootstrap_room():
