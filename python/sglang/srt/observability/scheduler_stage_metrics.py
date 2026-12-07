@@ -91,6 +91,7 @@ class SchedulerStageMetricsRecorder:
     # Diagnostic (SGLANG_SCHED_ITER_LOG=1, rank 0): the spans of one loop iteration in order.
     iter_log: bool = False
     _iter_spans: list = field(default_factory=list)
+    _iter_subs: dict = field(default_factory=dict)
 
     def start(self, wall_ns: int) -> None:
         if not self.enabled:
@@ -180,15 +181,53 @@ def _iter_note(self, wall_ns: int) -> None:
     else:
         spans.append([st, dur_us])
     if self._current_stage == SCHEDULER_STAGE_RECV_REQUESTS and len(spans) > 1:
+        subs = self._iter_subs
         logger.info(
-            "SCHEDITER end_ms=%.3f %s",
+            "SCHEDITER end_ms=%.3f %s%s",
             time.time() * 1e3,
             " ".join(f"{k}:{v}" for k, v in spans),
+            (" | " + " ".join(f"{k}:{v}" for k, v in subs.items())) if subs else "",
         )
         spans.clear()
+        subs.clear()
 
 
 SchedulerStageMetricsRecorder._iter_note = _iter_note
+
+
+class _NullSpan:
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *exc):
+        return False
+
+
+_NULL_SPAN = _NullSpan()
+
+
+class _SubSpan:
+    __slots__ = ("subs", "name", "t0")
+
+    def __init__(self, subs: dict, name: str):
+        self.subs, self.name = subs, name
+
+    def __enter__(self):
+        self.t0 = time.monotonic_ns()
+        return None
+
+    def __exit__(self, *exc):
+        us = (time.monotonic_ns() - self.t0) // 1000
+        self.subs[self.name] = self.subs.get(self.name, 0) + us
+        return False
+
+
+def iter_sub_span(recorder, name: str):
+    """A named part of the current loop iteration for the SCHEDITER line (inclusive
+    wall microseconds, summed per iteration). No cost unless the iteration log is on."""
+    if recorder is None or not recorder.iter_log:
+        return _NULL_SPAN
+    return _SubSpan(recorder._iter_subs, name)
 
 _ITER_SHORT = {
     SCHEDULER_STAGE_OTHER: "oth",

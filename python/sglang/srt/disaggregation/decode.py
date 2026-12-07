@@ -115,6 +115,7 @@ from sglang.srt.observability.scheduler_stage_metrics import (
     SCHEDULER_STAGE_GET_NEXT_BATCH,
     SCHEDULER_STAGE_PROCESS_QUEUE,
     scheduler_stage_method,
+    iter_sub_span,
 )
 from sglang.srt.runtime_context import (
     get_device,
@@ -3225,29 +3226,35 @@ class SchedulerDisaggregationDecodeMixin:
     ) -> NextBatchPlan:
         """Process prebuilt batch and schedule the next decode batch."""
         # Process pending prebuilt batch: output processing + filter + merge
-        new_prebuilt_batch = self.get_new_prebuilt_batch(running_batch)
+        _rec = getattr(self, "scheduler_stage_metrics", None)
+        with iter_sub_span(_rec, "n.prebuilt"):
+            new_prebuilt_batch = self.get_new_prebuilt_batch(running_batch)
         if new_prebuilt_batch:
             assert self.chunked_req is None
-            self.batch_result_processor.process_batch_result_prebuilt(
-                new_prebuilt_batch
-            )
-            new_prebuilt_batch.filter_batch()
+            with iter_sub_span(_rec, "n.prebuilt_result"):
+                self.batch_result_processor.process_batch_result_prebuilt(
+                    new_prebuilt_batch
+                )
+                new_prebuilt_batch.filter_batch()
             if not new_prebuilt_batch.is_empty():
                 if running_batch.is_empty():
                     running_batch = new_prebuilt_batch
                     if self.enable_hisparse:
                         running_batch.hisparse_coordinator = self.hisparse_coordinator
                 else:
-                    running_batch.merge_batch(new_prebuilt_batch)
+                    with iter_sub_span(_rec, "n.merge"):
+                        running_batch.merge_batch(new_prebuilt_batch)
 
         # Schedule decode batch
         if running_batch.is_empty():
             ret = None
         else:
-            running_batch = self.update_running_batch(running_batch)
+            with iter_sub_span(_rec, "n.update"):
+                running_batch = self.update_running_batch(running_batch)
             ret = running_batch if not running_batch.is_empty() else None
 
-        ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(ret)
+        with iter_sub_span(_rec, "n.mlp_sync"):
+            ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(ret)
         if ret:
             set_schedule_time_batch(ret)
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
@@ -3255,7 +3262,9 @@ class SchedulerDisaggregationDecodeMixin:
     def get_new_prebuilt_batch(
         self, running_batch: ScheduleBatch
     ) -> Optional[ScheduleBatch]:
-        batch = self._get_new_prebuilt_batch(running_batch)
+        _rec = getattr(self, "scheduler_stage_metrics", None)
+        with iter_sub_span(_rec, "n.pb_build"):
+            batch = self._get_new_prebuilt_batch(running_batch)
         if batch is None:
             return None
         # Verify after host restore and before process_prebuilt caches any KV.
@@ -3265,7 +3274,8 @@ class SchedulerDisaggregationDecodeMixin:
         self.ngram_embedding_manager.prepare_for_forward(
             batch, chunked_req=self.chunked_req
         )
-        batch.process_prebuilt(self.future_map)
+        with iter_sub_span(_rec, "n.pb_process"):
+            batch.process_prebuilt(self.future_map)
         return batch
 
     def _verify_kv_checksums(self, batch: ScheduleBatch) -> None:
@@ -3403,18 +3413,22 @@ class SchedulerDisaggregationDecodeMixin:
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     def process_decode_queue(self: Scheduler):
+        _rec = getattr(self, "scheduler_stage_metrics", None)
         if self.enable_decode_hicache:
-            self.tree_cache.check_hicache_events()
+            with iter_sub_span(_rec, "q.hicache"):
+                self.tree_cache.check_hicache_events()
 
         if get_disagg().disaggregation_decode_enable_offload_kvcache:
             self.decode_offload_manager.check_offload_progress()
 
         # Resolve held releases every iteration (before the retraction/polling
         # gates below) so their timeouts fire under memory pressure.
-        self.disagg_decode_transfer_queue.resolve_deferred_releases()
+        with iter_sub_span(_rec, "q.release"):
+            self.disagg_decode_transfer_queue.resolve_deferred_releases()
 
         # try to resume retracted requests if there are enough space for another `num_reserved_decode_tokens` decode steps
-        resumed_reqs = self.disagg_decode_prealloc_queue.resume_retracted_reqs()
+        with iter_sub_span(_rec, "q.resume"):
+            resumed_reqs = self.disagg_decode_prealloc_queue.resume_retracted_reqs()
         self.waiting_queue.extend(resumed_reqs)
         # Retracted requests block only new admissions, not pop_transferred:
         # only it commits or frees transfer rows, whose KV retracted requests may need.
@@ -3431,11 +3445,13 @@ class SchedulerDisaggregationDecodeMixin:
                 admit_new_reqs
                 and get_disagg().disaggregation_decode_host_receive_threshold == 0
             ):
-                req_conns, _ = self.disagg_decode_prealloc_queue.pop_preallocated()
-                self.disagg_decode_transfer_queue.extend(req_conns)
-            transferred_reqs = (
-                self.disagg_decode_transfer_queue.pop_transferred()
-            )  # the requests which kv has arrived
+                with iter_sub_span(_rec, "q.prealloc"):
+                    req_conns, _ = self.disagg_decode_prealloc_queue.pop_preallocated()
+                    self.disagg_decode_transfer_queue.extend(req_conns)
+            with iter_sub_span(_rec, "q.transferred"):
+                transferred_reqs = (
+                    self.disagg_decode_transfer_queue.pop_transferred()
+                )  # the requests which kv has arrived
             if self.enable_hisparse:
                 for req in transferred_reqs:
                     # Direct-to-host: KV data already in host pool, skip staging
