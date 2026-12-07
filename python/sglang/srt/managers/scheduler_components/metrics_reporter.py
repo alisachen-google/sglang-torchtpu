@@ -329,6 +329,11 @@ class SchedulerMetricsReporter:
                 else None
             ),
         )
+        self.scheduler_stage_metrics.iter_log = (
+            self.enable_metrics
+            and os.environ.get("SGLANG_SCHED_ITER_LOG", "0") == "1"
+            and get_parallel().attn_tp_rank == 0
+        )
 
         self._init_fpm()
 

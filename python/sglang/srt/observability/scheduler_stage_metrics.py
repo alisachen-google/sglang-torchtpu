@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterator
@@ -27,6 +28,8 @@ from sglang.srt.utils.nvtx_utils import (
     profile_range,
     scheduler_nvtx_method,
 )
+
+logger = logging.getLogger(__name__)
 
 SCHEDULER_STAGE_OTHER = "other"
 SCHEDULER_STAGE_RECV_REQUESTS = "recv_requests"
@@ -85,6 +88,9 @@ class SchedulerStageMetricsRecorder:
     _wall_ns: dict[tuple[str, str], int] = field(
         default_factory=lambda: defaultdict(int)
     )
+    # Diagnostic (SGLANG_SCHED_ITER_LOG=1, rank 0): the spans of one loop iteration in order.
+    iter_log: bool = False
+    _iter_spans: list = field(default_factory=list)
 
     def start(self, wall_ns: int) -> None:
         if not self.enabled:
@@ -156,9 +162,45 @@ class SchedulerStageMetricsRecorder:
         else:
             overlap = FORWARD_OVERLAP_NONE
         self._wall_ns[self._current_stage, overlap] += wall_ns - self._last_wall_ns
+        if self.iter_log:
+            self._iter_note(wall_ns)
         self._last_wall_ns = wall_ns
         self._last_forward_active = forward_active
 
+
+def _iter_note(self, wall_ns: int) -> None:
+    """One SCHEDITER line per scheduler loop iteration: the wall-clock end of the iteration
+    (epoch ms) and its exclusive spans in order as stage:microseconds. An iteration ends
+    when recv_requests is left."""
+    spans = self._iter_spans
+    dur_us = (wall_ns - self._last_wall_ns) // 1000
+    st = _ITER_SHORT.get(self._current_stage, self._current_stage)
+    if spans and spans[-1][0] == st:
+        spans[-1][1] += dur_us
+    else:
+        spans.append([st, dur_us])
+    if self._current_stage == SCHEDULER_STAGE_RECV_REQUESTS and len(spans) > 1:
+        logger.info(
+            "SCHEDITER end_ms=%.3f %s",
+            time.time() * 1e3,
+            " ".join(f"{k}:{v}" for k, v in spans),
+        )
+        spans.clear()
+
+
+SchedulerStageMetricsRecorder._iter_note = _iter_note
+
+_ITER_SHORT = {
+    SCHEDULER_STAGE_OTHER: "oth",
+    SCHEDULER_STAGE_RECV_REQUESTS: "recv",
+    SCHEDULER_STAGE_PROCESS_REQUESTS: "inreq",
+    SCHEDULER_STAGE_GET_NEXT_BATCH: "next",
+    SCHEDULER_STAGE_PROCESS_QUEUE: "queue",
+    SCHEDULER_STAGE_RUN_BATCH: "run",
+    SCHEDULER_STAGE_PROCESS_BATCH_RESULT: "result",
+    SCHEDULER_STAGE_SANITY_CHECK_CACHE: "sanity",
+    SCHEDULER_STAGE_IDLE: "idle",
+}
 
 _F = TypeVar("_F", bound=Callable)
 
