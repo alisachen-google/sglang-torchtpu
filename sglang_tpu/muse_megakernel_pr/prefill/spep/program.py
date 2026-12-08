@@ -26,7 +26,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.muse_megakernel_pr.common import a2a
+from sglang_tpu.muse_megakernel_pr.common import a2a, ep_place
 from sglang_tpu.muse_megakernel_pr.common.config import PFConfig
 from sglang_tpu.muse_megakernel_pr.common.consts import LANE, small_row
 from sglang_tpu.muse_megakernel_pr.common.numerics import _rms
@@ -525,6 +525,12 @@ def build_forward(c: PFConfig, axis: str = "model"):
             name="sp_moe_wsum",
         )(y3, tw3, post)
 
+    place = ep_place.table(L, c.n_experts, tp)
+    if place is not None and _PLACE_PROBE:
+        raise ValueError(
+            f"{ep_place.ENV} and SGLANG_TPU_MUSE_EP_PLACE_PROBE: one placement at a time"
+        )
+
     def forward(
         meta,
         pos,
@@ -574,6 +580,12 @@ def build_forward(c: PFConfig, axis: str = "model"):
                 new = rank_ * El_ + (rnd * 11 + 3) % El_
                 perm = new[jnp.argsort(order)].astype(jnp.int32)
                 ids = perm[jnp.clip(ids, 0, E_ - 1)]
+            if place is not None:
+                # fixed placement (common/ep_place.py): the loader stacked every rank's experts
+                # in the table's order, so the router's ids go through the same table
+                ids = jnp.asarray(place[l], dtype=jnp.int32)[
+                    jnp.clip(ids, 0, c.n_experts - 1)
+                ].astype(ids.dtype)
             if _COND_PROBE:
                 # feasibility probe: the MoE inside lax.cond with two identical branches and a
                 # predicate that is true at run time on every rank (same outputs expected)

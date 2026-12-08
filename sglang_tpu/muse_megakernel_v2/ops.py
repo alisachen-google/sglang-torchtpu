@@ -1646,6 +1646,10 @@ def _build_callable(cfg: MKConfig, tp: int, ep: EPArm | None = None):
     ne = n_expert_refs(cfg)
     n_args = 5 + nw + ne + L
     kv0 = 5 + nw + ne
+    if ep:
+        from sglang_tpu.muse_megakernel_pr.common import ep_place
+
+        ep_place.refuse("the decode EP program")
     mk = ep_megakernel_call(cfg, arm=ep) if ep else K.megakernel_call(cfg)
     kvw = K.kv_write_call(cfg)
 
@@ -1704,6 +1708,10 @@ def _build_prefill_callable(cfg: PFConfig):
             )
         build_forward, kind = (lambda _cfg: _PF_SP_PR.build_forward(pr_cfg)), "_sp_pr"
     else:
+        if cfg.sp and not cfg.sptp:
+            from sglang_tpu.muse_megakernel_pr.common import ep_place
+
+            ep_place.refuse("this tree's SP + EP prefill program")
         build_forward = prog.build_forward
     callable_ = _export_program(
         build_forward(cfg),
