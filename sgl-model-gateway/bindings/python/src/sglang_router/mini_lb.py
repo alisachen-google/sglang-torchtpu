@@ -10,6 +10,7 @@ import ipaddress
 import logging
 import math
 import os
+import time
 import random
 import urllib
 import warnings
@@ -416,8 +417,14 @@ class MiniLoadBalancer:
         if self.affinity_policy is None and routing_key and _SESSION_HASH_HEADER:
             # SGLANG_MINI_LB_SESSION_HASH_HEADER: every request of one session goes
             # to one prefill and one decode (rendezvous hash, no load read).
-            prefill = max(prefill_urls, key=lambda url: _hash_score(routing_key, url))
-            decode = max(decode_urls, key=lambda url: _hash_score(routing_key, url))
+            if _SESSION_BALANCE_WINDOW_S > 0:
+                # Pin a new session to the engine with the fewest recently active
+                # sessions (ties by rendezvous hash), then keep it there.
+                prefill = _prefill_pins.pick(routing_key, prefill_urls)
+                decode = _decode_pins.pick(routing_key, decode_urls)
+            else:
+                prefill = max(prefill_urls, key=lambda url: _hash_score(routing_key, url))
+                decode = max(decode_urls, key=lambda url: _hash_score(routing_key, url))
         elif self.affinity_policy is None:
             prefill = prefill_urls[random.randint(0, len(prefill_urls) - 1)]
             decode = decode_urls[random.randint(0, len(decode_urls) - 1)]
@@ -926,6 +933,55 @@ _session_hash_seen = 0
 def _hash_score(key: str, url: str) -> int:
     digest = hashlib.blake2b(f"{key}\0{url}".encode(), digest_size=8).digest()
     return int.from_bytes(digest, "big")
+
+
+class _BalancedPins:
+    """Session to engine pins that even out the number of active sessions.
+
+    A session seen for the first time (or whose engine left the candidate
+    list) goes to the candidate with the fewest sessions active within
+    window_s; ties break by rendezvous hash, so the choice is deterministic
+    given the arrival order. Later requests of the session keep the pin.
+    """
+
+    def __init__(self, window_s: float, clock=time.monotonic):
+        self.window_s = window_s
+        self._clock = clock
+        self._pins = {}  # key -> [url, last_seen]
+
+    def pick(self, key: str, urls):
+        now = self._clock()
+        pin = self._pins.get(key)
+        if pin is not None and pin[0] in urls:
+            pin[1] = now
+            return pin[0]
+        horizon = now - self.window_s
+        stale = [k for k, (_, seen) in self._pins.items() if seen < horizon]
+        for k in stale:
+            del self._pins[k]
+        counts = {url: 0 for url in urls}
+        for url, _ in self._pins.values():
+            if url in counts:
+                counts[url] += 1
+        url = min(urls, key=lambda u: (counts[u], -_hash_score(key, u)))
+        self._pins[key] = [url, now]
+        return url
+
+    def counts(self):
+        out = {}
+        for url, _ in self._pins.values():
+            out[url] = out.get(url, 0) + 1
+        return out
+
+
+# SGLANG_MINI_LB_SESSION_BALANCE_WINDOW_S > 0 replaces the rendezvous hash of
+# SGLANG_MINI_LB_SESSION_HASH_HEADER with count-balanced pins; a session idle
+# for longer than the window stops counting and loses its pin.
+_SESSION_BALANCE_WINDOW_S = float(
+    os.environ.get("SGLANG_MINI_LB_SESSION_BALANCE_WINDOW_S", "0") or 0
+)
+_prefill_pins = _BalancedPins(_SESSION_BALANCE_WINDOW_S)
+_decode_pins = _BalancedPins(_SESSION_BALANCE_WINDOW_S)
 
 
 def _routing_key(x_routing_key: Optional[str], request: Optional[Request]):
