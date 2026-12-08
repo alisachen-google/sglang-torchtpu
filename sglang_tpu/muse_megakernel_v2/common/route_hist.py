@@ -6,10 +6,18 @@ program appends one block of columns to its aux output holding, per layer, how m
 slot) pairs of the batch's LIVE rows the router sent to each expert, and the host logs it every
 N batches as one ``ROUTEHIST`` line per layer. Counts sum to live rows x top_k per layer.
 
+The model forward is traced by torch.compile, so the two halves live apart: split() runs in the
+trace (static slices and one attribute store), flush() runs on the host after the compiled
+forward returned (compilation/compiled_forward_shim.py) and does everything that depends on
+values: the every-N decision, the rank test, the read-back and the logging.
+
 The block rides the aux output (bf16): each count is three base-128 digits, exact in bf16.
 """
 
+import logging
 import os
+
+logger = logging.getLogger(__name__)
 
 EVERY = int(os.environ.get("SGLANG_TPU_MUSE_ROUTE_HIST", "0") or 0)
 ON = EVERY > 0
@@ -47,6 +55,68 @@ def block(hists, *, rows: int, n_experts: int):
     flat = d.reshape(-1).astype(jnp.bfloat16)
     w = cols(rows, len(hists), n_experts)
     return jnp.pad(flat, (0, rows * w - flat.shape[0])).reshape(rows, w)
+
+
+class _Sink:
+    """Where the traced forward leaves the batch's block for the host side (one prefill model
+    per process)."""
+
+    blk = None
+
+
+SINK = _Sink()
+# host side: the last block flushed and how many batches were seen
+_seen = [None, 0]
+
+
+def split(aux, n_layers: int, n_experts: int):
+    """TRACED (the model forward runs under torch.compile): static slices only. Leaves the
+    block in SINK (an attribute store Dynamo replays after the graph) and returns aux without
+    it. Nothing here may depend on tensor values or on a Python counter."""
+    w = cols(aux.shape[0], n_layers, n_experts)
+    SINK.blk = aux[:, aux.shape[1] - w :]
+    return aux[:, : aux.shape[1] - w]
+
+
+def flush(*, rank: int, n_layers: int, n_experts: int, top_k: int):
+    """HOST side, outside any trace, once per forward: on rank 0, for the first batch and
+    every EVERY-th after, reads the block back and logs one ROUTEHIST line per layer. Returns
+    (batch number, counts) when it logged, else None. Other ranks and other batches cost one
+    identity test (no read-back)."""
+    blk = SINK.blk
+    if blk is None or blk is _seen[0]:
+        return None
+    _seen[0] = blk
+    _seen[1] += 1
+    n = _seen[1]
+    if rank != 0 or not (n == 1 or n % EVERY == 0):
+        return None
+    counts = decode(blk, n_layers, n_experts)
+    for layer, row in enumerate(counts):
+        total = sum(row)
+        logger.info(
+            "ROUTEHIST batch=%d rows=%d live=%d top_k=%d layer=%d sum=%d counts=%s",
+            n,
+            blk.shape[0],
+            total // top_k,
+            top_k,
+            layer,
+            total,
+            ",".join(map(str, row)),
+        )
+    return n, counts
+
+
+def flush_model(model):
+    """flush() for a served model (host side; a model without the SP + TP megakernel prefill
+    is left alone)."""
+    mk = getattr(model, "_megakernel", None)
+    if mk is None or not getattr(mk, "prefill_sptp", False):
+        return None
+    g = mk.geo
+    return flush(
+        rank=mk.tp_rank, n_layers=g.n_layers, n_experts=g.n_experts, top_k=g.top_k
+    )
 
 
 def decode(blk, n_layers: int, n_experts: int):

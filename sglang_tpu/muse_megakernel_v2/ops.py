@@ -462,6 +462,8 @@ class MuseMegakernel(torch.nn.Module):
             torch.tensor([tp_rank], dtype=torch.int32, device=weights["smalls"].device),
             persistent=False,
         )
+        # the same rank as a host integer (route_hist.flush_model reads it outside the trace)
+        self.tp_rank = int(tp_rank)
         self._ops: dict = {}
 
     # ------------------------------------------------------------------ preparation
@@ -1287,35 +1289,9 @@ class MuseMegakernel(torch.nn.Module):
             list(capture),
         )
         if route_hist.ON and self.prefill_sptp:
-            aux = self.take_route_hist(aux, live=md.active_num_tokens)
+            # traced: static slices only; the host side reads the block (route_hist.flush)
+            aux = route_hist.split(aux, self.geo.n_layers, self.geo.n_experts)
         return hidden, (aux if capture else None)
-
-    def take_route_hist(self, aux: torch.Tensor, *, live=None) -> torch.Tensor:
-        """Strips the routing-histogram block off aux and, every SGLANG_TPU_MUSE_ROUTE_HIST
-        batches on rank 0, logs it (one ROUTEHIST line per layer; the read-back happens only
-        on those batches)."""
-        g = self.geo
-        w = route_hist.cols(aux.shape[0], g.n_layers, g.n_experts)
-        blk, aux = aux[:, aux.shape[1] - w :], aux[:, : aux.shape[1] - w]
-        self._route_hist_n = getattr(self, "_route_hist_n", 0) + 1
-        n = self._route_hist_n
-        if getattr(self, "_route_hist_rank", None) is None:
-            self._route_hist_rank = int(self.rank_t.reshape(-1)[0])  # one read-back, once
-        if self._route_hist_rank == 0 and (n == 1 or n % route_hist.EVERY == 0):
-            counts = route_hist.decode(blk, g.n_layers, g.n_experts)
-            n_live = -1 if live is None else int(live.reshape(-1)[0])
-            for l, row in enumerate(counts):
-                logger.info(
-                    "ROUTEHIST batch=%d rows=%d live=%d top_k=%d layer=%d sum=%d counts=%s",
-                    n,
-                    aux.shape[0],
-                    n_live,
-                    g.top_k,
-                    l,
-                    sum(row),
-                    ",".join(map(str, row)),
-                )
-        return aux
 
 
 # The op implementation runs outside the traced region and needs the prepared weights'

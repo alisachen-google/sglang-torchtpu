@@ -10,6 +10,7 @@ padded decoder outputs back to real request shapes.
 from __future__ import annotations
 
 import functools
+import os
 import inspect
 import time
 from typing import TYPE_CHECKING, Any, Callable, List, Optional
@@ -909,6 +910,11 @@ def _skips_guard_eval(stance: _SkipGuardStance, mode: ForwardMode) -> bool:
     return (mode.is_decode() or mode.is_target_verify()) and stance.armed()
 
 
+# SGLANG_TPU_MUSE_ROUTE_HIST (muse_megakernel_v2/common/route_hist.py): read once; off costs
+# one module-constant test per forward
+_ROUTE_HIST_ON = int(os.environ.get("SGLANG_TPU_MUSE_ROUTE_HIST", "0") or 0) > 0
+
+
 class CompiledForwardShim:
     """Adapt compiled forward calls and outputs for padded execution."""
 
@@ -1063,15 +1069,15 @@ class CompiledForwardShim:
 
         checker = self._recompilation_checker
         if checker is None:
-            return self._forward(
-                fn, input_ids, positions, forward_batch, *args, **kwargs
+            return self._route_hist(
+                self._forward(fn, input_ids, positions, forward_batch, *args, **kwargs)
             )
         # Read at entry: the padded shapes are what the graph compiled for.
         pad_q = int(forward_batch.input_ids.shape[0])
         pad_b = int(forward_batch.seq_lens.shape[0])
         try:
-            return self._forward(
-                fn, input_ids, positions, forward_batch, *args, **kwargs
+            return self._route_hist(
+                self._forward(fn, input_ids, positions, forward_batch, *args, **kwargs)
             )
         finally:
             checker.check(
@@ -1079,6 +1085,17 @@ class CompiledForwardShim:
                     forward_batch, pad_q=pad_q, pad_b=pad_b
                 )
             )
+
+    def _route_hist(self, out: Any) -> Any:
+        """Host side, after the compiled forward returned: SGLANG_TPU_MUSE_ROUTE_HIST's
+        read-back and logging (the traced forward only left the block behind)."""
+        if _ROUTE_HIST_ON:
+            from sglang_tpu.muse_megakernel_v2.common import route_hist
+
+            runner = self.policy.model_runner
+            if runner is not None and not self._draft_worker:
+                route_hist.flush_model(runner.model)
+        return out
 
     def _describe_forward(self, forward_batch: Any, *, pad_q: int, pad_b: int) -> str:
         # Dynamic keys, unset on eagle3 draft extend (as in _unpad_decoder_outputs).
