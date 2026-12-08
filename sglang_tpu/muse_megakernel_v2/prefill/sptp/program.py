@@ -21,7 +21,7 @@ import jax
 import jax.numpy as jnp
 
 from sglang_tpu.envs import envs as tpu_envs
-from sglang_tpu.muse_megakernel_v2.common import plan
+from sglang_tpu.muse_megakernel_v2.common import plan, route_hist
 from sglang_tpu.muse_megakernel_v2.common.config import PFConfig
 from sglang_tpu.muse_megakernel_v2.common.consts import (
     LANE,
@@ -524,6 +524,8 @@ def build_forward(c: PFConfig, axis: str = "model"):
         # the native decoder streams the bf16-rounded normalized embedding
         stream = _bf(_rms(own, c.rms_eps))
         aux = []
+        # SGLANG_TPU_MUSE_ROUTE_HIST: per-layer expert counts of the live rows (common/route_hist)
+        hists = []
         # post_ffn's hand-over to the next layer (SPTP_XAG_PRE / SPTP_POST_DEFER)
         stn = fpf = invpf = xg = xsc = None
         for l in range(L):
@@ -1030,6 +1032,16 @@ def build_forward(c: PFConfig, axis: str = "model"):
                         axis=0,
                     )
                     counts = jnp.sum(ag(own[None], axis), axis=0)
+                if route_hist.ON:
+                    hist_own = route_hist.own_counts(
+                        ids_own,
+                        me,
+                        meta[0],
+                        rows_per_rank=Ts,
+                        n_experts=c.n_experts,
+                        top_k=c.top_k,
+                    )
+                    hists.append(jnp.sum(ag(hist_own[None], axis), axis=0))
             with _scope("sp_moe"):
                 y_q8 = fused_rs_moe(
                     c,
@@ -1088,6 +1100,11 @@ def build_forward(c: PFConfig, axis: str = "model"):
         aux_out = jnp.concatenate(aux, axis=1) if aux else jnp.zeros((Ts, LANE), _BF16)
         if not aux_early or not aux:
             aux_out = ag(aux_out, axis)
+        if route_hist.ON:
+            # every rank holds the same all-gathered counts: no gather of the block
+            aux_out = jnp.concatenate(
+                [aux_out, route_hist.block(hists, rows=T, n_experts=c.n_experts)], axis=1
+            )
         return (ag(hidden, axis), aux_out, *kv)
 
     return forward

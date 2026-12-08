@@ -32,6 +32,7 @@ from sglang_tpu.kv_pool import (
     TpuSeqAlongLaneKVPool,
     kv_pack_heads,
 )
+from sglang_tpu.muse_megakernel_v2.common import route_hist
 from sglang_tpu.muse_megakernel_v2.common import trace as mk_trace
 from sglang_tpu.muse_megakernel_v2.common.config import (
     PREFILL_TP,
@@ -1285,7 +1286,36 @@ class MuseMegakernel(torch.nn.Module):
             kv,
             list(capture),
         )
+        if route_hist.ON and self.prefill_sptp:
+            aux = self.take_route_hist(aux, live=md.active_num_tokens)
         return hidden, (aux if capture else None)
+
+    def take_route_hist(self, aux: torch.Tensor, *, live=None) -> torch.Tensor:
+        """Strips the routing-histogram block off aux and, every SGLANG_TPU_MUSE_ROUTE_HIST
+        batches on rank 0, logs it (one ROUTEHIST line per layer; the read-back happens only
+        on those batches)."""
+        g = self.geo
+        w = route_hist.cols(aux.shape[0], g.n_layers, g.n_experts)
+        blk, aux = aux[:, aux.shape[1] - w :], aux[:, : aux.shape[1] - w]
+        self._route_hist_n = getattr(self, "_route_hist_n", 0) + 1
+        n = self._route_hist_n
+        if getattr(self, "_route_hist_rank", None) is None:
+            self._route_hist_rank = int(self.rank_t.reshape(-1)[0])  # one read-back, once
+        if self._route_hist_rank == 0 and (n == 1 or n % route_hist.EVERY == 0):
+            counts = route_hist.decode(blk, g.n_layers, g.n_experts)
+            n_live = -1 if live is None else int(live.reshape(-1)[0])
+            for l, row in enumerate(counts):
+                logger.info(
+                    "ROUTEHIST batch=%d rows=%d live=%d top_k=%d layer=%d sum=%d counts=%s",
+                    n,
+                    aux.shape[0],
+                    n_live,
+                    g.top_k,
+                    l,
+                    sum(row),
+                    ",".join(map(str, row)),
+                )
+        return aux
 
 
 # The op implementation runs outside the traced region and needs the prepared weights'
@@ -1301,6 +1331,20 @@ def _step_outputs(
     """(hidden [rows, H], aux [rows, ncap * H] or [rows, LANE]) of a decode or prefill step."""
     aux_w = len(capture) * emb.shape[1] if capture else LANE
     return emb.new_empty(emb.shape), emb.new_empty((emb.shape[0], aux_w))
+
+
+def _prefill_step_outputs(
+    emb: torch.Tensor, capture: list[int]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """_step_outputs plus the routing-histogram block the SP + TP prefill program appends to
+    aux under SGLANG_TPU_MUSE_ROUTE_HIST."""
+    hid, aux = _step_outputs(emb, capture)
+    if route_hist.ON and _INSTANCE:
+        cfg = _INSTANCE[0].prefill_config(rows=emb.shape[0], capture=tuple(capture))
+        if cfg.sptp:
+            w = route_hist.cols(emb.shape[0], cfg.n_layers, cfg.n_experts)
+            aux = emb.new_empty((emb.shape[0], aux.shape[1] + w))
+    return hid, aux
 
 
 def _register_op() -> None:
@@ -1385,7 +1429,7 @@ def _register_prefill_op() -> None:
 
     @op.register_fake
     def _(meta, pos, kv_lens, cu_q, dist, pf, psw, emb, weights, experts, kv, capture):
-        return _step_outputs(emb, capture)
+        return _prefill_step_outputs(emb, capture)
 
     _REGISTERED_PREFILL.append(True)
 
