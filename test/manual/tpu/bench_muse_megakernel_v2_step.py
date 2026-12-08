@@ -222,6 +222,32 @@ def bench(runner, case, expert_group, steps, warmup, overrides, xprof_dir=""):
             float(compiled(*args)[0][0, 0].float().item())
         if trace is not None:
             stop_tpu_profile(trace)
+    dump_dir = os.environ.get("MUSE_BENCH_DUMP_DIR", "")
+    if dump_dir:
+        # after the timing: one more step, its hidden output saved per rank (same seeded
+        # inputs and step count in every run, so two plans can be compared offline)
+        import hashlib
+
+        import numpy as np
+
+        dist.barrier()
+        out = compiled(*args)[0].float().cpu().numpy()
+        os.makedirs(dump_dir, exist_ok=True)
+        np.save(os.path.join(dump_dir, f"{case.name}_rank{runner.rank}.npy"), out)
+        print(
+            "MK_BENCH_DIGEST "
+            + json.dumps(
+                {
+                    "case": case.name,
+                    "rank": runner.rank,
+                    "shape": list(out.shape),
+                    "sha256": hashlib.sha256(out.tobytes()).hexdigest()[:16],
+                    "absmax": float(np.abs(out).max()),
+                }
+            ),
+            flush=True,
+        )
+        dist.barrier()
     t = sorted(times[warmup:])
     cfg = runner.last_cfg
     q4 = runner.ops._q4_tuned(opt=bool(cfg.ex_opt), moe_mode="tp", rows=st.rows, q=case.q) if cfg is not None else None
