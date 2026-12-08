@@ -683,6 +683,8 @@ class MuseMegakernel(torch.nn.Module):
         opt = tpu_envs.SGLANG_TPU_MUSE_MK_OPT.get()
         fold_env = tpu_envs.SGLANG_TPU_MUSE_MK_FOLD.get()
         q4 = _q4_tuned(opt=opt, moe_mode=self.moe_mode, rows=rows, q=q)
+        # q4 parts that change outputs; off on SGLANG_TPU_MUSE_MK_Q4_EXACT_ROWS rows
+        q4_num = q4 and rows not in _q4_exact_rows()
         # the EP layout runs the row-tiled program at every size
         tiled = rows > _base_step_max_rows() or self.moe_mode == "ep"
         # few-row steps (decode) gather their rows in one round and have nothing to fold
@@ -801,9 +803,11 @@ class MuseMegakernel(torch.nn.Module):
             sal_kv_split=opt and kv_sal and kv_sal_fp8,
             attn_head_fp8=1 if (opt and kv_sal and kv_sal_fp8) else 0,
             attn_fp8_qk=bool(
-                dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_ATTN_FP8_QK, int(q4))
+                dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_ATTN_FP8_QK, int(q4_num))
             ),
-            attn_tail=bool(dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_ATTN_TAIL, int(q4))),
+            attn_tail=bool(
+                dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_ATTN_TAIL, int(q4_num))
+            ),
             topk_xpose=opt and rows >= 64,
             pair_y_stream=opt and tiled and rows > 64,
             y_send_group_end=bool(
@@ -1484,6 +1488,16 @@ def _q4_tuned_rows() -> tuple:
     return tuple(int(x) for x in raw.split(",") if x) if raw else _Q4_TUNED_ROWS
 
 
+def _q4_exact_rows() -> tuple:
+    """Rows that take the q4 plan's scheduling-only parts (paired expert arms, depth-5 expert
+    ring, group-end y sends, the q4 VMEM budgets) and keep the untuned plan's arithmetic: no fp8
+    QK and no pipelined attention tail, the two q4 parts that change outputs.
+    SGLANG_TPU_MUSE_MK_Q4_EXACT_ROWS (comma list of padded row counts, e.g. 24,48), default
+    none."""
+    raw = os.environ.get("SGLANG_TPU_MUSE_MK_Q4_EXACT_ROWS", "")
+    return tuple(int(x) for x in raw.split(",") if x)
+
+
 def _q4_tuned(*, opt: bool, moe_mode: MoeMode, rows: int, q: int) -> bool:
     """4-token verify TP steps of 4, 8 or 16 requests with qblock fp4 experts: paired expert
     arms, depth-5 expert ring, group-end y sends, unpaired row-tiled y blocks, fp8 QK and the
@@ -1492,7 +1506,7 @@ def _q4_tuned(*, opt: bool, moe_mode: MoeMode, rows: int, q: int) -> bool:
         opt
         and moe_mode == "tp"
         and q == 4
-        and rows in _q4_tuned_rows()
+        and (rows in _q4_tuned_rows() or rows in _q4_exact_rows())
         and tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.get()
     )
 
