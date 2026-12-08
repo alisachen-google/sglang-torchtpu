@@ -1687,8 +1687,26 @@ def _build_prefill_callable(cfg: PFConfig):
     n_experts = PF_SP.n_expert_refs(cfg) if cfg.sp else n_expert_refs(cfg)
     n_args = PF.N_STEP_ARGS + len(WEIGHT_NAMES) + n_experts + L
     kind = "_sptp" if cfg.sptp else "_sp" if cfg.sp else ""
+    if cfg.sp and not cfg.sptp and os.environ.get("SGLANG_TPU_MUSE_MK_SPEP_PR") == "1":
+        # Local: the SP + EP prefill program of PR 2655 (muse_megakernel_pr), on the same
+        # operands (step args, WEIGHT_NAMES, expert refs, one KV buffer per layer).
+        from sglang_tpu.muse_megakernel_pr.common.config import PFConfig as _PRPFConfig
+        from sglang_tpu.muse_megakernel_pr.prefill import spep as _PF_SP_PR
+
+        pr_cfg = _PRPFConfig(
+            **{f: getattr(cfg, f) for f in _PRPFConfig.__struct_fields__ if hasattr(cfg, f)}
+        ).validate()
+        if _PF_SP_PR.n_expert_refs(pr_cfg) != n_experts or pr_cfg.n_kv_buffers != L:
+            raise NotImplementedError(
+                "SGLANG_TPU_MUSE_MK_SPEP_PR: the PR program's operands differ from this "
+                f"tree's ({_PF_SP_PR.n_expert_refs(pr_cfg)} expert refs vs {n_experts}, "
+                f"{pr_cfg.n_kv_buffers} KV buffers vs {L})"
+            )
+        build_forward, kind = (lambda _cfg: _PF_SP_PR.build_forward(pr_cfg)), "_sp_pr"
+    else:
+        build_forward = prog.build_forward
     callable_ = _export_program(
-        prog.build_forward(cfg),
+        build_forward(cfg),
         tp=cfg.tp,
         n_args=n_args,
         kv0=n_args - L,
