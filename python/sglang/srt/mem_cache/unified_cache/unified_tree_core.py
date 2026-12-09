@@ -623,6 +623,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """Whether the node's KV is already backed up to host."""
         return self._node_arena[node_id].backuped
 
+    def needs_incremental_component_backup(self, node_id: NodeId) -> bool:
+        """Whether an auxiliary component has device data missing from host."""
+        return self._needs_incremental_component_backup(self.node_by_id(node_id))
+
     def is_root(self, node_id: NodeId) -> bool:
         """Whether the node is the tree root."""
         return self.node_by_id(node_id) is self.root_node
@@ -1479,13 +1483,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         state.phase = _InsertPhase.TAIL
 
     def _needs_incremental_component_backup(self, node: UnifiedTreeNode) -> bool:
-        components = self.components
-        if self.is_write_back:
-            swa = self.components_by_type.get(ComponentType.SWA)
-            components = () if swa is None else (swa,)
         return any(
             component.needs_incremental_backup(node)
-            for component in components
+            for component in self.components
             if component.component_type != BASE_COMPONENT_TYPE
         )
 
@@ -1499,12 +1499,16 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             )
 
         node = state.target_node
-        return (
+        if not (
             self.enable_hicache
             and node.backuped
             and node.write_through_pending_id is None
-            and self._needs_incremental_component_backup(node)
-        )
+        ):
+            return False
+        if self.is_write_back:
+            swa = self.components_by_type.get(ComponentType.SWA)
+            return swa is not None and swa.needs_incremental_backup(node)
+        return self._needs_incremental_component_backup(node)
 
     def _insert_tail_step(self, state: _InsertWalkState) -> None:
         """Refresh the LRUs and append the insert backup: a new-leaf write-through,
@@ -1857,12 +1861,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         assert self._is_device_leaf(node), f"node {node.id} is not a D-leaf"
         self._begin_tracking_unbacked_tokens()
         try:
+            if is_write_back and (
+                not node.backuped or self._needs_incremental_component_backup(node)
+            ):
+                result.backup_kv = self._build_backup_kv_action(node, write_back=True)
+                return result
             if not node.backuped:
-                if is_write_back:
-                    result.backup_kv = self._build_backup_kv_action(
-                        node, write_back=True
-                    )
-                    return result
                 # Write-through: node has no backup, delete entirely.
                 self._delete_unbacked_device_leaf(
                     node,

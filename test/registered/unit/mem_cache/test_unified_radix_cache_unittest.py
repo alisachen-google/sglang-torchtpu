@@ -457,7 +457,7 @@ class TestUnifiedTreeCoreLoadBackPending(CustomTestCase):
         self.assertEqual(anchor_b.load_back_pending_id, anchor_b.id)
 
 
-def _write_backup(cache, node, write_back: bool = False) -> int:
+def _write_backup(cache, node, write_back: bool = False) -> Optional[int]:
     """Back up one node's KV D->H via the tree's build+execute primitives."""
     return cache._execute_and_commit_kv_backup(
         BackupKV(node_ids=cache.tree_core.build_backup_node_ids(node, write_back)),
@@ -841,7 +841,7 @@ class TestUnifiedRadixAllocationEvictionRealComponents(CustomTestCase):
                     with (
                         mock.patch.object(cache, "cache_controller", mock.Mock()),
                         mock.patch.object(
-                            cache, "_execute_and_commit_kv_backup", return_value=0
+                            cache, "_execute_and_commit_kv_backup", return_value=None
                         ) as backup,
                     ):
                         cache._evict_components({ComponentType.FULL: 0, ct: 2}, tracker)
@@ -6307,7 +6307,9 @@ class UnifiedRadixCacheSuite:
         self.assertFalse(cache.tree_core.is_full_device_evicted(node))
 
         # Backup failure falls back to dropping the unlocked subtree.
-        with mock.patch.object(cache, "_execute_and_commit_kv_backup", return_value=0):
+        with mock.patch.object(
+            cache, "_execute_and_commit_kv_backup", return_value=None
+        ):
             result = cache.evict(EvictParams(num_tokens=len(seq)))
 
         self.assertGreaterEqual(result.num_tokens_evicted, len(seq))
@@ -6733,6 +6735,83 @@ class UnifiedRadixCacheSuite:
         )
         self._finish_pending_loads(cache)
         self._release_ongoing_load_back_locks(cache)
+        cache.sanity_check()
+
+    def _build_backuped_full_device_only_swa_leaf(self):
+        """Return (cache, seq, node) where ``node`` is a write_back device leaf
+        whose Full KV is already backed up on host but whose SWA slice is only
+        on device."""
+        cache, allocator, req_to_token_pool = build_fixture(
+            self.cfg, tree_core_backend="python"
+        )
+        self._init_hicache(cache, write_policy="write_back")
+        ps = self.cfg.page_size
+        tail_pages = max(1, -(-self.cfg.sliding_window_size // ps))
+        seq = self._make_seq(1, 2)
+        long_seq = seq + self._make_seq(5000, tail_pages)
+        value = self._alloc(allocator, len(long_seq))
+        allocator.free_swa(value[: len(seq)])
+        params = InsertParams(
+            key=RadixKey(array("q", long_seq)),
+            value=value[: len(long_seq)],
+            component_evicted_seqlens={ComponentType.SWA: len(seq)},
+        )
+        if self.cfg.has_mamba:
+            req = self._make_req(req_to_token_pool)
+            params.mamba_value = req.kv.mamba_pool_idx.unsqueeze(0)
+        cache.insert(params)
+        cache.evict(EvictParams(num_tokens=len(long_seq)))
+
+        # Revive ``seq`` on device (keeping Full host backup, SWA device-only)
+        # under a new branch at least one sliding window long, then evict the
+        # branch so ``seq`` becomes a device leaf without backing up its SWA.
+        branch_seq = seq + self._make_seq(9000, tail_pages)
+        self._insert(cache, allocator, req_to_token_pool, branch_seq)
+        cache.evict(EvictParams(num_tokens=tail_pages * ps))
+
+        (node,) = _node_children(cache, cache.root_node_handle())
+        self.assertTrue(cache.tree_core.is_backuped(node))
+        self.assertTrue(cache.tree_core.needs_incremental_component_backup(node))
+        self.assertIsNone(_host_value(cache, node, ComponentType.SWA))
+        return cache, seq, node
+
+    def test_hicache_write_back_evict_leaf_copies_device_only_swa(self):
+        """write_back: evicting a device leaf whose Full KV is already backed up
+        must copy its device-only SWA slice (0 Full tokens) instead of demoting
+        and dropping the window."""
+        if not self.cfg.has_swa:
+            self.skipTest("requires SWA component")
+        if self._skip_unsupported_hicache_test():
+            return
+        cache, seq, node = self._build_backuped_full_device_only_swa_leaf()
+
+        cache.evict(EvictParams(num_tokens=len(seq)))
+
+        self.assertTrue(cache.tree_core.is_full_device_evicted(node))
+        self.assertIsNotNone(_host_value(cache, node, ComponentType.SWA))
+        if not self.cfg.has_mamba:
+            m = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", seq))))
+            self.assertEqual(m.host_hit_length, len(seq))
+        cache.sanity_check()
+
+    def test_hicache_write_back_evict_leaf_keeps_host_kv_when_swa_backup_fails(self):
+        """write_back: if incremental SWA backup fails under host pressure on an
+        already-backuped leaf, demote the leaf and preserve its Full host KV."""
+        if not self.cfg.has_swa:
+            self.skipTest("requires SWA component")
+        if self._skip_unsupported_hicache_test():
+            return
+        cache, seq, node = self._build_backuped_full_device_only_swa_leaf()
+
+        with mock.patch.object(
+            cache, "_execute_and_commit_kv_backup", return_value=None
+        ):
+            result = cache.evict(EvictParams(num_tokens=len(seq)))
+
+        self.assertGreaterEqual(result.num_tokens_evicted, len(seq))
+        self.assertTrue(cache.tree_core.contains_node(node))
+        self.assertTrue(cache.tree_core.is_backuped(node))
+        self.assertTrue(cache.tree_core.is_full_device_evicted(node))
         cache.sanity_check()
 
     def test_hicache_write_through_internal_swa_evict_keeps_drop(self):

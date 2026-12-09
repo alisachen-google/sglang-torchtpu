@@ -1000,6 +1000,12 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
     def is_backuped(self, node_id: NodeId) -> bool:
         return self._binding.node_backuped(node_id)
 
+    def needs_incremental_component_backup(self, node_id: NodeId) -> bool:
+        fn = getattr(self._binding, "needs_incremental_component_backup", None)
+        if fn is None:
+            return False
+        return fn(node_id)
+
     def is_root(self, node_id: NodeId) -> bool:
         return self._binding.is_root(node_id)
 
