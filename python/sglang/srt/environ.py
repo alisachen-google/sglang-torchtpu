@@ -1013,6 +1013,14 @@ class Envs:
     # first. The node's Full KV stays on device and is backed up when the node itself is
     # evicted. Off: every such victim is a synchronous backup on the scheduler thread.
     SGLANG_HICACHE_SWA_SKIP_SUPERSEDED_BACKUP = EnvBool(False)
+    # Log one line per admitted request that must compute at least this many prompt
+    # tokens: its Full-KV hit (device + host), the host load-back promised vs loaded, and
+    # the final prefix. 0 disables (log-only).
+    SGLANG_RECOMPUTE_DIAG_MIN_TOKENS = EnvInt(0)
+    # Log-only: one line per sliding-window KV value freed while the node keeps Full KV
+    # and has no other copy of the window ("SWA drop diag"), and the state of the deepest
+    # Full-KV node of each match appended to the "Recompute diag" line.
+    SGLANG_SWA_DROP_DIAG = EnvBool(False)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).
     SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE = EnvStr(None)
