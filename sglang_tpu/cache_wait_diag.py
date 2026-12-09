@@ -48,8 +48,8 @@ class _Stats:
         self.since = time.monotonic()
 
     def add(self, name: str, seconds: float) -> None:
-        self.count[name] += 1
-        self.seconds[name] += seconds
+        self.count[name] = self.count.get(name, 0) + 1
+        self.seconds[name] = self.seconds.get(name, 0.0) + seconds
 
     def maybe_log(self) -> None:
         now = time.monotonic()
@@ -61,7 +61,7 @@ class _Stats:
             span,
             ", ".join(
                 "%s %d / %.0f ms" % (n, self.count[n], self.seconds[n] * 1e3)
-                for n in _NAMES
+                for n in self.count
             ),
         )
         self.reset()
@@ -101,6 +101,11 @@ def install(cache_cls=None) -> None:
     cache_cls.backup_node_for_write_back = _timed(
         "backup_for_write_back", cache_cls.backup_node_for_write_back
     )
+
+    # Entry points only some trees have (eviction by demand); nested in the ones above.
+    for extra in ("evict_for_alloc", "evict_pool_shortfalls", "evict_until", "evict_host"):
+        if hasattr(cache_cls, extra):
+            setattr(cache_cls, extra, _timed(extra, getattr(cache_cls, extra)))
 
     def _is_write_back(self, write_back=False, finish_count=None):
         return bool(write_back)
