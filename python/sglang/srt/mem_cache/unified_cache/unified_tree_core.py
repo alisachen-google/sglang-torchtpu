@@ -563,6 +563,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self.session_orders_device = self.enable_session_radix_cache and not getattr(
             params, "session_coverage_host_only", False
         )
+        self.swa_drop_diag = envs.SGLANG_SWA_DROP_DIAG.get()
+        self.last_match_tail_diag: Optional[str] = None
         self.swa_backup_backed_nodes = (
             envs.SGLANG_HICACHE_SWA_BACKUP_BACKED_NODES.get()
         )
@@ -1178,6 +1180,13 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             if key_offset < len(key):
                 child_key = key.child_key_at(key_offset, self.page_size)
 
+        if self.swa_drop_diag:
+            try:
+                self.last_match_tail_diag = self._describe_match_tail(
+                    node, 0, best_match_node
+                )
+            except Exception as e:  # log-only: never fail a match
+                self.last_match_tail_diag = "tail_err=%r" % (e,)
         return self._match_post_processor(
             params,
             value,
@@ -1189,6 +1198,49 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             last_visited_node_id=node.id if node is not self.root_node else None,
             device_validators=device_validators,
         )
+
+    def _describe_match_tail(
+        self, node: UnifiedTreeNode, split: int, best: UnifiedTreeNode
+    ) -> str:
+        """Log-only (SGLANG_SWA_DROP_DIAG): the deepest Full-KV node of a match and
+        its two ancestors as id:key_len:children:Full:SWA(len), D = device, H = host;
+        ``split`` is the length of the unmatched remainder cut off that node."""
+        swa = ComponentType.SWA
+        if swa not in self.components_by_type:
+            return "tail=noswa"
+
+        def tier(cd) -> str:
+            return (
+                ("D" if cd.value is not None else "")
+                + ("H" if cd.host_value is not None else "")
+            ) or "-"
+
+        parts = []
+        x = node
+        for _ in range(3):
+            if x is None or x is self.root_node:
+                parts.append("root")
+                break
+            cd = x.component_data[swa]
+            held = cd.value if cd.value is not None else cd.host_value
+            parts.append(
+                "%d:%d:%d:%s:%s(%d)"
+                % (
+                    x.id,
+                    len(x.key),
+                    len(x.children),
+                    tier(x.component_data[BASE_COMPONENT_TYPE]),
+                    tier(cd),
+                    0 if held is None else len(held),
+                )
+            )
+            x = x.parent
+        return "tail=%s split=%d best=%s" % (
+            "|".join(parts),
+            split,
+            "root" if best is self.root_node else str(best.id),
+        )
+
 
     def _device_prefix_covered_by_match(
         self, best_match_node: UnifiedTreeNode

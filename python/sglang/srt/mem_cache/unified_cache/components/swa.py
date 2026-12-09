@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import logging
+import sys
+
 from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import torch
@@ -58,6 +61,9 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeNode
     from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+
+logger = logging.getLogger(__name__)
 
 
 class SWAComponent(TreeComponent):
@@ -748,7 +754,47 @@ class SWAComponent(TreeComponent):
                 if self.tree_core.lru_lists[ct].skips_host_backup(node):
                     host_lru.reset_node_lru(node)
 
+        if (
+            (freed or host_freed)
+            and cd.value is None
+            and cd.host_value is None
+            and self.tree_core.swa_drop_diag
+        ):
+            try:
+                self._log_swa_drop(node, freed, host_freed)
+            except Exception as e:  # log-only: never fail an eviction
+                logger.info("SWA drop diag: error %r", e)
         return freed, host_freed
+
+    def _log_swa_drop(self, node: UnifiedTreeNode, freed: int, host_freed: int) -> None:
+        """Log-only (SGLANG_SWA_DROP_DIAG): the last copy of a node's window is
+        gone while its Full KV is still cached, so no match can end there."""
+        full = node.component_data[BASE_COMPONENT_TYPE]
+        if full.value is None and full.host_value is None:
+            return
+        frame = sys._getframe(2)
+        callers = []
+        for _ in range(4):
+            if frame is None:
+                break
+            callers.append(frame.f_code.co_name)
+            frame = frame.f_back
+        logger.info(
+            "SWA drop diag: node=%d key_len=%d children=%d full=%s%s freed_dev=%d "
+            "freed_host=%d backuped=%d lock=%d pass_gt_end=%d via=%s",
+            node.id,
+            len(node.key),
+            len(node.children),
+            "D" if full.value is not None else "",
+            "H" if full.host_value is not None else "",
+            freed,
+            host_freed,
+            int(node.backuped),
+            full.lock_ref,
+            int(node.match_pass_time > node.match_end_time),
+            "<".join(callers),
+        )
+
 
     def eviction_priority(self, is_leaf: bool) -> int:
         return 0 if is_leaf else 1

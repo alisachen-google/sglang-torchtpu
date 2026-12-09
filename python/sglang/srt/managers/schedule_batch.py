@@ -1203,6 +1203,11 @@ class Req(ReqDllmMixin):
                 max_prefix_len=key_limit,
             )
             self.mamba_branching_seqlen = match_result.mamba_branching_seqlen
+            # Log-only (SGLANG_RECOMPUTE_DIAG_MIN_TOKENS): what the cache held for this prompt.
+            self.diag_full_kv_hit = match_result.full_kv_hit_length
+            self.diag_tail = getattr(
+                getattr(tree_cache, "tree_core", None), "last_match_tail_diag", None
+            )
             if match_result.cache_protected_len is None:
                 self.kv.protect_prefix(self.prefix_len)
 
