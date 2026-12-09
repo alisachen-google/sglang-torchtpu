@@ -484,6 +484,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         if self.swa_host_evict_passed_first:
             logger.info("SWA host eviction: passed-over windows first")
         self.swa_drop_diag = envs.SGLANG_SWA_DROP_DIAG.get()
+        self.swa_backup_backed_nodes = (
+            envs.SGLANG_HICACHE_SWA_BACKUP_BACKED_NODES.get()
+        )
+        self.swa_host_keep_chained = envs.SGLANG_HICACHE_SWA_HOST_KEEP_CHAINED.get()
         self.last_match_tail_diag: Optional[str] = None
         self.eviction_strategy = get_eviction_strategy(
             params.eviction_policy.lower(), params.eviction_policy_config
