@@ -1036,6 +1036,10 @@ def apply_tpu_patches() -> None:
     _patch_pd_decode_swa_hicache()
     _install_hybrid_linear_hicache()
     _patch_hicache_write_back_copy_ahead()
+    # Log-only timers around the cache's entry points (SGLANG_CACHE_WAIT_DIAG=1).
+    from sglang_tpu import cache_wait_diag
+
+    cache_wait_diag.install()
     _patch_pd_decode_async_prefill_info()
     from sglang_tpu.benchmark_batch_gate import install as install_benchmark_batch_gate
 
