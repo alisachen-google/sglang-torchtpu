@@ -10,7 +10,9 @@ How: the cache's entry points are wrapped once; with SGLANG_CACHE_WAIT_DIAG=1 (r
      init_load_back contains the evictions it triggers, an eviction contains its
      synchronous backups, and a blocking writing_check (sync_wait) is, with the copy-ahead
      hooks, a wait on the ack queue (ack_wait), which those hooks also call directly: read
-     ack_wait as the whole time blocked on device-to-host copies. Nothing else changes.
+     ack_wait as the whole time blocked on device-to-host copies. "tokens:" gives the
+     Full-KV tokens behind the copies (backup_sync, backup_async) and the load-backs, so a
+     wait can be read as tokens per second. Nothing else changes.
      AROUND UnifiedRadixCache.evict / init_load_back / load_back / loading_check /
      check_hicache_events / writing_check(write_back=True) / backup_node_for_write_back
      and WriteBackCopyAhead.wait_for_acks. Installed after the copy-ahead hooks, so the
@@ -46,7 +48,11 @@ class _Stats:
     def reset(self) -> None:
         self.count = {n: 0 for n in _NAMES}
         self.seconds = {n: 0.0 for n in _NAMES}
+        self.tokens = {}
         self.since = time.monotonic()
+
+    def add_tokens(self, name: str, tokens: int) -> None:
+        self.tokens[name] = self.tokens.get(name, 0) + tokens
 
     def add(self, name: str, seconds: float) -> None:
         self.count[name] = self.count.get(name, 0) + 1
@@ -58,12 +64,13 @@ class _Stats:
         if span < _INTERVAL_S:
             return
         logger.info(
-            "Cache wait diag over %.0fs: %s",
+            "Cache wait diag over %.0fs: %s; tokens: %s",
             span,
             ", ".join(
                 "%s %d / %.0f ms" % (n, self.count[n], self.seconds[n] * 1e3)
                 for n in self.count
             ),
+            ", ".join("%s %d" % kv for kv in self.tokens.items()) or "-",
         )
         self.reset()
 
@@ -84,17 +91,24 @@ def _enabled() -> bool:
     return _ENABLED
 
 
-def _timed(name: str, fn, *, only_if=None):
+def _timed(name: str, fn, *, only_if=None, tokens_of=None):
     def wrapper(*args, **kwargs):
         if not _enabled() or (
             only_if is not None and not only_if(*args, **kwargs)
         ):
             return fn(*args, **kwargs)
         start = time.perf_counter()
+        result = None
         try:
-            return fn(*args, **kwargs)
+            result = fn(*args, **kwargs)
+            return result
         finally:
             _STATS.add(name, time.perf_counter() - start)
+            if tokens_of is not None:
+                try:
+                    _STATS.add_tokens(name, int(tokens_of(result)))
+                except Exception:  # log-only
+                    pass
             _STATS.maybe_log()
 
     wrapper.__wrapped__ = fn
@@ -110,7 +124,12 @@ def install(cache_cls=None) -> None:
         return
     cache_cls._cache_wait_diag = True
     cache_cls.evict = _timed("evict", cache_cls.evict)
-    cache_cls.init_load_back = _timed("init_load_back", cache_cls.init_load_back)
+    # tokens brought back: the device indices of a load that was committed
+    cache_cls.init_load_back = _timed(
+        "init_load_back",
+        cache_cls.init_load_back,
+        tokens_of=lambda r: 0 if r is None else len(r[0]),
+    )
     cache_cls.load_back = _timed("load_back", cache_cls.load_back)
     cache_cls.loading_check = _timed("loading_check", cache_cls.loading_check)
     cache_cls.backup_node_for_write_back = _timed(
@@ -121,6 +140,17 @@ def install(cache_cls=None) -> None:
     for extra in ("evict_for_alloc", "evict_pool_shortfalls", "evict_until", "evict_host"):
         if hasattr(cache_cls, extra):
             setattr(cache_cls, extra, _timed(extra, getattr(cache_cls, extra)))
+
+    # the copies themselves, with the Full-KV tokens each one queued: a synchronous
+    # write_back copy of an eviction victim, or an asynchronous one (window, write-through)
+    orig_backup = cache_cls._execute_and_commit_kv_backup
+    sync_backup = _timed("backup_sync", orig_backup, tokens_of=lambda r: r or 0)
+    async_backup = _timed("backup_async", orig_backup, tokens_of=lambda r: r or 0)
+
+    def _execute_and_commit_kv_backup(self, action, write_back=False):
+        return (sync_backup if write_back else async_backup)(self, action, write_back)
+
+    cache_cls._execute_and_commit_kv_backup = _execute_and_commit_kv_backup
 
     def _is_write_back(self, write_back=False, finish_count=None):
         return bool(write_back)
