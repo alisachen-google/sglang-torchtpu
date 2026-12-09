@@ -13,6 +13,7 @@ the KV pools) and then ``kv_write_call`` (local, scatters this step's K/V rows i
 place). Steps of more than BASE_STEP_MAX_ROWS rows run the megakernel's row-tiled program.
 """
 
+import os
 import logging
 import math
 
@@ -676,6 +677,8 @@ class MuseMegakernel(torch.nn.Module):
         opt = tpu_envs.SGLANG_TPU_MUSE_MK_OPT.get()
         fold_env = tpu_envs.SGLANG_TPU_MUSE_MK_FOLD.get()
         q4 = _q4_tuned(opt=opt, moe_mode=self.moe_mode, rows=rows, q=q)
+        # q4 parts that change outputs; off on SGLANG_TPU_MUSE_MK_Q4_EXACT_ROWS rows
+        q4_num = q4 and rows not in _q4_exact_rows()
         # the EP layout runs the row-tiled program at every size
         tiled = rows > _base_step_max_rows() or self.moe_mode == "ep"
         # few-row steps (decode) gather their rows in one round and have nothing to fold
@@ -784,9 +787,10 @@ class MuseMegakernel(torch.nn.Module):
             pair_ag=dev_int(
                 tpu_envs.SGLANG_TPU_MUSE_MK_DEV_PAIR_AG, 1 if (opt and tiled) else 0
             ),
+            # q4: the y blocks go out once, unpaired (no second int8 requantization)
             tiled_pair_y=dev_int(
                 tpu_envs.SGLANG_TPU_MUSE_MK_DEV_TILED_PAIR_Y,
-                _default_tiled_pair_y(rows),
+                0 if q4 else _default_tiled_pair_y(rows),
             )
             if (opt and tiled)
             else 0,
@@ -796,6 +800,12 @@ class MuseMegakernel(torch.nn.Module):
             alias_oag_f=opt and tiled,
             sal_kv_split=opt and kv_sal and kv_sal_fp8,
             attn_head_fp8=1 if (opt and kv_sal and kv_sal_fp8) else 0,
+            attn_fp8_qk=bool(
+                dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_ATTN_FP8_QK, int(q4_num))
+            ),
+            attn_tail=bool(
+                dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_ATTN_TAIL, int(q4_num))
+            ),
             topk_xpose=opt and rows >= 64,
             pair_y_stream=opt and tiled and rows > 64,
             y_send_group_end=bool(
@@ -981,7 +991,12 @@ class MuseMegakernel(torch.nn.Module):
                         xfull_packed=True,
                         vmem_limit_bytes=dev_int(
                             tpu_envs.SGLANG_TPU_MUSE_MK_DEV_OPT_VMEM_LIMIT_KIB,
-                            _OPT_ALIASED_VMEM_LIMIT // 2**10,
+                            (
+                                _Q4_OPT_ALIASED_VMEM_LIMIT
+                                if q4
+                                else _OPT_ALIASED_VMEM_LIMIT
+                            )
+                            // 2**10,
                         )
                         * 2**10,
                     ),
@@ -1400,6 +1415,8 @@ _Q4_TUNED_ROWS = (16, 32, 64)
 # 32 rows of 8 at that budget needed 60.25 MiB with temporaries; scoped VMEM may go to the
 # 62 MiB v7x limit, so the aliased plan takes it rather than a smaller ring.
 _OPT_ALIASED_VMEM_LIMIT = 62 * 2**20
+# b8 with depth-5 experts and fp8 QK needs 62.06 MiB of scoped VMEM (of 63.94 physical)
+_Q4_OPT_ALIASED_VMEM_LIMIT = 63 * 2**20
 # On libtpu 0.0.50 (2026-10-07), row-tiled LLO temporaries add ~10.5-11.0 MiB on top of
 # declared scratch; capping row-tiled budgets at 50 MiB keeps total scoped VMEM <= 60.5 MiB
 # under the 62 MiB v7x limit across rows=48..128 without LLO retry thrashing.
@@ -1480,14 +1497,31 @@ def _compact_arms(
     return (1, 2, 3, 4) if rows <= 8 else (1, 2, 3, 5)
 
 
+def _q4_tuned_rows() -> tuple:
+    """Rows that take the q4 plan; SGLANG_TPU_MUSE_MK_DEV_Q4_ROWS (comma list) overrides for sweeps."""
+    raw = os.environ.get("SGLANG_TPU_MUSE_MK_DEV_Q4_ROWS", "")
+    return tuple(int(x) for x in raw.split(",") if x) if raw else _Q4_TUNED_ROWS
+
+
+def _q4_exact_rows() -> tuple:
+    """Rows that take the q4 plan's scheduling-only parts (paired expert arms, depth-5 expert
+    ring, group-end y sends, the q4 VMEM budgets) and keep the untuned plan's arithmetic: no fp8
+    QK and no pipelined attention tail, the two q4 parts that change outputs.
+    SGLANG_TPU_MUSE_MK_Q4_EXACT_ROWS (comma list of padded row counts, e.g. 24,48), default
+    none."""
+    raw = os.environ.get("SGLANG_TPU_MUSE_MK_Q4_EXACT_ROWS", "")
+    return tuple(int(x) for x in raw.split(",") if x)
+
+
 def _q4_tuned(*, opt: bool, moe_mode: MoeMode, rows: int, q: int) -> bool:
     """4-token verify TP steps of 4, 8 or 16 requests with qblock fp4 experts: paired expert
-    arms, depth-5 expert ring, group-end y sends (tuned and measured there only)."""
+    arms, depth-5 expert ring, group-end y sends, unpaired row-tiled y blocks, fp8 QK and the
+    pipelined attention tail (tuned and measured there only)."""
     return bool(
         opt
         and moe_mode == "tp"
         and q == 4
-        and rows in _Q4_TUNED_ROWS
+        and (rows in _q4_tuned_rows() or rows in _q4_exact_rows())
         and tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.get()
     )
 
