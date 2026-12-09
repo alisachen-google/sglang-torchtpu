@@ -1234,9 +1234,16 @@ class SchedulerDisaggregationPrefillMixin:
                 # todo: set Transferring correctly in backend
                 undone_reqs.append(req)
             elif poll == KVPoll.Success:  # transfer done
-                if not isinstance(req.finished_reason, FINISH_ABORT):
+                was_aborted = isinstance(req.finished_reason, FINISH_ABORT)
+                if not was_aborted:
                     req.finished_reason = FINISH_LENGTH(length=0)
-                release_kv_cache(req, self.tree_cache)  # unlock the tree
+                # The request's prefill forward finished before entering
+                # disagg_prefill_inflight_queue; the KV transfer only read HBM,
+                # so releasing its lock must not re-stamp write_horizon behind
+                # the currently running forward.
+                release_kv_cache(
+                    req, self.tree_cache, preserve_write_horizon=not was_aborted
+                )  # unlock the tree
                 self.tree_cache.finish(
                     req.cache_request_handle, CacheRequestOutcome.SUCCESS
                 )
