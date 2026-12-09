@@ -278,33 +278,55 @@ class WriteBackCopyAhead:
             node = lru.get_prev_no_lock(node)
 
     def _keep_copied(self, node: UnifiedTreeNode, *, swa: bool) -> None:
-        """Pin ``node``'s host copy, copying it first if it has none and the
-        order's copies in flight stay within its cap."""
-        if node.id in self._host_locks or node.write_through_pending_id is not None:
+        """Pin ``node``'s host copy, copying it first if its Full KV or any
+        auxiliary component state is missing from host and the order's copies
+        in flight stay within its cap."""
+        if node.write_through_pending_id is not None:
             return
         cache = self._cache
-        if not node.backuped:
+        needs_full = not node.backuped
+        needs_incremental = (
+            not needs_full
+            and cache.tree_core.needs_incremental_component_backup(node.id)
+        )
+        if node.id in self._host_locks and not needs_incremental:
+            return
+        if needs_full or needs_incremental:
             full_tokens = len(node.component_data[BASE_COMPONENT_TYPE].value)
             if self._inflight(swa=swa) + full_tokens > self._caps[swa]:
+                if node.backuped and node.id not in self._host_locks:
+                    self._host_locks[node.id] = self._pin_full_host(node)
                 return
+            swa_tokens = 0
             if cache.is_swa_enabled and cache.tree_core.has_swa_host_pool:
-                self._reserve_swa_host(node)
+                swa_tokens = self._reserve_swa_host(node)
             # Locked until the ack, like a write-through backup, so no eviction
             # frees pages the DMA still reads; the ack releases the lock.
             written = cache._execute_and_commit_kv_backup(
                 BackupKV(node_ids=[node.id]), write_back=False
             )
-            if written is None:
+            if written is None or node.id not in cache.ongoing_write_through:
+                if node.backuped and node.id not in self._host_locks:
+                    self._host_locks[node.id] = self._pin_full_host(node)
                 return
-            self._pending[node.id] = written
-            self._inflight_tokens[swa] += written
+            # Incremental component backups write 0 Full tokens, but the pending
+            # ack still locks the node's Full device slots until it lands.
+            inflight_tokens = written if written > 0 else full_tokens
+            self._pending[node.id] = inflight_tokens
+            self._inflight_tokens[swa] += inflight_tokens
             if swa:
                 self._swa_pending.add(node.id)
             self.num_backups += 1
-            self.num_tokens += written
+            copied_tokens = (
+                written
+                if written > 0
+                else (swa_tokens if isinstance(swa_tokens, int) else 0)
+            )
+            self.num_tokens += copied_tokens
         # Pinned while in the window: host pressure must not reclaim a copy the
         # next eviction is about to need.
-        self._host_locks[node.id] = self._pin_full_host(node)
+        if node.id not in self._host_locks:
+            self._host_locks[node.id] = self._pin_full_host(node)
 
     def _pin_full_host(self, node: UnifiedTreeNode) -> DecLockRefParams:
         # Full only: an SWA host lock would hold a window of ancestors off the
@@ -323,7 +345,7 @@ class WriteBackCopyAhead:
             node=node, result=result, lock_host=True
         ).to_dec_params()
 
-    def _reserve_swa_host(self, node: UnifiedTreeNode) -> None:
+    def _reserve_swa_host(self, node: UnifiedTreeNode) -> int:
         cache = self._cache
         swa = cache.components[ComponentType.SWA]
         needed = sum(
@@ -331,8 +353,9 @@ class WriteBackCopyAhead:
             for n in swa._collect_unbacked_swa_nodes(node)
         )
         pool = cache.host_pool_group.get_pool(PoolName.SWA)
-        if needed and pool.available_size() < needed:
+        if needed and pool is not None and pool.available_size() < needed:
             cache.evict_host(num_tokens=needed, component_type=ComponentType.SWA)
+        return needed
 
 
 def attach_copy_ahead(
