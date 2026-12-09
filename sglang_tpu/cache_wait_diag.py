@@ -4,8 +4,9 @@
 Why: the prefill's scheduler spends 370 to 480 ms per batch in get_next_batch_to_run and
      the stage log does not say on what. The candidates all sit in the cache layer: an
      eviction that backs a victim up synchronously, a host load-back, the polls.
-How: SGLANG_CACHE_WAIT_DIAG=1 wraps the cache's entry points with wall-clock timers and
-     prints one line a minute per rank ("Cache wait diag over ..."). Times are inclusive:
+How: the cache's entry points are wrapped once; with SGLANG_CACHE_WAIT_DIAG=1 (read on the
+     first call, in the serving process) the wrappers time them and print one line a
+     minute per rank ("Cache wait diag over ..."). Times are inclusive:
      init_load_back contains the evictions it triggers, an eviction contains its
      synchronous backups, and a blocking writing_check (sync_wait) is, with the copy-ahead
      hooks, a wait on the ack queue (ack_wait), which those hooks also call directly: read
@@ -68,25 +69,39 @@ class _Stats:
 
 
 _STATS = _Stats()
+_ENABLED = None
+
+
+def _enabled() -> bool:
+    # Read on first use, in the process that serves: the patches can be installed before
+    # the engine's own environment is in place.
+    global _ENABLED
+    if _ENABLED is None:
+        _ENABLED = os.environ.get("SGLANG_CACHE_WAIT_DIAG") == "1"
+        if _ENABLED:
+            _STATS.reset()
+            logger.info("Cache wait diag on: one line a minute per rank.")
+    return _ENABLED
 
 
 def _timed(name: str, fn, *, only_if=None):
     def wrapper(*args, **kwargs):
-        if only_if is not None and not only_if(*args, **kwargs):
+        if not _enabled() or (
+            only_if is not None and not only_if(*args, **kwargs)
+        ):
             return fn(*args, **kwargs)
         start = time.perf_counter()
         try:
             return fn(*args, **kwargs)
         finally:
             _STATS.add(name, time.perf_counter() - start)
+            _STATS.maybe_log()
 
     wrapper.__wrapped__ = fn
     return wrapper
 
 
 def install(cache_cls=None) -> None:
-    if os.environ.get("SGLANG_CACHE_WAIT_DIAG") != "1":
-        return
     if cache_cls is None:
         from sglang.srt.mem_cache.unified_radix_cache import (
             UnifiedRadixCache as cache_cls,
@@ -115,19 +130,10 @@ def install(cache_cls=None) -> None:
     )
     orig_check = cache_cls.check_hicache_events
 
-    def check_hicache_events(self):
-        start = time.perf_counter()
-        try:
-            return orig_check(self)
-        finally:
-            _STATS.add("check_events", time.perf_counter() - start)
-            _STATS.maybe_log()
-
-    cache_cls.check_hicache_events = check_hicache_events
+    cache_cls.check_hicache_events = _timed("check_events", orig_check)
 
     from sglang_tpu.hicache_write_back_copy_ahead import WriteBackCopyAhead
 
     WriteBackCopyAhead.wait_for_acks = _timed(
         "ack_wait", WriteBackCopyAhead.wait_for_acks
     )
-    logger.info("Cache wait diag on: one line a minute per rank.")
