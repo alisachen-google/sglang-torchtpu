@@ -6630,6 +6630,10 @@ class UnifiedRadixCacheSuite:
         # The backed parent stops the Full backup chain, while the SWA window
         # reaches the unbacked grandparent and marks it under the anchor's ack.
         insert(3 * page)
+        # Queue the asynchronous window backup explicitly: write-back insertion
+        # no longer publishes it, but Mamba eviction must still respect its ack.
+        if cache._tree_core_backend == "python":
+            cache._execute_and_commit_kv_backup(BackupKV(node_ids=[anchor]))
         self.assertEqual(
             cache.ongoing_write_through[anchor].publish_node_ids, nodes[:3]
         )
@@ -8997,11 +9001,11 @@ class UnifiedRadixCacheSuite:
 
         cache.sanity_check()
 
-    def test_write_back_swa_publish_leaves_an_ancestor_pending_under_another_ack_alone(
+    def test_write_back_defers_swa_window_backup_until_eviction(
         self,
     ):
-        """Write-back builds the insert backup as [target] only, so a second SWA
-        window publish never re-marks an ancestor another ack still holds."""
+        """Reinserting backed Full nodes must not publish freshly recovered SWA
+        under write_back; copy-ahead or eviction handles the incremental backup."""
         if not self.cfg.has_swa:
             self.skipTest("requires SWA")
         if self._skip_unsupported_hicache_test():
@@ -9010,7 +9014,9 @@ class UnifiedRadixCacheSuite:
         if self.cfg.sliding_window_size <= 2 * ps:
             self.skipTest("window must span past the leaf and its parent to reach c")
 
-        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        cache, allocator, req_to_token_pool = build_fixture(
+            self.cfg, tree_core_backend="python"
+        )
         self._init_hicache(cache, write_policy="write_back")
 
         # c(Full unbacked) -> b(Full backed) -> t1(Full backed)
@@ -9039,22 +9045,20 @@ class UnifiedRadixCacheSuite:
             self.assertIsNotNone(_device_value(cache, node, ComponentType.SWA))
             self.assertIsNone(_host_value(cache, node, ComponentType.SWA))
 
-        # Two requests in one batch finish at t1 and t2; neither ack drains.
+        # Two requests in one batch finish at t1 and t2; neither publishes at insert.
         with mock.patch.object(
             cache,
             "_execute_and_commit_kv_backup",
             wraps=cache._execute_and_commit_kv_backup,
         ) as backups:
-            for seq, target in ((t1_seq, t1), (t2_seq, t2)):
-                backups.reset_mock()
+            for seq in (t1_seq, t2_seq):
                 self._insert(cache, allocator, req_to_token_pool, seq)
-                self.assertEqual(
-                    [call.args[0].node_ids for call in backups.call_args_list],
-                    [[target]],
-                )
+            backups.assert_not_called()
 
-        for node, ack in ((c, t1), (b, t1), (t1, t1), (d, t2), (t2, t2)):
-            self.assertEqual(cache.tree_core.get_write_through_pending_id(node), ack)
+        for node in (c, b, t1, d, t2):
+            self.assertIsNone(cache.tree_core.get_write_through_pending_id(node))
+            self.assertIsNone(_host_value(cache, node, ComponentType.SWA))
+        self.assertEqual(cache.cache_controller.write_queue, [])
         # Write-back defers the unbacked Full prefix to eviction.
         self.assertFalse(cache.tree_core.is_backuped(c))
         self.assertFalse(cache.tree_core.is_backuped(d))

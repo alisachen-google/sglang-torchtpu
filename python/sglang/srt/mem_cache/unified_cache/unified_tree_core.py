@@ -1491,6 +1491,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def _should_backup_after_insert(self, state: _InsertWalkState) -> bool:
         """Check whether the insert target needs a Host backup."""
+        if self.is_write_back:
+            return False
         if state.is_new_leaf:
             leaf_end = state.total_prefix_length + len(state.target_node.key)
             return (
@@ -1499,16 +1501,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             )
 
         node = state.target_node
-        if not (
+        return (
             self.enable_hicache
             and node.backuped
             and node.write_through_pending_id is None
-        ):
-            return False
-        if self.is_write_back:
-            swa = self.components_by_type.get(ComponentType.SWA)
-            return swa is not None and swa.needs_incremental_backup(node)
-        return self._needs_incremental_component_backup(node)
+            and self._needs_incremental_component_backup(node)
+        )
 
     def _insert_tail_step(self, state: _InsertWalkState) -> None:
         """Refresh the LRUs and append the insert backup: a new-leaf write-through,
