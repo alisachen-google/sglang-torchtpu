@@ -819,13 +819,7 @@ class SWAComponent(TreeComponent):
             and cd.host_value is None
             # A Full host copy says nothing about the window: a loaded-back or
             # copied-ahead node can hold a device-only window slice.
-            and (
-                not x.backuped
-                or (
-                    self.tree_core.swa_backup_backed_nodes
-                    and self._window_slice_needed(x)
-                )
-            )
+            and self._walk_backs_up(x)
             and x.component_data[BASE_COMPONENT_TYPE].value is not None
         ):
             # Reserve the whole unbacked window, not just this victim, before
@@ -1917,6 +1911,17 @@ class SWAComponent(TreeComponent):
                 x = x_next
         if enabled:
             host_lru.cursor_end()
+
+    def _walk_backs_up(self, x: UnifiedTreeNode) -> bool:
+        """Whether the device window walk backs ``x`` up before dropping its slice.
+
+        Without a Full host copy: always, unless SGLANG_HICACHE_SWA_SKIP_SUPERSEDED_BACKUP
+        and no boundary needs the slice. With one: only under
+        SGLANG_HICACHE_SWA_BACKUP_BACKED_NODES and when a boundary needs the slice."""
+        core = self.tree_core
+        if not x.backuped:
+            return not core.swa_skip_superseded_backup or self._window_slice_needed(x)
+        return core.swa_backup_backed_nodes and self._window_slice_needed(x)
 
     # How far below a node _window_slice_needed looks for a boundary that can end a match
     # without the node's slice. A prefill chunk is two nodes (no window KV, then the window),

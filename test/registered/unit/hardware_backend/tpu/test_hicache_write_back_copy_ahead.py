@@ -1082,6 +1082,68 @@ class TestWriteBackCopyAhead(CustomTestCase):
                     self.assertLess(reusable[0], len(chain))
 
 
+class TestWindowWalkSkipsSupersededBackups(CustomTestCase):
+    """SGLANG_HICACHE_SWA_SKIP_SUPERSEDED_BACKUP: the device window walk backs up
+    synchronously only the slices a boundary still needs."""
+
+    def _cache(self, seq: list[int], *, skip: bool):
+        cache, allocator = _build_swa_cache(kv_size=64, sliding_window_size=4)
+        controller = _attach_write_back(
+            cache, host_capacity=64, swa_host_capacity=64, copy_ahead_tokens=0
+        )
+        cache.tree_core.swa_skip_superseded_backup = skip
+        _insert(cache, allocator, seq[:8])
+        leaf = _node(cache, _insert(cache, allocator, seq))
+        path = []
+        node = leaf
+        while node is not cache.tree_core.root_node:
+            path.append(node)
+            node = node.parent
+        controller.waits.clear()
+        return cache, controller, path[::-1]
+
+    def _reusable(self, cache: UnifiedRadixCache, seq: list[int]) -> int:
+        cache.evict(EvictParams(num_tokens=64))
+        cache.check_hicache_events()
+        match = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", seq))))
+        return len(match.device_indices) + match.host_hit_length
+
+    def test_a_superseded_slice_is_dropped_without_a_backup(self):
+        # The leaf is two windows long, so every slice above it is superseded.
+        seq = [2] * 8 + [6] * 8
+        for skip in (False, True):
+            with self.subTest(skip=skip):
+                cache, controller, path = self._cache(seq, skip=skip)
+                top = path[0]
+                slice_len = len(top.component_data[SWA].value)
+
+                cache.evict(EvictParams(swa_num_tokens=slice_len))
+
+                self.assertIsNone(top.component_data[SWA].value)
+                if skip:
+                    self.assertEqual(controller.waits, [])
+                    self.assertIsNone(top.component_data[SWA].host_value)
+                    self.assertFalse(cache.tree_core.is_backuped(top.id))
+                else:
+                    self.assertIsNotNone(top.component_data[SWA].host_value)
+                    self.assertTrue(cache.tree_core.is_backuped(top.id))
+                # Either way the whole path is resumable once it is on host.
+                self.assertEqual(self._reusable(cache, seq), len(seq))
+
+    def test_a_needed_slice_is_still_backed_up(self):
+        # The 2-token leaf reaches into its parent's slice: that one is backed up.
+        seq = [1] * 8 + [5] * 2
+        cache, controller, path = self._cache(seq, skip=True)
+        parent = path[-2]
+        internal = sum(len(n.component_data[SWA].value) for n in path[:-1])
+
+        cache.evict(EvictParams(swa_num_tokens=internal))
+
+        self.assertIsNone(parent.component_data[SWA].value)
+        self.assertIsNotNone(parent.component_data[SWA].host_value)
+        self.assertEqual(self._reusable(cache, seq), len(seq))
+
+
 class _FakeNode:
     """The fields SWAComponent._window_slice_needed reads of a tree node."""
 

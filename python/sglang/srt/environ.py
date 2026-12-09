@@ -871,6 +871,11 @@ class Envs:
     # in LRU order, an ancestor's (older) first, which leaves a path with all of its Full KV
     # cached and no boundary a match can end at.
     SGLANG_HICACHE_SWA_HOST_KEEP_CHAINED = EnvBool(False)
+    # write_back: the device window walk drops a superseded slice (one no boundary needs) of
+    # an internal node without a Full host copy, instead of backing the node up synchronously
+    # first. The node's Full KV stays on device and is backed up when the node itself is
+    # evicted. Off: every such victim is a synchronous backup on the scheduler thread.
+    SGLANG_HICACHE_SWA_SKIP_SUPERSEDED_BACKUP = EnvBool(False)
     # SWA host pool eviction: first evict windows that a later match walked past to a
     # deeper usable point (superseded turn ends, stride checkpoints of active paths),
     # then fall back to LRU. An idle session's last turn-end window is never walked

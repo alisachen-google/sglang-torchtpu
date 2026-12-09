@@ -838,12 +838,15 @@ class UnifiedRadixCache(BasePrefixCache):
                     and swa_host_pool.available_size() < needed
                 ):
                     self.evict_host(needed, ComponentType.SWA)
+                diag_t0 = time.perf_counter()
                 if not self.backup_node_for_write_back(node_id):
                     logger.warning(
                         "write_back: SWA window dropped without backup "
                         "due to host memory pressure, node %d",
                         node_id,
                     )
+                if getattr(self.tree_core, "swa_drop_diag", False):
+                    self._log_swa_sync_backup(time.perf_counter() - diag_t0, needed)
                 result = self.tree_core.finish_swa_state_eviction(node_id)
             self._free_values(result.device_frees, result.host_frees)
             if self._tracks_write_through_unbacked_evictions():
@@ -874,6 +877,27 @@ class UnifiedRadixCache(BasePrefixCache):
                 # the resumed native walk tombstones this component after one try.
                 continue
             self.writing_check(write_back=True)
+
+    def _log_swa_sync_backup(self, seconds: float, window_tokens: int) -> None:
+        """Log-only (SGLANG_SWA_DROP_DIAG): one line a minute with the synchronous
+        backups the device window walk made for internal nodes and what they cost."""
+        stats = getattr(self, "_swa_sync_backup_diag", None)
+        now = time.monotonic()
+        if stats is None:
+            stats = self._swa_sync_backup_diag = [0, 0.0, 0, now]
+        stats[0] += 1
+        stats[1] += seconds
+        stats[2] += window_tokens
+        if now - stats[3] >= 60.0:
+            logger.info(
+                "SWA sync backup diag over %.0fs: internal backups %d, %.0f ms, "
+                "window tokens %d",
+                now - stats[3],
+                stats[0],
+                stats[1] * 1e3,
+                stats[2],
+            )
+            self._swa_sync_backup_diag = [0, 0.0, 0, now]
 
     def _evict_device_leaf(
         self, node_id: NodeId, tracker: dict[ComponentType, int]
