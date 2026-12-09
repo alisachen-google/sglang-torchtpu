@@ -4930,6 +4930,35 @@ class Scheduler(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator
             ).release_state_slot(req)
 
+    def _log_recompute_diag(self, adder, min_tokens: int) -> None:
+        """Log-only: why a newly admitted request computes >= min_tokens prompt tokens."""
+        continuing = getattr(self, "chunked_req", None)
+        for req in adder.can_run_list:
+            if req is continuing:
+                continue
+            isl = len(req.origin_input_ids)
+            prefix = req.prefix_len
+            if isl - prefix < min_tokens:
+                continue
+            entry = req.time_stats.wait_queue_entry_time
+            waited = time.perf_counter() - entry if entry else 0.0
+            logger.info(
+                "Recompute diag: rid=%s isl=%d waited=%.1fs full_kv_hit=%d swa_branch=%s "
+                "host_promised=%d host_loaded=%d prefix=%d uncached=%d running=%d queue=%d %s",
+                req.rid,
+                isl,
+                waited,
+                getattr(req, "diag_full_kv_hit", 0),
+                req.swa_branching_seqlen,
+                req.host_hit_length,
+                req.host_loaded_length,
+                prefix,
+                isl - prefix,
+                len(self.running_batch.reqs),
+                len(self.waiting_queue),
+                getattr(req, "diag_tail", None) or "",
+            )
+
     def _get_new_batch_prefill_raw(
         self,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
@@ -5279,6 +5308,13 @@ class Scheduler(
 
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
+        if (
+            diag_min := envs.SGLANG_RECOMPUTE_DIAG_MIN_TOKENS.get()
+        ) and self.metrics_reporter.is_stats_logging_rank:
+            try:
+                self._log_recompute_diag(adder, diag_min)
+            except Exception as e:  # log-only: never fail an admission
+                logger.info("Recompute diag: error %r", e)
 
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
