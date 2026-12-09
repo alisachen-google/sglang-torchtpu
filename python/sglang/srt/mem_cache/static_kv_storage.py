@@ -1038,7 +1038,11 @@ def _static_state_entries(
             if has_window_sub_pool and isinstance(
                 router.view(IdSpaceKind.SLIDING_WINDOW), MHATokenToKVPool
             ):
-                swa_kv_layout = router.view(IdSpaceKind.SLIDING_WINDOW).kv_cache_layout
+                # A TPU SEQ_ALONG_LANE pool is an MHA pool without a torch-side layout
+                # (its transfer backend reads kv_pool_layout()): no layout to pass on.
+                swa_kv_layout = getattr(
+                    router.view(IdSpaceKind.SLIDING_WINDOW), "kv_cache_layout", None
+                )
             add(
                 StateType.SWA,
                 data_ptrs,
