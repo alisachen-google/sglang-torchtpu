@@ -1133,6 +1133,11 @@ def apply_tpu_patches() -> None:
     _install_hybrid_linear_hicache()
     _patch_hicache_write_back_copy_ahead()
     _patch_hicache_async_ready_counts()
+    # Log-only timers around the cache's entry points (SGLANG_CACHE_WAIT_DIAG=1); after
+    # the hooks above, so the timers see the functions that run.
+    from sglang_tpu import cache_wait_diag
+
+    cache_wait_diag.install()
     _patch_pd_decode_async_prefill_info()
     _patch_prefill_kv_offload_to_decode_dram()
     _patch_raiden_raw_ring_page()
