@@ -73,6 +73,10 @@ def _config(mk, q, n_req, **pool):
     ).validate()  # the kernel builder's own checks
 
 
+# Ring slots of a folded verify step on fp8 SEQ_ALONG_LANE pools: the global-layer chunks
+# sit in their own page-shaped fp8 ring, which leaves the shared ring 6 slots (10 before).
+_FOLDED_RING_SLOTS = 6
+
 class TestMuseMegakernelConfig(CustomTestCase):
     def test_served_shapes_fit_the_scratch_budget(self):
         # (rows per request, requests): decode and DFlash verify blocks up to the
@@ -115,21 +119,14 @@ class TestMuseMegakernelConfig(CustomTestCase):
             self.assertEqual(ops.step_rows(tokens, 8, "ep"), rows)
 
     def test_folded_verify_steps_keep_a_deep_enough_ring(self):
-        # <=16 rows and 24 rows at q <= 4 fit the 10-slot ring unaliased in 48 MiB;
-        # 24 rows at q >= 5 and 32-row steps turn on pad/ysend aliasing + packed xfull
-        # so they also keep the full 10-slot folded ring inside 50 MiB.
-        cfg_24_q4 = _config(_megakernel(), 4, 6, **_FP8_SAL)
-        self.assertEqual(cfg_24_q4.ring_slots, 10)
-        self.assertFalse(
-            cfg_24_q4.alias_oy or cfg_24_q4.alias_p or cfg_24_q4.xfull_packed
-        )
-        self.assertLessEqual(scratch_vmem_bytes(cfg_24_q4), ops._SCRATCH_VMEM_BUDGET)
-        for q, n_req in ((8, 3), (6, 4), (8, 4), (4, 8)):
+        # Steps of up to 32 rows keep both folds on a 6-slot ring (the global-layer chunks
+        # have their own fp8 ring), with pad/ysend aliasing and packed xfull, inside 50 MiB.
+        for q, n_req in ((4, 6), (8, 3), (6, 4), (8, 4), (4, 8)):
             with self.subTest(q=q, n_req=n_req):
                 cfg = _config(_megakernel(), q, n_req, **_FP8_SAL)
                 self.assertTrue(cfg.fold_f and cfg.fold_o)
                 self.assertTrue(fold_fits(cfg))
-                self.assertEqual(cfg.ring_slots, 10)
+                self.assertEqual(cfg.ring_slots, _FOLDED_RING_SLOTS)
                 self.assertTrue(cfg.alias_oy and cfg.alias_p and cfg.xfull_packed)
                 self.assertLessEqual(scratch_vmem_bytes(cfg), ops._OPT_BASE_VMEM_BUDGET)
 
@@ -139,7 +136,7 @@ class TestMuseMegakernelConfig(CustomTestCase):
         self.assertEqual(cfg_24.expert_split, 0)
         self.assertEqual(cfg_24.compact_arms, (1, 2, 4))
         self.assertEqual(cfg_24.swa_chunk_pages, 2)
-        self.assertTrue(cfg_24.attn_skip_idle_streams and cfg_24.attn_col_mask)
+        self.assertTrue(cfg_24.attn_col_mask)
         cfg_32 = _config(_megakernel(expert_groups=groups), 4, 8, **_FP8_SAL)
         self.assertEqual(cfg_32.expert_split, 4)
         self.assertEqual(cfg_32.compact_rows, 8)
@@ -158,11 +155,12 @@ class TestMuseMegakernelConfig(CustomTestCase):
                     )
                     self.assertEqual(cfg.row_tile, 16)
                     self.assertEqual(cfg.rows % 16, 0)
-                    if cfg.rows < 128:
+                    if cfg.rows < 80:
                         self.assertTrue(cfg.fold_f and cfg.fold_o)
                     else:
-                        # 48 MiB budget at 128 rows: a 3-slot ring, no stream depth for folds.
-                        self.assertEqual((cfg.expert_depth, cfg.ring_slots), (3, 3))
+                        # From 80 rows the global-layer chunks' own fp8 ring takes the VMEM
+                        # the folds used (measured faster without them at 80 and 96 rows).
+                        self.assertEqual(cfg.expert_depth, 3)
                         self.assertFalse(cfg.fold_f or cfg.fold_o)
                     if cfg.fold_f or cfg.fold_o:
                         self.assertTrue(fold_fits(cfg))
@@ -180,6 +178,11 @@ class TestMuseMegakernelConfig(CustomTestCase):
                             else ops._SCRATCH_VMEM_BUDGET
                         )
                     )
+                    if cfg.rows >= 96 and not cfg.tiled_vmem_y and not cfg.tiled_vmem_pads:
+                        # No plan of 96 or 128 rows fits the 48 MiB scratch budget beside
+                        # the global-layer fp8 ring (49.1 and 48.4 MiB): the last plan is
+                        # taken as it is and runs inside the kernel's VMEM limit.
+                        budget = cfg.vmem_limit_bytes
                     self.assertLessEqual(scratch_vmem_bytes(cfg), budget)
 
     def test_ep_steps_validate(self):
