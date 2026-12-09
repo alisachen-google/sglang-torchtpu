@@ -984,15 +984,65 @@ _prefill_pins = _BalancedPins(_SESSION_BALANCE_WINDOW_S)
 _decode_pins = _BalancedPins(_SESSION_BALANCE_WINDOW_S)
 
 
+class _SessionRoots:
+    """Conversation id -> id of the root conversation of its tree.
+
+    A conversation that names a parent (a sub-agent) takes the parent's root,
+    or the parent itself when the parent named none; the answer is kept, so
+    every later request of that conversation gets the same root. At most
+    max_entries children are remembered, oldest first out.
+    """
+
+    def __init__(self, max_entries: int = 200_000):
+        self.max_entries = max_entries
+        self._root = {}  # child -> root, in insertion order
+
+    def root(self, key: str, parent: Optional[str]) -> str:
+        known = self._root.get(key)
+        if known is not None:
+            return known
+        if not parent or parent == key:
+            return key
+        root = self._root.get(parent, parent)
+        self._root[key] = root
+        while len(self._root) > self.max_entries:
+            del self._root[next(iter(self._root))]
+        return root
+
+
+# SGLANG_MINI_LB_SESSION_PARENT_HEADER names the header that carries the session
+# id of the conversation a request's own conversation was started from (a
+# sub-agent's parent). With it, the routing key of SGLANG_MINI_LB_SESSION_HASH_HEADER
+# is the root conversation's id: a trajectory and its sub-agents stay on one
+# prefill and one decode, where their shared prefix is cached, and the balanced
+# pins count trajectories. Unset: every conversation routes by its own id.
+_SESSION_PARENT_HEADER = os.environ.get("SGLANG_MINI_LB_SESSION_PARENT_HEADER", "")
+_session_roots = _SessionRoots()
+_session_parent_seen = 0
+
+
 def _routing_key(x_routing_key: Optional[str], request: Optional[Request]):
-    """x-routing-key, else the session header named by SGLANG_MINI_LB_SESSION_HASH_HEADER."""
-    global _session_hash_seen
+    """x-routing-key, else the session header named by SGLANG_MINI_LB_SESSION_HASH_HEADER
+    (mapped to its tree's root under SGLANG_MINI_LB_SESSION_PARENT_HEADER)."""
+    global _session_hash_seen, _session_parent_seen
     if x_routing_key or not _SESSION_HASH_HEADER or request is None:
         return x_routing_key
     key = request.headers.get(_SESSION_HASH_HEADER) or None
+    own = key
+    if key and _SESSION_PARENT_HEADER:
+        parent = request.headers.get(_SESSION_PARENT_HEADER) or None
+        if parent:
+            _session_parent_seen += 1
+        key = _session_roots.root(key, parent)
     _session_hash_seen += 1
     if _session_hash_seen <= 20 or _session_hash_seen % 500 == 0:
-        logger.warning("[MiniLB] session hash: request %d key=%s", _session_hash_seen, key)
+        logger.warning(
+            "[MiniLB] session hash: request %d key=%s own=%s with-parent=%d",
+            _session_hash_seen,
+            key,
+            own,
+            _session_parent_seen,
+        )
     return key
 
 
