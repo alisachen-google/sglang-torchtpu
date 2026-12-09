@@ -853,6 +853,10 @@ class Envs:
     # tokens: its Full-KV hit (device + host), the hit after the sliding-window check,
     # the host load-back promised vs loaded, and the final prefix. 0 disables (log-only).
     SGLANG_RECOMPUTE_DIAG_MIN_TOKENS = EnvInt(0)
+    # Log-only: one line per sliding-window KV value freed while the node keeps Full KV
+    # and has no other copy of the window ("SWA drop diag"), and the state of the deepest
+    # Full-KV node of each match appended to the "Recompute diag" line.
+    SGLANG_SWA_DROP_DIAG = EnvBool(False)
     # SWA host pool eviction: first evict windows that a later match walked past to a
     # deeper usable point (superseded turn ends, stride checkpoints of active paths),
     # then fall back to LRU. An idle session's last turn-end window is never walked

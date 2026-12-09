@@ -271,6 +271,10 @@ def match_prefix_for_req(
         match_result=match_result, req=req, num_tokens=len(token_ids)
     )
     req.swa_branching_seqlen = match_result.swa_branching_seqlen
+    # Log-only (SGLANG_SWA_DROP_DIAG): the tail of this match, for the recompute line.
+    req.swa_tail_diag = getattr(
+        getattr(tree_cache, "tree_core", None), "last_match_tail_diag", None
+    )
     if match_result.mamba_branching_seqlen is not None:
         req.mamba_branching_seqlen = match_result.mamba_branching_seqlen
     if match_result.cache_protected_len is not None:

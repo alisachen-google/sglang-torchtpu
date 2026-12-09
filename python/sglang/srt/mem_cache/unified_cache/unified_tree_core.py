@@ -483,6 +483,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         )
         if self.swa_host_evict_passed_first:
             logger.info("SWA host eviction: passed-over windows first")
+        self.swa_drop_diag = envs.SGLANG_SWA_DROP_DIAG.get()
+        self.last_match_tail_diag: Optional[str] = None
         self.eviction_strategy = get_eviction_strategy(
             params.eviction_policy.lower(), params.eviction_policy_config
         )
@@ -963,6 +965,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         best_match_device_node = node
         best_match_device_value_len = 0
         full_kv_hit_length = 0
+        diag_split = 0
         action: Optional[CacheAction | ComponentAction] = None
         separate_device_match = self.enable_hicache
         components = self.components
@@ -1014,6 +1017,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             prefix_len = child.key.match_at(key, key_offset, page_size=self.page_size)
             full_kv_hit_length += prefix_len
             if prefix_len < len(child.key):
+                diag_split = len(child.key) - prefix_len
                 node, action = self._split_node(child.key, child, prefix_len)
                 if not node.evicted:
                     value.append(node.component_data[BASE_COMPONENT_TYPE].value)
@@ -1028,6 +1032,13 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             if key_offset < len(key):
                 child_key = key.child_key_at(key_offset, self.page_size)
 
+        if self.swa_drop_diag:
+            try:
+                self.last_match_tail_diag = self._describe_match_tail(
+                    node, diag_split, best_match_node
+                )
+            except Exception as e:  # log-only: never fail a match
+                self.last_match_tail_diag = "tail_err=%r" % (e,)
         return (
             value,
             best_match_node,
@@ -1035,6 +1046,48 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             best_match_device_value_len,
             full_kv_hit_length,
             action,
+        )
+
+    def _describe_match_tail(
+        self, node: UnifiedTreeNode, split: int, best: UnifiedTreeNode
+    ) -> str:
+        """Log-only (SGLANG_SWA_DROP_DIAG): the deepest Full-KV node of a match and
+        its two ancestors as id:key_len:children:Full:SWA(len), D = device, H = host;
+        ``split`` is the length of the unmatched remainder cut off that node."""
+        swa = ComponentType.SWA
+        if swa not in self.components_by_type:
+            return "tail=noswa"
+
+        def tier(cd) -> str:
+            return (
+                ("D" if cd.value is not None else "")
+                + ("H" if cd.host_value is not None else "")
+            ) or "-"
+
+        parts = []
+        x = node
+        for _ in range(3):
+            if x is None or x is self.root_node:
+                parts.append("root")
+                break
+            cd = x.component_data[swa]
+            held = cd.value if cd.value is not None else cd.host_value
+            parts.append(
+                "%d:%d:%d:%s:%s(%d)"
+                % (
+                    x.id,
+                    len(x.key),
+                    len(x.children),
+                    tier(x.component_data[BASE_COMPONENT_TYPE]),
+                    tier(cd),
+                    0 if held is None else len(held),
+                )
+            )
+            x = x.parent
+        return "tail=%s split=%d best=%s" % (
+            "|".join(parts),
+            split,
+            "root" if best is self.root_node else str(best.id),
         )
 
     def match_full_device_prefix(self, key: RadixKey) -> tuple[int, NodeId, int]:

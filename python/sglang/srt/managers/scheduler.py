@@ -4242,7 +4242,7 @@ class Scheduler(
             waited = time.perf_counter() - entry if entry else 0.0
             logger.info(
                 "Recompute diag: rid=%s isl=%d waited=%.1fs full_kv_hit=%d swa_branch=%s "
-                "host_promised=%d host_loaded=%d prefix=%d uncached=%d running=%d queue=%d",
+                "host_promised=%d host_loaded=%d prefix=%d uncached=%d running=%d queue=%d %s",
                 req.rid,
                 isl,
                 waited,
@@ -4254,6 +4254,7 @@ class Scheduler(
                 isl - prefix,
                 len(self.running_batch.reqs),
                 len(self.waiting_queue),
+                getattr(req, "swa_tail_diag", None) or "",
             )
 
     def _dynamic_first_chunk_cap(self, req: Req) -> Optional[int]:
