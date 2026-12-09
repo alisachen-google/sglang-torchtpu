@@ -519,6 +519,31 @@ class TestRadixEvictionUnderFence(CustomTestCase):
         self.fence.on_forward_done(first)
         self.assertEqual(self.allocator.held_pages.num_pages, 0)
 
+    def test_preserve_write_horizon_unlock_skips_hold_after_read_only_transfer(self):
+        """Releasing a read-only transfer lock after the request's forward
+        already finished leaves write_horizon unchanged so evicting the path
+        does not falsely hold pages behind the newly launched forward."""
+        from sglang.srt.mem_cache.common import _unpin_req
+
+        self._insert(list(range(PAGE)))
+        locked = self.cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", list(range(PAGE)))))
+        ).last_device_node
+        receipt = self.cache.inc_lock_ref(locked).to_dec_params()
+        # A later forward forms and launches while the read-only transfer holds
+        # the lock on an already-written prefix.
+        first = self._launch()
+        req = SimpleNamespace(
+            last_node=locked,
+            lock_receipt=receipt,
+            swa_prefix_lock_released=False,
+        )
+        _unpin_req(req, self.cache, preserve_write_horizon=True)
+        self._evict_all()
+        self.assertEqual(self.allocator.held_pages.num_pages, 0)
+        self.assertEqual(self.fence.stats.pages_freed_past_write_horizon, 1)
+        self.fence.on_forward_done(first)
+
     def test_every_tree_device_free_records_its_node_stamp(self):
         """A device value freed without recording its node's stamp is released
         early whenever its eviction also frees an older node's value."""

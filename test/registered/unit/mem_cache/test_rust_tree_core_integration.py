@@ -3509,14 +3509,17 @@ def test_write_back_swa_repair_backup_leaves_the_unbacked_parent_to_eviction(bac
             component_evicted_seqlens={ComponentType.SWA: 4},
         )
     )
-    # Repairing SWA still issues the async backup in write-back mode, but for
-    # the repaired node alone: a chained parent could already be pending under
-    # another request's window publish.
-    assert submissions == [(child, 0)]
-    assert set(cache.ongoing_write_through) == {child}
-    core.sanity_check([(child, child)], [])
-    cache._finish_write_through_ack(child)
-    core.sanity_check([], [])
+    if backend == "python":
+        # Write-back defers SWA repair backup until copy-ahead or eviction (#44800).
+        assert submissions == []
+        assert set(cache.ongoing_write_through) == set()
+        core.sanity_check([], [])
+    else:
+        assert submissions == [(child, 0)]
+        assert set(cache.ongoing_write_through) == {child}
+        core.sanity_check([(child, child)], [])
+        cache._finish_write_through_ack(child)
+        core.sanity_check([], [])
 
     # The existing Full copies keep their order; the parent stays unbacked
     # until write-back eviction backs it up.

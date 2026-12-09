@@ -813,7 +813,12 @@ class UnifiedRadixCache(BasePrefixCache):
                 mamba_host_pool = self.host_pool_group.get_pool(PoolName.MAMBA)
                 if mamba_host_pool is not None and mamba_host_pool.available_size() < 1:
                     self.evict_host(1, ComponentType.MAMBA)
-                self.backup_node_for_write_back(node_id)
+                if not self.backup_node_for_write_back(node_id):
+                    logger.warning(
+                        "write_back: Mamba checkpoint dropped without backup "
+                        "due to host memory pressure, node %d",
+                        node_id,
+                    )
                 result = self.tree_core.finish_mamba_state_eviction(node_id)
             elif result.swa_backup_node_id is not None:
                 assert component_type == ComponentType.SWA and result.node_id is None
@@ -833,7 +838,12 @@ class UnifiedRadixCache(BasePrefixCache):
                     and swa_host_pool.available_size() < needed
                 ):
                     self.evict_host(needed, ComponentType.SWA)
-                self.backup_node_for_write_back(node_id)
+                if not self.backup_node_for_write_back(node_id):
+                    logger.warning(
+                        "write_back: SWA window dropped without backup "
+                        "due to host memory pressure, node %d",
+                        node_id,
+                    )
                 result = self.tree_core.finish_swa_state_eviction(node_id)
             self._free_values(result.device_frees, result.host_frees)
             if self._tracks_write_through_unbacked_evictions():
@@ -852,7 +862,7 @@ class UnifiedRadixCache(BasePrefixCache):
             written = self._execute_and_commit_kv_backup(
                 result.backup_kv, write_back=True
             )
-            if written <= 0:
+            if written is None:
                 node_id = result.backup_kv.node_ids[0]
                 logger.warning(
                     "write_back: auxiliary backup failed under host pressure "
@@ -963,9 +973,17 @@ class UnifiedRadixCache(BasePrefixCache):
                         written = self._execute_and_commit_kv_backup(
                             backup_kv, write_back=True
                         )
-                        if written > 0:
+                        if written is not None:
                             self.writing_check(write_back=True)
                             self._demote(node_id, tracker)
+                        elif self.tree_core.is_backuped(node_id):
+                            # Keep host KV even if the component state can't be saved.
+                            self._demote(node_id, tracker)
+                            logger.warning(
+                                "write_back: device-only component state dropped "
+                                "without backup due to host memory pressure, node %d",
+                                node_id,
+                            )
                         elif self._drop_subtree_no_host(node_id, tracker):
                             logger.warning(
                                 "write_back: KV subtree dropped without backup "
@@ -1741,15 +1759,15 @@ class UnifiedRadixCache(BasePrefixCache):
         written = self._execute_and_commit_kv_backup(
             BackupKV(node_ids=[node_id]), write_back=True
         )
-        if written == 0:
+        if written is None:
             return False
         self.writing_check(write_back=True)
         return True
 
     def _execute_and_commit_kv_backup(
         self, action: BackupKV, write_back: bool = False
-    ) -> int:
-        """Run a backup action top-down, stopping at the first failed backup."""
+    ) -> Optional[int]:
+        """Full-KV tokens queued (0 is success); None if no host copy was queued."""
         if self.buffer_pipeline is not None:
             # Buffer mode bypasses the host-backup contiguity below: nothing
             # is ever host-backuped here. Contiguity comes from end-to-end
@@ -1757,7 +1775,7 @@ class UnifiedRadixCache(BasePrefixCache):
             # and every pipeline stage drains in order).
             for node_id in action.node_ids:
                 self.buffer_pipeline.enqueue_backup_intent(node_id)
-            return 0
+            return None
         written = 0
         for node_id in action.node_ids:
             device_value, comp_xfers = self.tree_core.build_backup_spec(node_id)
@@ -1770,7 +1788,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 node_id, device_value, comp_xfers, sidecar_xfers
             )
             if host_indices is None:
-                return 0
+                return None
             self.tree_core.commit_backup(node_id, host_indices, comp_xfers)
             lock_params = None
             if not write_back:
