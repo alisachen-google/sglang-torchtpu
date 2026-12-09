@@ -1157,28 +1157,40 @@ class _FakeNode:
 
 
 class TestWindowSliceNeeded(CustomTestCase):
-    """Which window slices host pressure may free (window of 4 tokens)."""
+    """Which window slices host pressure may free (window of 4 tokens, pages of 1)."""
 
     def _needed(self, node: _FakeNode, *, host_leaves=()) -> bool:
         from sglang.srt.mem_cache.unified_cache.components.swa import SWAComponent
 
         comp = SimpleNamespace(
-            tree_core=SimpleNamespace(evictable_host_leaves=set(host_leaves)),
+            tree_core=SimpleNamespace(
+                evictable_host_leaves=set(host_leaves), page_size=1
+            ),
             component_type=SWA,
             sliding_window_size=4,
             _SLICE_NEEDED_MAX_DEPTH=SWAComponent._SLICE_NEEDED_MAX_DEPTH,
         )
         comp._live_children = lambda n: SWAComponent._live_children(comp, n)
-        comp._boundary_below = lambda n, held, depth: SWAComponent._boundary_below(
-            comp, n, held, depth
+        comp._boundary_below = lambda n, held, depth, top=False: (
+            SWAComponent._boundary_below(comp, n, held, depth, top)
         )
         return SWAComponent._window_slice_needed(comp, node)
 
+    @staticmethod
+    def _chunk(*, then=()) -> _FakeNode:
+        """A prefill chunk below a checkpoint: a node without window KV, then the window."""
+        return _FakeNode(4, swa=False, children=[_FakeNode(4, swa=True, children=then)])
+
     def test_a_chunk_checkpoint_is_superseded_by_the_next_one(self):
-        # A prefill chunk is a node without window KV and a node holding the window.
-        next_window = _FakeNode(4, swa=True)
-        node = _FakeNode(4, swa=True, children=[_FakeNode(4, swa=False, children=[next_window])])
-        self.assertFalse(self._needed(node))
+        # The next checkpoint is itself above a later node, so a match can end at it.
+        later = _FakeNode(5, swa=True)
+        self.assertFalse(self._needed(_FakeNode(4, swa=True, children=[self._chunk(then=[later])])))
+
+    def test_the_last_page_of_a_leaf_does_not_count(self):
+        # The next turn's match ends one page before the leaf's end.
+        self.assertTrue(self._needed(_FakeNode(4, swa=True, children=[self._chunk()])))
+        self.assertTrue(self._needed(_FakeNode(4, swa=True, children=[_FakeNode(4, swa=True)])))
+        self.assertFalse(self._needed(_FakeNode(4, swa=True, children=[_FakeNode(5, swa=True)])))
 
     def test_the_last_checkpoint_before_a_node_without_window_kv_is_needed(self):
         node = _FakeNode(4, swa=True, children=[_FakeNode(3, swa=False)])
@@ -1186,19 +1198,26 @@ class TestWindowSliceNeeded(CustomTestCase):
 
     def test_a_short_child_reaches_into_the_slice(self):
         self.assertTrue(self._needed(_FakeNode(4, swa=True, children=[_FakeNode(2, swa=True)])))
-        self.assertFalse(self._needed(_FakeNode(4, swa=True, children=[_FakeNode(5, swa=True)])))
+        # ... even when a node below it would add up to a window with it.
+        chained = _FakeNode(2, swa=True, children=[_FakeNode(6, swa=True)])
+        self.assertTrue(self._needed(_FakeNode(4, swa=True, children=[chained])))
 
     def test_short_nodes_below_a_gap_count_from_the_gap(self):
-        # Two 2-token nodes add up to a window without the slice above the gap.
-        chain = _FakeNode(2, swa=True, children=[_FakeNode(2, swa=True)])
+        # Below a node without window KV, two short nodes and a later one add up.
+        chain = _FakeNode(2, swa=True, children=[_FakeNode(2, swa=True, children=[_FakeNode(5, swa=True)])])
         self.assertFalse(
             self._needed(_FakeNode(4, swa=True, children=[_FakeNode(4, swa=False, children=[chain])]))
         )
-        # One alone does not: the slice above the gap is the path's last boundary.
+        # A short leaf under the gap does not: the slice above is the last boundary.
         self.assertTrue(
             self._needed(
                 _FakeNode(4, swa=True, children=[_FakeNode(4, swa=False, children=[_FakeNode(2, swa=True)])])
             )
+        )
+        # The measured shape: 2,304 without window KV, 1,792 with, then the last page.
+        tail = _FakeNode(3, swa=True, children=[_FakeNode(1, swa=True)])
+        self.assertTrue(
+            self._needed(_FakeNode(4, swa=True, children=[_FakeNode(5, swa=False, children=[tail])]))
         )
 
     def test_one_dependent_path_keeps_the_slice(self):
@@ -1223,7 +1242,7 @@ class TestWindowSliceNeeded(CustomTestCase):
             child = _FakeNode(4, swa=False)
             tail.children[0] = child
             tail = child
-        tail.children[0] = _FakeNode(4, swa=True)
+        tail.children[0] = _FakeNode(4, swa=True, children=[_FakeNode(5, swa=True)])
         # Too deep to prove superseded: kept.
         self.assertTrue(self._needed(node))
 
