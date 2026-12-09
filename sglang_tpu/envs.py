@@ -820,6 +820,20 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_MK_DEV_YSEND_PLAN = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_TILED_VY_MIN_SLOTS = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_TILED_VY_MIN_DEPTH = EnvInt(None)
+    # Expert loop knobs; unset = ops._q4_tuned (on for q4 decode/tp) else off / the base plan.
+    SGLANG_TPU_MUSE_MK_DEV_EX_PAIR = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_EX_PAIR_ODD = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_EXPERT_DEPTH = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_TILED_VY2_BUDGET_MIB = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_OPT_BASE_BUDGET_MIB = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_OPT_VMEM_LIMIT_KIB = EnvInt(None)
+    # Profiling only: fp4 expert arms skip their dots (wrong output), HBM-only expert loop.
+    SGLANG_TPU_MUSE_MK_DEV_EX_NOCOMP = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_BASE_STEP_MAX_ROWS = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_Y_QUANT = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_PAIR_AG = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_PAIR_O_RS = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_Y_SEND_GROUP_END = EnvInt(None)
     # EP decode paradigm: gather (EP, rows replicated) | a2a (SP + EP, rows sharded) |
     # mixed (gather up to 128 rows, a2a above).
     SGLANG_TPU_MUSE_MK_EP_ARM = EnvStr("gather")
