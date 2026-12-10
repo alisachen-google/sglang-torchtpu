@@ -142,6 +142,23 @@ def write_page_report(
     return bad, crossing, "; ".join(parts)
 
 
+def mapped_window_report(swa_at, i: int, last: int, depth: int = 40) -> str:
+    """The run of mapped sliding-window slots that ends at ``last`` for request ``i``.
+
+    Reads up to ``depth`` slots back. Reports the first mapped slot, the number of
+    mapped slots, and the slots inside that run that are unmapped (page 0): a
+    position whose window reaches such a slot attends to the padding page.
+    """
+    lo = max(0, last - depth)
+    pages = [swa_at(i, s) for s in range(lo, last + 1)]
+    mapped = [k for k, page in enumerate(pages) if page > 0]
+    if not mapped:
+        return f"win=none({lo}..{last})"
+    first = mapped[0]
+    holes = [lo + k for k in range(first, len(pages)) if pages[k] <= 0]
+    return f"win={lo + first}..{last}({len(mapped)})" + (f" holes={holes}" if holes else "")
+
+
 def _get_pages_per_seq(max_context_len: int, page_size: int) -> int:
     return (max_context_len + page_size - 1) // page_size
 
@@ -1496,13 +1513,27 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 if state[2] % 20 != 1:
                     return
             if bad or changed or crossing:
+                windows = ""
+                if swa_pages is not None:
+                    ps = self._page_stride
+                    windows = " | " + "; ".join(
+                        f"{row}:"
+                        + mapped_window_report(
+                            lambda i, s: int(swa_pages[i * pps + s]),
+                            i,
+                            (seqs[i] + 7) // ps,
+                        )
+                        for i, row in enumerate(rows)
+                        if row != 0
+                    )
                 logger.info(
-                    "Spec step diag pages: call=%d %s%s%s %s",
+                    "Spec step diag pages: call=%d %s%s%s %s%s",
                     state[1],
                     "BAD " if bad else "OK ",
                     "join " if changed else "",
                     "crossing" if crossing else "",
                     text,
+                    windows,
                 )
         except Exception as e:  # a diagnostic must not stop the step
             logger.info("Spec step diag pages: error %r", e)
