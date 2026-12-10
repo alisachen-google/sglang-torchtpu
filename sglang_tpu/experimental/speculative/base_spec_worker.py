@@ -995,6 +995,26 @@ class TpuSpecWorker(BaseSpecWorker):
         except Exception as e:  # log-only
             ring.append("record error %r" % (e,))
         del ring[:-8]
+        # Every rank, at every step whose requests differ from the previous step's: what
+        # this rank is about to run. Ranks must agree; a halt in a collective is what a
+        # disagreement looks like.
+        try:
+            reqs = getattr(batch, "reqs", None) or []
+            rids = tuple(str(r.rid)[-6:] for r in reqs)
+            count = self.__dict__.get("_step_diag_count", 0) + 1
+            self.__dict__["_step_diag_count"] = count
+            if rids != self.__dict__.get("_step_diag_rids"):
+                self.__dict__["_step_diag_rids"] = rids
+                _step_diag_logger.info(
+                    "Spec step diag join: step=%d bs=%d rids=%s out_lens=%s pool_idx=%s",
+                    count,
+                    len(rids),
+                    list(rids),
+                    [len(r.output_ids) for r in reqs],
+                    verify_input.req_pool_indices_cpu.tolist(),
+                )
+        except Exception as e:  # log-only
+            _step_diag_logger.info("Spec step diag join: error %r", e)
         try:
             return self._step(
                 batch, bucket, verify_input, grammar_barrier=grammar_barrier
