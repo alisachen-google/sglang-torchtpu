@@ -28,6 +28,9 @@ from __future__ import annotations
 
 import contextlib
 import itertools
+import logging
+import os
+import time
 from abc import abstractmethod
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
@@ -186,6 +189,8 @@ def _check_draft_lm_head_group(draft_model: nn.Module, *, attn_tp_size: int) -> 
             "attention-TP group the draft runs in."
         )
 
+
+_step_diag_logger = logging.getLogger(__name__)
 
 class TpuSpecWorker(BaseSpecWorker):
     """Speculative decoding as draft -> verify -> commit.
@@ -913,7 +918,60 @@ class TpuSpecWorker(BaseSpecWorker):
             self._simulated_drafts[padded_bs],
         )
 
+    def _step_diag_record(self, batch, verify_input) -> str:
+        """Log-only (SGLANG_SPEC_STEP_DIAG=1): host-side inputs of one step."""
+        def rng(t):
+            if t is None:
+                return None
+            t = t.reshape(-1)
+            return (int(t.min()), int(t.max())) if t.numel() else ()
+        reqs = getattr(batch, "reqs", None) or []
+        return (
+            "t=%.3f bs=%d rids=%s out_lens=%s origin_lens=%s pool_idx=%s seq_lens=%s "
+            "cand_range=%s slack=%s"
+            % (
+                time.time() % 1000,
+                len(reqs),
+                [str(r.rid)[-6:] for r in reqs],
+                [len(r.output_ids) for r in reqs],
+                [len(r.origin_input_ids) for r in reqs],
+                verify_input.req_pool_indices_cpu.tolist(),
+                verify_input.seq_lens_cpu.tolist(),
+                rng(verify_input.verify_cache_candidates_cpu),
+                verify_input.host_len_slack,
+            )
+        )
+
     def step(
+        self,
+        batch: ScheduleBatch,
+        bucket: BucketState,
+        verify_input: TpuSpecVerifyInput,
+        *,
+        grammar_barrier: Callable[[], None] | None = None,
+    ) -> tuple[CommitResult, LogitsProcessorOutput, AcceptResult]:
+        if os.environ.get("SGLANG_SPEC_STEP_DIAG") != "1":
+            return self._step(
+                batch, bucket, verify_input, grammar_barrier=grammar_barrier
+            )
+        ring = self.__dict__.setdefault("_step_diag_ring", [])
+        try:
+            ring.append(self._step_diag_record(batch, verify_input))
+        except Exception as e:  # log-only
+            ring.append("record error %r" % (e,))
+        del ring[:-8]
+        try:
+            return self._step(
+                batch, bucket, verify_input, grammar_barrier=grammar_barrier
+            )
+        except Exception:
+            for i, rec in enumerate(ring):
+                _step_diag_logger.error(
+                    "Spec step diag %d/%d: %s", i + 1, len(ring), rec
+                )
+            raise
+
+    def _step(
         self,
         batch: ScheduleBatch,
         bucket: BucketState,
