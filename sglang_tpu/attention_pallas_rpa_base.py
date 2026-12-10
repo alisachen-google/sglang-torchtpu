@@ -34,6 +34,7 @@ Design notes
 # explicit string literals (e.g. ``"RadixAttention"``).
 
 import logging
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, Protocol
@@ -82,6 +83,62 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
+
+
+_PAGE_DIAG = os.environ.get("SGLANG_SPEC_STEP_DIAG_PAGES") == "1"
+
+
+def write_page_report(
+    *,
+    seq_lens,
+    pool_rows,
+    full_at,
+    swa_at,
+    page_size: int,
+    full_pages,
+    span: int = 8,
+    tail: int = 6,
+):
+    """What the KV write will find in the page tables, read on the host.
+
+    The write kernel stores each verify row at ``page * page_size + pos % page_size``
+    with ``page`` taken, unchecked, from the full or the sliding-window table at
+    slot ``pos // page_size``. ``pos`` is the device's length, at most ``span - 1``
+    ahead of the host's. For every live request (pool row 0 is padding) this reads
+    the slots of positions ``seq .. seq + span - 1`` and the ``tail`` slots before.
+
+    Returns (bad, crossing, text): bad if a write slot holds a full page outside
+    ``[0, full_pages)`` or an unmapped sliding-window page; crossing if a request's
+    write slots span two pages.
+    """
+    bad = False
+    crossing = False
+    parts = []
+    for i, (seq, pool) in enumerate(zip(seq_lens, pool_rows)):
+        if pool == 0:
+            continue
+        first, last = seq // page_size, (seq + span - 1) // page_size
+        slots = range(max(0, last - tail), last + 1)
+        full = [full_at(i, s) for s in slots]
+        swa = None if swa_at is None else [swa_at(i, s) for s in slots]
+        flags = ""
+        if last != first:
+            crossing = True
+            flags += "+"
+        for k, s in enumerate(slots):
+            if s < first:
+                continue
+            if full[k] < 0 or (full_pages is not None and full[k] >= full_pages):
+                bad = True
+                flags += f"!full@{s}"
+            if swa is not None and swa[k] < 0:
+                bad = True
+                flags += f"!swa@{s}"
+        parts.append(
+            f"{pool}:{seq}@{first}{flags} full={full[-3:]}"
+            + ("" if swa is None else f" swa={swa}")
+        )
+    return bad, crossing, "; ".join(parts)
 
 
 def _get_pages_per_seq(max_context_len: int, page_size: int) -> int:
@@ -1376,6 +1433,16 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                     device=device,
                 )
 
+        if _PAGE_DIAG and forward_batch.forward_mode.is_target_verify():
+            self._diag_write_pages(
+                forward_batch,
+                req_pool_indices,
+                page_indices,
+                swa_pages if self._is_hybrid_swa else None,
+                bs,
+                pages_per_seq,
+            )
+
         # Page tables change with KV growth, so they are value-checked.
         return PallasForwardMetadata(
             kv_lens=kv_lens,
@@ -1391,6 +1458,53 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             decode_query_size=decode_query_size,
             segments=segments,
         )
+
+    def _diag_write_pages(
+        self, forward_batch, req_pool_indices, page_indices, swa_pages, bs, pps
+    ) -> None:
+        """Log the verify step's write slots at batch changes and when one is invalid."""
+        try:
+            seq = getattr(forward_batch, "seq_lens_cpu", None)
+            if seq is None:
+                return
+            head = seq[:bs]
+            seqs = [int(x) for x in (head.tolist() if hasattr(head, "tolist") else head)]
+            rows = [int(x) for x in req_pool_indices.tolist()]
+            full_pages = None
+            if swa_pages is not None:
+                mapping = self.token_to_kv_pool.full_to_swa_index_mapping
+                full_pages = int(mapping.numel()) // self._page_stride
+            bad, crossing, text = write_page_report(
+                seq_lens=seqs,
+                pool_rows=rows,
+                full_at=lambda i, s: int(page_indices[i * pps + s]),
+                swa_at=(
+                    None
+                    if swa_pages is None
+                    else (lambda i, s: int(swa_pages[i * pps + s]))
+                ),
+                page_size=self._page_stride,
+                full_pages=full_pages,
+            )
+            state = self.__dict__.setdefault("_diag_pages_state", [None, 0, 0])
+            changed = state[0] != rows
+            state[0] = rows
+            state[1] += 1
+            if crossing and not (bad or changed):
+                state[2] += 1
+                if state[2] % 20 != 1:
+                    return
+            if bad or changed or crossing:
+                logger.info(
+                    "Spec step diag pages: call=%d %s%s%s %s",
+                    state[1],
+                    "BAD " if bad else "OK ",
+                    "join " if changed else "",
+                    "crossing" if crossing else "",
+                    text,
+                )
+        except Exception as e:  # a diagnostic must not stop the step
+            logger.info("Spec step diag pages: error %r", e)
 
     def _get_page_indices_metadata(
         self,
