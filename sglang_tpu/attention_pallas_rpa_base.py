@@ -108,8 +108,8 @@ def write_page_report(
     the slots of positions ``seq .. seq + span - 1`` and the ``tail`` slots before.
 
     Returns (bad, crossing, text): bad if a write slot holds a full page outside
-    ``[0, full_pages)`` or an unmapped sliding-window page; crossing if a request's
-    write slots span two pages.
+    ``[1, full_pages)`` or an unmapped sliding-window page (0, the padding page, or
+    negative); crossing if a request's write slots span two pages.
     """
     bad = False
     crossing = False
@@ -128,10 +128,11 @@ def write_page_report(
         for k, s in enumerate(slots):
             if s < first:
                 continue
-            if full[k] < 0 or (full_pages is not None and full[k] >= full_pages):
+            # Page 0 is the padding page: the allocators mark an unmapped slot with 0.
+            if full[k] <= 0 or (full_pages is not None and full[k] >= full_pages):
                 bad = True
                 flags += f"!full@{s}"
-            if swa is not None and swa[k] < 0:
+            if swa is not None and swa[k] <= 0:
                 bad = True
                 flags += f"!swa@{s}"
         parts.append(
