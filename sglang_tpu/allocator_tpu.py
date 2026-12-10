@@ -196,7 +196,13 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             out_pages[:, None] * self.page_size
             + torch.arange(self.page_size, dtype=torch.int32)
         ).reshape(-1)
+        self._audit_forward_writes(out_indices)
         return out_indices.to(self.device, non_blocking=True)
+
+    def _audit_forward_writes(self, token_indices_cpu: torch.Tensor) -> None:
+        fence = self.kv_free_fence
+        if fence is not None and fence.audit and fence.in_forward_write_target:
+            fence.audit_note_forward_writes(self, token_indices_cpu)
 
     def alloc_extend(
         self,
@@ -251,6 +257,7 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             out_indices_cpu,
             self.page_size,
         )
+        self._audit_forward_writes(out_indices_cpu[:extend_num_tokens])
         out_indices = (
             out_indices_cpu
             if return_host

@@ -78,6 +78,7 @@ class TpuDMAHybridCacheController(HybridCacheController):
     # Set with the fence under SGLANG_TPU_HICACHE_BACKUP_PAST_WRITE_HORIZON: the latest
     # write horizon of a backup's nodes, for deferred_dma_read.
     node_write_horizon = None
+    unfenced_backups = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -233,10 +234,12 @@ class TpuDMAHybridCacheController(HybridCacheController):
             if self.node_write_horizon is not None
             else None
         )
+        if self.kv_free_fence is not None and self.kv_free_fence.audit:
+            self.kv_free_fence.audit_backup(op.device_indices, write_horizon)
         finish_event = deferred_dma_read(
             self.kv_free_fence,
             lambda: CombinedFutureEvent(self._issue_pool_dmas(op, load=False)),
-            write_horizon,
+            write_horizon if self.unfenced_backups else None,
         )
         self.ack_write_queue.append(
             HiCacheAck(

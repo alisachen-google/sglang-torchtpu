@@ -92,6 +92,11 @@ class KVFreeFence:
         self._free_write_horizon: Optional[float] = None
         self._after: Deque[_AfterInFlight] = deque()
         self._allocators: List[TpuPagedTokenToKVPoolAllocator] = []
+        # SGLANG_TPU_HICACHE_BACKUP_AUDIT: (forward seq, token slots it writes) of the
+        # first attached (full-attention) pool, and the counts of the stats window.
+        self.audit = False
+        self._audit_writes: Deque[Tuple[int, torch.Tensor]] = deque()
+        self._audit_counts = [0, 0, 0, 0, 0]
         self.stats = KVFreeFenceStats()
         self._stats_since = time.monotonic()
 
@@ -120,6 +125,42 @@ class KVFreeFence:
             return None
         self.stats.pages_held += num_pages
         return self._formed
+
+    def audit_note_forward_writes(self, allocator, token_indices: torch.Tensor) -> None:
+        """Audit: ``token_indices`` (host) were just allocated as a forward's write
+        target; the forward is the batch being formed, or formed and not launched."""
+        if not self.audit or not self._allocators or allocator is not self._allocators[0]:
+            return
+        forming = self._formed + 1
+        if self._in_flight and self._in_flight[-1][2] is None:
+            forming = self._formed
+        self._audit_writes.append(
+            (forming, token_indices.detach().to("cpu", torch.int64).reshape(-1).clone())
+        )
+
+    def audit_backup(
+        self, device_indices: torch.Tensor, write_horizon: Optional[float]
+    ) -> None:
+        """Audit: does a backup of ``device_indices`` (full-attention pool slots) copy
+        a slot a forward not yet finished writes? Counted apart for backups the write
+        horizon test passes (must be none) and the ones it defers (the control)."""
+        if not self.audit:
+            return
+        passes = self.no_running_forward_writes(write_horizon)
+        live = [slots for seq, slots in self._audit_writes if seq > self._device_done]
+        indices = device_indices.detach().to("cpu", torch.int64).reshape(-1)
+        overlap = bool(live) and bool(torch.isin(indices, torch.cat(live)).any())
+        counts = self._audit_counts
+        counts[0 if passes else 2] += 1
+        counts[1 if passes else 3] += int(overlap)
+        counts[4] = max(counts[4], sum(slots.numel() for slots in live))
+        if passes and overlap:
+            logger.error(
+                "KV free fence audit: a backup past the write horizon copies a slot "
+                "a running forward writes (%d slots, horizon %s)",
+                indices.numel(),
+                write_horizon,
+            )
 
     def no_running_forward_writes(self, write_horizon: Optional[float]) -> bool:
         """Whether values last inserted or unlocked at ``write_horizon`` (the radix
@@ -195,6 +236,8 @@ class KVFreeFence:
             allocator.release_held_pages(completed)
         while self._after and self._after[0].seq <= completed:
             self._after.popleft().callback()
+        while self._audit_writes and self._audit_writes[0][0] <= completed:
+            self._audit_writes.popleft()
 
     def _maybe_log_stats(self) -> None:
         now = time.monotonic()
@@ -223,6 +266,15 @@ class KVFreeFence:
             stats.device_sync_s * 1e3,
             stats.backups_past_write_horizon,
         )
+        if self.audit:
+            counts, self._audit_counts = self._audit_counts, [0, 0, 0, 0, 0]
+            logger.info(
+                "KV free fence audit over %.0fs: backups past the write horizon %d "
+                "(copying a slot a running forward writes: %d), deferred backups %d "
+                "(copying such a slot: %d); largest running write set %d slots",
+                window_s,
+                *counts,
+            )
 
     @contextmanager
     def freeing_values_written_before(
@@ -309,7 +361,9 @@ def fence_hicache_backups(controller, fence: KVFreeFence, tree_cache=None) -> No
     from sglang_tpu.envs import envs
 
     core = getattr(tree_cache, "tree_core", None)
-    if core is None or not envs.SGLANG_TPU_HICACHE_BACKUP_PAST_WRITE_HORIZON.get():
+    unfenced = envs.SGLANG_TPU_HICACHE_BACKUP_PAST_WRITE_HORIZON.get()
+    fence.audit = envs.SGLANG_TPU_HICACHE_BACKUP_AUDIT.get()
+    if core is None or not (unfenced or fence.audit):
         return
 
     def node_write_horizon(node_ids) -> Optional[float]:
@@ -320,7 +374,12 @@ def fence_hicache_backups(controller, fence: KVFreeFence, tree_cache=None) -> No
             return None
 
     controller.node_write_horizon = node_write_horizon
-    logger.info("HiCache backups past the write horizon are issued unfenced.")
+    controller.unfenced_backups = unfenced
+    logger.info(
+        "HiCache backups past the write horizon: issued unfenced %s, audit %s.",
+        unfenced,
+        fence.audit,
+    )
 
 
 def deferred_dma_read(

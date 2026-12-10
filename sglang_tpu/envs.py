@@ -371,6 +371,11 @@ class TpuEnvs:
     # forward's batch formed (the test the KV free fence applies to frees): no running
     # forward writes those pages, so the copy can run under the forward.
     SGLANG_TPU_HICACHE_BACKUP_PAST_WRITE_HORIZON = EnvBool(False)
+    # Log-only audit of that test: records the token slots allocated as forward write
+    # targets (full-attention pool) per formed forward, and checks every backup's slots
+    # against the forwards still running. One "KV free fence audit" line a minute. The
+    # check reads the backup's indices on the host, so it is not for timed runs.
+    SGLANG_TPU_HICACHE_BACKUP_AUDIT = EnvBool(False)
 
     # TPU PD KV transfer (disaggregation/tpu/conn.py)
     # Transfers between logged latency summaries; 0 disables.

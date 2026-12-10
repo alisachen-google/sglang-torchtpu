@@ -278,6 +278,33 @@ class TestKVFreeFence(CustomTestCase):
         self.assertEqual(ran, ["old", "new", "unknown"])
         self.assertEqual(self.fence.stats.backups_past_write_horizon, 1)
 
+    def test_audit_flags_a_backup_that_copies_a_running_forwards_write_target(self):
+        """The audit records forward write targets per formed forward and checks
+        a backup's slots against the forwards still running."""
+        from sglang.srt.mem_cache.unified_cache.components.base import (
+            get_and_increase_time_counter,
+        )
+
+        self._setup()
+        self.fence.audit = True
+        old_stamp = get_and_increase_time_counter()
+        with self.allocator.forward_write_target():
+            written = self._alloc_pages(1)
+        other = self._alloc_pages(1)
+        running = self._launch()
+        new_stamp = get_and_increase_time_counter()
+
+        self.fence.audit_backup(other, old_stamp)
+        self.assertEqual(self.fence._audit_counts[:4], [1, 0, 0, 0])
+        self.fence.audit_backup(written, new_stamp)
+        self.assertEqual(self.fence._audit_counts[:4], [1, 0, 1, 1])
+        self.fence.audit_backup(written, old_stamp)
+        self.assertEqual(self.fence._audit_counts[:4], [2, 1, 1, 1])
+
+        self.fence.on_forward_done(running)
+        self.fence.audit_backup(written, old_stamp)
+        self.assertEqual(self.fence._audit_counts[:4], [3, 1, 1, 1])
+
     def test_backup_with_no_forward_running_is_issued_at_once(self):
         from sglang_tpu.kv_free_fence import deferred_dma_read
 
