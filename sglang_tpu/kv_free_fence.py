@@ -64,6 +64,7 @@ class KVFreeFenceStats(msgspec.Struct):
     pages_freed_idle: int = 0
     pages_freed_past_write_horizon: int = 0
     pages_borrowed: int = 0
+    backups_past_write_horizon: int = 0
     non_forward_allocs: int = 0
     device_syncs: int = 0
     device_sync_s: float = 0.0
@@ -119,6 +120,17 @@ class KVFreeFence:
             return None
         self.stats.pages_held += num_pages
         return self._formed
+
+    def no_running_forward_writes(self, write_horizon: Optional[float]) -> bool:
+        """Whether values last inserted or unlocked at ``write_horizon`` (the radix
+        tree's counter) are out of every running forward's reach: the test
+        ``hold_tag`` applies to frees, for DMA reads."""
+        if write_horizon is None:
+            return False
+        oldest_running = next(
+            (t for seq, t, _ in self._in_flight if seq > self._device_done), None
+        )
+        return oldest_running is None or write_horizon < oldest_running
 
     def on_batch_formed(self) -> None:
         """Call once the next batch's requests are fixed, before any result is
@@ -197,7 +209,8 @@ class KVFreeFence:
         logger.info(
             "KV free fence over %.0fs: pages held %d, freed idle %d, freed past "
             "write horizon %d, borrowed %d, held now %d; non-forward pool "
-            "allocations %d, device syncs %d (%.3f per allocation, %.1f ms)",
+            "allocations %d, device syncs %d (%.3f per allocation, %.1f ms); "
+            "backups issued past write horizon %d",
             window_s,
             stats.pages_held,
             stats.pages_freed_idle,
@@ -208,6 +221,7 @@ class KVFreeFence:
             stats.device_syncs,
             stats.device_syncs / max(stats.non_forward_allocs, 1),
             stats.device_sync_s * 1e3,
+            stats.backups_past_write_horizon,
         )
 
     @contextmanager
@@ -278,7 +292,7 @@ class _DeferredDmaEvent:
         return None
 
 
-def fence_hicache_backups(controller, fence: KVFreeFence) -> None:
+def fence_hicache_backups(controller, fence: KVFreeFence, tree_cache=None) -> None:
     """Defer the tree's HiCache engine backups behind in-flight forwards. Only
     the tree's controller backs up pages a running forward can still write;
     other controllers (e.g. the decode offload manager's) read finished KV and
@@ -292,12 +306,37 @@ def fence_hicache_backups(controller, fence: KVFreeFence) -> None:
         controller
     ).__name__
     controller.kv_free_fence = fence
+    from sglang_tpu.envs import envs
+
+    core = getattr(tree_cache, "tree_core", None)
+    if core is None or not envs.SGLANG_TPU_HICACHE_BACKUP_PAST_WRITE_HORIZON.get():
+        return
+
+    def node_write_horizon(node_ids) -> Optional[float]:
+        """Latest write horizon of the nodes a backup copies; None when unknown."""
+        try:
+            return max(core.node_by_id(node_id).write_horizon for node_id in node_ids)
+        except (KeyError, ValueError, AttributeError):
+            return None
+
+    controller.node_write_horizon = node_write_horizon
+    logger.info("HiCache backups past the write horizon are issued unfenced.")
 
 
-def deferred_dma_read(fence: Optional[KVFreeFence], issue: Callable[[], object]):
+def deferred_dma_read(
+    fence: Optional[KVFreeFence],
+    issue: Callable[[], object],
+    write_horizon: Optional[float] = None,
+):
     """Issue a DMA that reads KV pages once no in-flight forward may still write
-    them; returns its completion event. Without a fence, issues at once."""
+    them; returns its completion event. Without a fence, issues at once. So does a
+    read of values no running forward writes (``write_horizon`` given and before
+    the oldest running forward's batch formed): DMAs are not ordered against
+    device compute, so the copy then runs under the forward."""
     if fence is None:
+        return issue()
+    if fence.no_running_forward_writes(write_horizon):
+        fence.stats.backups_past_write_horizon += 1
         return issue()
     event = _DeferredDmaEvent(fence, issue)
     fence.after_in_flight(event.issue)

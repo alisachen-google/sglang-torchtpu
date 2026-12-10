@@ -1900,7 +1900,11 @@ class Scheduler(
             **fence_kwargs,
         )
         if self._uses_tpu_dma_hicache():
-            fence_hicache_backups(self.tree_cache.cache_controller, self.kv_free_fence)
+            fence_hicache_backups(
+                self.tree_cache.cache_controller,
+                self.kv_free_fence,
+                tree_cache=self.tree_cache,
+            )
 
     def precompile_tpu_spec_ops(self) -> None:
         from sglang_tpu.compilation.spec_decode_compile_policy import (
