@@ -926,9 +926,42 @@ class TpuSpecWorker(BaseSpecWorker):
             t = t.reshape(-1)
             return (int(t.min()), int(t.max())) if t.numel() else ()
         reqs = getattr(batch, "reqs", None) or []
+        # The draft side of the same rows: its window slots per request (min, max,
+        # negatives), and what the draft worker holds for them.
+        draft = "-"
+        try:
+            swa = self._draft_swa_candidates(verify_input)
+            worker = self._block_draft_worker
+            sizes = {
+                name: tuple(getattr(worker, name).shape)
+                for name in ("full_to_swa",)
+                if getattr(worker, name, None) is not None
+            }
+            if swa is None:
+                draft = "swa=None %s" % (sizes,)
+            else:
+                draft = "swa_rows=%s %s ring=%s" % (
+                    [
+                        (int(row.min()), int(row.max()), int((row < 0).sum()))
+                        for row in swa.reshape(swa.shape[0], -1)
+                    ],
+                    sizes,
+                    getattr(worker, "swa_ring_pool", None) is not None,
+                )
+        except Exception as e:  # log-only
+            draft = "draft_err=%r" % (e,)
+        cand = verify_input.verify_cache_candidates_cpu
+        cand_rows = (
+            None
+            if cand is None
+            else [
+                (int(row.min()), int(row.max()), int((row < 0).sum()))
+                for row in cand.reshape(cand.shape[0], -1)
+            ]
+        )
         return (
             "t=%.3f bs=%d rids=%s out_lens=%s origin_lens=%s pool_idx=%s seq_lens=%s "
-            "cand_range=%s slack=%s"
+            "cand_range=%s slack=%s cand_rows=%s draft[%s]"
             % (
                 time.time() % 1000,
                 len(reqs),
@@ -939,6 +972,8 @@ class TpuSpecWorker(BaseSpecWorker):
                 verify_input.seq_lens_cpu.tolist(),
                 rng(verify_input.verify_cache_candidates_cpu),
                 verify_input.host_len_slack,
+                cand_rows,
+                draft,
             )
         )
 
