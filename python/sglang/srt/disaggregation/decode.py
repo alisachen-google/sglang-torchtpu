@@ -24,6 +24,7 @@ import contextlib
 import hashlib
 import logging
 import random
+import os
 import time
 from collections import deque
 from concurrent.futures import Future
@@ -4434,6 +4435,25 @@ class SchedulerDisaggregationDecodeMixin:
             # row the admitted request will seed. Single-stream overlap (TPU)
             # has no schedule_stream to drain.
             self.schedule_stream.wait_stream(self.forward_stream)
+        elif (
+            self.enable_overlap
+            and len(self.result_queue) > 0
+            and os.environ.get("SGLANG_TPU_PD_DRAIN_BEFORE_ADMIT") == "1"
+        ):
+            # Test switch: the single-queue counterpart of the wait above. Let every
+            # launched forward finish before the arriving requests are seeded, so
+            # their first step is issued into an empty device queue, as when idle.
+            started = time.perf_counter()
+            torch.accelerator.synchronize()
+            drained = self.__dict__.setdefault("_pd_admit_drain", [0, 0.0])
+            drained[0] += 1
+            drained[1] += time.perf_counter() - started
+            if drained[0] % 50 == 1:
+                logger.info(
+                    "PD admit drain: %d drains, %.1f ms each",
+                    drained[0],
+                    1e3 * drained[1] / drained[0],
+                )
         # Verify after host restore and before process_prebuilt caches any KV.
         self._verify_kv_checksums(batch)
         if batch.is_empty():
