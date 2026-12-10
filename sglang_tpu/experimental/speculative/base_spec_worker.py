@@ -145,6 +145,7 @@ from sglang_tpu.experimental.speculative.spec_utils import (
     pad_rows,
     padded_h2d,
 )
+from sglang_tpu import h2d_keepalive
 from sglang_tpu.host_metadata_cache import HostMetadataCache
 from sglang_tpu.mamba_pool import (
     TpuMambaPool,
@@ -296,6 +297,7 @@ class TpuSpecWorker(BaseSpecWorker):
         draft_worker: TpuDraftWorker | EagleDraftWorker,
         num_drafts: int,
     ) -> None:
+        h2d_keepalive.install(log=_step_diag_logger)
         super().__init__()
         parallel = get_parallel()
         # A PD prefill only extends; the last stage hosts the draft (TpuPipelineStageWorker the rest).
