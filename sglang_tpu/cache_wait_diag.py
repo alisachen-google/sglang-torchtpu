@@ -12,7 +12,8 @@ How: the cache's entry points are wrapped once; with SGLANG_CACHE_WAIT_DIAG=1 (r
      hooks, a wait on the ack queue (ack_wait), which those hooks also call directly: read
      ack_wait as the whole time blocked on device-to-host copies. "tokens:" gives the
      Full-KV tokens behind the copies (backup_sync, backup_async) and the load-backs, so a
-     wait can be read as tokens per second. Nothing else changes.
+     wait can be read as tokens per second; "stages ms:" the scheduler's own exclusive
+     stage clock where the tree has one (scheduler_stage_metrics). Nothing else changes.
      AROUND UnifiedRadixCache.evict / init_load_back / load_back / loading_check /
      check_hicache_events / writing_check(write_back=True) / backup_node_for_write_back
      and WriteBackCopyAhead.wait_for_acks. Installed after the copy-ahead hooks, so the
@@ -49,7 +50,11 @@ class _Stats:
         self.count = {n: 0 for n in _NAMES}
         self.seconds = {n: 0.0 for n in _NAMES}
         self.tokens = {}
+        self.stages = {}
         self.since = time.monotonic()
+
+    def add_stage(self, stage: str, ns: int) -> None:
+        self.stages[stage] = self.stages.get(stage, 0) + ns
 
     def add_tokens(self, name: str, tokens: int) -> None:
         self.tokens[name] = self.tokens.get(name, 0) + tokens
@@ -64,13 +69,15 @@ class _Stats:
         if span < _INTERVAL_S:
             return
         logger.info(
-            "Cache wait diag over %.0fs: %s; tokens: %s",
+            "Cache wait diag over %.0fs: %s; tokens: %s; stages ms: %s",
             span,
             ", ".join(
                 "%s %d / %.0f ms" % (n, self.count[n], self.seconds[n] * 1e3)
                 for n in self.count
             ),
             ", ".join("%s %d" % kv for kv in self.tokens.items()) or "-",
+            ", ".join("%s %.0f" % (k, v / 1e6) for k, v in self.stages.items())
+            or "-",
         )
         self.reset()
 
@@ -161,6 +168,28 @@ def install(cache_cls=None) -> None:
     orig_check = cache_cls.check_hicache_events
 
     cache_cls.check_hicache_events = _timed("check_events", orig_check)
+
+    # The scheduler's own exclusive stage clock (drained for metrics on the stats rank):
+    # the same totals in the log, so the cache timers can be read against the stage
+    # they sit in. Only trees that have the recorder.
+    try:
+        from sglang.srt.observability.scheduler_stage_metrics import (
+            SchedulerStageMetricsRecorder,
+        )
+    except Exception:
+        SchedulerStageMetricsRecorder = None
+    if SchedulerStageMetricsRecorder is not None:
+        orig_drain = SchedulerStageMetricsRecorder.drain
+
+        def drain(self, wall_ns):
+            out = orig_drain(self, wall_ns)
+            if out and _enabled():
+                for (stage, _overlap), ns in out.items():
+                    _STATS.add_stage(stage, ns)
+                _STATS.maybe_log()
+            return out
+
+        SchedulerStageMetricsRecorder.drain = drain
 
     from sglang_tpu.hicache_write_back_copy_ahead import WriteBackCopyAhead
 
