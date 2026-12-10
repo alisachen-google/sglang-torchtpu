@@ -192,6 +192,41 @@ def _check_draft_lm_head_group(draft_model: nn.Module, *, attn_tp_size: int) -> 
 
 _step_diag_logger = logging.getLogger(__name__)
 
+
+def step_readback_verdict(
+    *, prev_rids, rids, host_idx, dev_idx, host_seq, dev_seq, host_tok, dev_tok, lag=16
+) -> str:
+    """Compare one step's device rows with the host's (plain lists; log-only).
+
+    A request new at this step has no step in flight, so its device length and root
+    token must equal the host's. A running request's device length leads the host's
+    by the tokens accepted in steps not yet processed: 0 to `lag`.
+    """
+    prev = set(prev_rids)
+    bad = []
+    for i, rid in enumerate(rids):
+        new = rid not in prev
+        if dev_idx[i] != host_idx[i]:
+            bad.append("%s pool_idx dev %s host %s" % (rid, dev_idx[i], host_idx[i]))
+        lead = dev_seq[i] - host_seq[i]
+        if (new and lead != 0) or not 0 <= lead <= lag:
+            bad.append(
+                "%s%s seq_len dev %s host %s"
+                % (rid, " (new)" if new else "", dev_seq[i], host_seq[i])
+            )
+        if new and host_tok[i] is not None and dev_tok[i] != host_tok[i]:
+            bad.append("%s (new) token dev %s host %s" % (rid, dev_tok[i], host_tok[i]))
+    return "new=%s dev_idx=%s host_idx=%s dev_seq=%s host_seq=%s dev_tok=%s host_tok=%s %s" % (
+        [r for r in rids if r not in prev],
+        dev_idx,
+        host_idx,
+        dev_seq,
+        host_seq,
+        dev_tok,
+        host_tok,
+        "MISMATCH " + "; ".join(bad) if bad else "OK",
+    )
+
 class TpuSpecWorker(BaseSpecWorker):
     """Speculative decoding as draft -> verify -> commit.
 
@@ -918,6 +953,26 @@ class TpuSpecWorker(BaseSpecWorker):
             self._simulated_drafts[padded_bs],
         )
 
+    def _step_diag_readback(self, batch, bucket, verify_input, prev_rids) -> str:
+        """Log-only (SGLANG_SPEC_STEP_READBACK=1): the step's device rows against the host's.
+
+        Reads the padded device state back, which waits for the device, so it is made
+        only at steps whose requests changed.
+        """
+        reqs = getattr(batch, "reqs", None) or []
+        n = len(reqs)
+        state = bucket.state
+        return step_readback_verdict(
+            prev_rids=prev_rids,
+            rids=[str(r.rid)[-6:] for r in reqs],
+            host_idx=verify_input.req_pool_indices_cpu.tolist()[:n],
+            dev_idx=state.req_pool_indices.reshape(-1).cpu().tolist()[:n],
+            host_seq=verify_input.seq_lens_cpu.tolist()[:n],
+            dev_seq=state.seq_lens.reshape(-1).cpu().tolist()[:n],
+            host_tok=[int(r.output_ids[-1]) if r.output_ids else None for r in reqs],
+            dev_tok=state.bonus_tokens.reshape(-1).cpu().tolist()[:n],
+        )
+
     def _step_diag_record(self, batch, verify_input) -> str:
         """Log-only (SGLANG_SPEC_STEP_DIAG=1): host-side inputs of one step."""
         def rng(t):
@@ -1004,6 +1059,7 @@ class TpuSpecWorker(BaseSpecWorker):
             count = self.__dict__.get("_step_diag_count", 0) + 1
             self.__dict__["_step_diag_count"] = count
             if rids != self.__dict__.get("_step_diag_rids"):
+                prev_rids = self.__dict__.get("_step_diag_rids") or ()
                 self.__dict__["_step_diag_rids"] = rids
                 _step_diag_logger.info(
                     "Spec step diag join: step=%d bs=%d rids=%s out_lens=%s pool_idx=%s",
@@ -1013,6 +1069,16 @@ class TpuSpecWorker(BaseSpecWorker):
                     [len(r.output_ids) for r in reqs],
                     verify_input.req_pool_indices_cpu.tolist(),
                 )
+                if os.environ.get("SGLANG_SPEC_STEP_READBACK") == "1":
+                    try:
+                        text = self._step_diag_readback(
+                            batch, bucket, verify_input, prev_rids
+                        )
+                    except Exception as e:  # log-only
+                        text = "error %r" % (e,)
+                    _step_diag_logger.info(
+                        "Spec step diag readback: step=%d %s", count, text
+                    )
         except Exception as e:  # log-only
             _step_diag_logger.info("Spec step diag join: error %r", e)
         try:

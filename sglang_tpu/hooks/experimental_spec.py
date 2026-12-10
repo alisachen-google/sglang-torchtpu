@@ -21,6 +21,9 @@ Remove when: the experiment is removed or those upstream seams are available.
 
 from __future__ import annotations
 
+import collections
+import os
+
 from collections.abc import Callable
 from dataclasses import replace
 
@@ -86,12 +89,29 @@ def _relays_rows(batch) -> bool:
     return uses_host_batch(batch) and batch.enable_overlap
 
 
+# Test switch SGLANG_TPU_PD_SEED_H2D for the uploads of host-owned rows made when a
+# request arrives or a batch is re-formed. They are non-blocking copies from ordinary
+# (unpinned) host memory, issued while a forward may be in flight:
+#   "sync": make the copy blocking, so it is complete before the host tensor can go;
+#   "keep": leave it non-blocking and hold the host tensors for a while.
+_SEED_H2D_KEPT: collections.deque = collections.deque(maxlen=512)
+
+
+def _seed_h2d_mode() -> str:
+    return os.environ.get("SGLANG_TPU_PD_SEED_H2D", "")
+
+
+def _seed_h2d(host: torch.Tensor, device) -> torch.Tensor:
+    mode = _seed_h2d_mode()
+    if mode == "keep":
+        _SEED_H2D_KEPT.append(host)
+    return host.to(device, non_blocking=mode != "sync")
+
+
 def _rebuild_relay_rows(batch):
     assert batch.enable_overlap and not batch.spec_algorithm.is_none()
     assert batch.input_ids is None
-    batch.req_pool_indices = batch.req_pool_indices_cpu.to(
-        batch.device, non_blocking=True
-    )
+    batch.req_pool_indices = _seed_h2d(batch.req_pool_indices_cpu, batch.device)
     # FutureMap resolves these before forward; direct compile ignores orig_seq_lens.
     batch.seq_lens = None
     batch.orig_seq_lens = None
@@ -252,11 +272,12 @@ def _relay_disagg_seed(
     if reset_checkpoints:
         _reset_pd_checkpoints(batch)
     if batch.req_pool_indices.device.type == "cpu":
-        batch.req_pool_indices = batch.req_pool_indices.to(
-            batch.device, non_blocking=True
-        )
+        batch.req_pool_indices = _seed_h2d(batch.req_pool_indices, batch.device)
     draft_input.future_indices = batch.req_pool_indices
-    future_map.publish(draft_input.future_indices, batch.seq_lens)
+    seed_seq_lens = batch.seq_lens
+    if _seed_h2d_mode() and seed_seq_lens.device.type == "cpu":
+        seed_seq_lens = _seed_h2d(seed_seq_lens, batch.device)
+    future_map.publish(draft_input.future_indices, seed_seq_lens)
     future_map.stash(
         draft_input.future_indices, RelayPayload.from_draft_input(draft_input)
     )
