@@ -4271,6 +4271,9 @@ class SchedulerDisaggregationDecodeMixin:
             tmp_batch, tmp_result = self.result_queue.popleft()
             self.process_batch_result(tmp_batch, tmp_result)
 
+        join_no_overlap = os.environ.get("SGLANG_TPU_PD_JOIN_NO_OVERLAP") == "1"
+        joins_early = [0]
+
         while True:
             if self.gracefully_exit:
                 break
@@ -4291,6 +4294,27 @@ class SchedulerDisaggregationDecodeMixin:
             process_last_batch_early = self.should_process_last_batch_early(
                 self.last_batch
             )
+            if (
+                not process_last_batch_early
+                and join_no_overlap
+                and self.last_batch is not None
+                and len(self.result_queue) > 0
+                and self._pd_join_expected()
+            ):
+                # Test switch: a transferred request is about to join. Process the
+                # previous result first, as when the engine is idle, so the join's
+                # step is prepared and launched with no forward unprocessed.
+                process_last_batch_early = True
+                joins_early[0] += 1
+                if joins_early[0] <= 40 or joins_early[0] % 50 == 0:
+                    logger.info(
+                        "PD admit drain: result processed before join n=%d "
+                        "forward_ct=%s waiting=%d running=%d",
+                        joins_early[0],
+                        getattr(self, "forward_ct", None),
+                        len(self.waiting_queue),
+                        self.running_batch.batch_size(),
+                    )
             if process_last_batch_early:
                 pop_and_process()
 
@@ -4339,6 +4363,13 @@ class SchedulerDisaggregationDecodeMixin:
             # Update last_batch
             self.last_batch = batch
             self.invariant_checker.run(CheckPhase.BUSY, batch)
+
+    def _pd_join_expected(self: Scheduler) -> bool:
+        """A waiting transferred request fits the running batch this iteration."""
+        if len(self.waiting_queue) == 0:
+            return False
+        room = min(self.req_to_token_pool.size, self.max_running_requests)
+        return self.running_batch.batch_size() < room
 
     def _flush_staging_scatters(self: Scheduler) -> None:
         handler = self.disagg_decode_transfer_queue.staging_handler
