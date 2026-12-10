@@ -186,6 +186,14 @@ from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 logger = logging.getLogger(__name__)
 
+
+def pd_row_at_page_edge(length: int, page_size: int, width: int = 4) -> bool:
+    """Whether a verify block at positions ``length .. length + width - 1`` crosses
+    a page boundary, or the block before it did (the request's first slots on a
+    new page)."""
+    offset = length % page_size
+    return offset > page_size - width or offset < width - 1
+
 _is_npu = is_npu()
 _is_tpu = is_tpu()
 
@@ -4364,6 +4372,38 @@ class SchedulerDisaggregationDecodeMixin:
             self.last_batch = batch
             self.invariant_checker.run(CheckPhase.BUSY, batch)
 
+    def _pd_hold_join_at_page_edge(self: Scheduler, running_batch) -> bool:
+        """Test switch: keep waiting requests out of a batch for the step in which a
+        running request's verify window crosses a page boundary, and the step after.
+
+        The length is the host's, so the switch is meant to run with
+        SGLANG_TPU_PD_JOIN_NO_OVERLAP, where the previous result is processed
+        before the batch is formed and every rank sees the same lengths. A join is
+        held for at most eight iterations in a row.
+        """
+        state = self.__dict__.setdefault("_pd_edge_hold", [0, 0])
+        page = self.token_to_kv_pool_allocator.page_size
+        at_edge = any(
+            pd_row_at_page_edge(len(req.origin_input_ids) + len(req.output_ids) - 1, page)
+            for req in running_batch.reqs
+        )
+        if not at_edge or state[1] >= 8:
+            state[1] = 0
+            return False
+        state[0] += 1
+        state[1] += 1
+        if state[0] <= 40 or state[0] % 50 == 0:
+            logger.info(
+                "PD admit drain: join held at a page edge n=%d in_a_row=%d "
+                "forward_ct=%s waiting=%d running=%d",
+                state[0],
+                state[1],
+                getattr(self, "forward_ct", None),
+                len(self.waiting_queue),
+                running_batch.batch_size(),
+            )
+        return True
+
     def _pd_join_expected(self: Scheduler) -> bool:
         """A waiting transferred request fits the running batch this iteration."""
         if len(self.waiting_queue) == 0:
@@ -4628,6 +4668,13 @@ class SchedulerDisaggregationDecodeMixin:
                 self._add_request_to_queue(req)
 
         if len(self.waiting_queue) == 0:
+            return None
+
+        if (
+            not health_check_only
+            and os.environ.get("SGLANG_TPU_PD_JOIN_AVOID_PAGE_EDGE") == "1"
+            and self._pd_hold_join_at_page_edge(running_batch)
+        ):
             return None
 
         # An idle probe can still be decoding when a user's KV transfer
