@@ -193,6 +193,55 @@ def _check_draft_lm_head_group(draft_model: nn.Module, *, attn_tp_size: int) -> 
 _step_diag_logger = logging.getLogger(__name__)
 
 
+def step_draft_summary(
+    *, rids, tokens, cand_ids, logits, verify_tokens, rows, vocab, positions=None
+) -> str:
+    """One step's draft outputs per live request (plain nested lists; log-only).
+
+    Flags token or candidate ids outside [0, vocab) and non-finite draft logits.
+    """
+
+    def flat(x):
+        return [v for row in x for v in flat(row)] if isinstance(x, list) else [x]
+
+    def span(x):
+        v = flat(x)
+        return (min(v), max(v)) if v else ()
+
+    n = len(rids)
+    bad = []
+    out = []
+    for i, rid in enumerate(rids):
+        tok = span(tokens[i])
+        ids = span(cand_ids[i]) if cand_ids is not None else None
+        nonfinite = (
+            sum(1 for v in flat(logits[i]) if v != v or v in (float("inf"), float("-inf")))
+            if logits is not None
+            else None
+        )
+        row = span(rows[i]) if rows is not None else None
+        pos = span(positions[i]) if positions is not None else None
+        out.append(
+            "%s tok=%s cand=%s nonfinite=%s rows=%s pos=%s"
+            % (rid, tok, ids, nonfinite, row, pos)
+        )
+        if tok and not (0 <= tok[0] and tok[1] < vocab):
+            bad.append("%s draft token %s" % (rid, tok))
+        if ids and not (0 <= ids[0] and ids[1] < vocab):
+            bad.append("%s candidate id %s" % (rid, ids))
+        if nonfinite:
+            bad.append("%s %d non-finite draft logits" % (rid, nonfinite))
+    vt = span(verify_tokens) if verify_tokens is not None else None
+    if vt and not (0 <= vt[0] and vt[1] < vocab):
+        bad.append("verify tokens %s" % (vt,))
+    return "%s verify_tokens=%s vocab=%s %s" % (
+        "; ".join(out),
+        vt,
+        vocab,
+        "BAD " + "; ".join(bad) if bad else "OK",
+    )
+
+
 def step_readback_verdict(
     *, prev_rids, rids, host_idx, dev_idx, host_seq, dev_seq, host_tok, dev_tok, lag=16
 ) -> str:
@@ -973,6 +1022,36 @@ class TpuSpecWorker(BaseSpecWorker):
             dev_tok=state.bonus_tokens.reshape(-1).cpu().tolist()[:n],
         )
 
+    def _step_diag_draft(self, batch, rows, draft_result) -> str:
+        """Log-only (SGLANG_SPEC_STEP_READBACK=1): the draft's outputs read back."""
+        reqs = getattr(batch, "reqs", None) or []
+        n = len(reqs)
+
+        def host(t, limit=2_000_000):
+            if t is None or not hasattr(t, "cpu") or t.numel() > limit:
+                return None
+            return t.cpu().tolist()
+
+        cand = draft_result.draft_candidates
+        logits = draft_result.draft_logits
+        if logits is None and cand is not None:
+            logits = cand[1]
+        logits = host(logits)
+        cand_ids = host(cand[0]) if cand is not None else None
+        tokens = host(draft_result.draft_tokens)
+        row_list = host(getattr(rows, "cache_locs", None))
+        positions = host(getattr(rows, "positions", None))
+        return step_draft_summary(
+            rids=[str(r.rid)[-6:] for r in reqs],
+            tokens=tokens[:n],
+            cand_ids=cand_ids[:n] if cand_ids is not None else None,
+            logits=logits[:n] if logits is not None else None,
+            verify_tokens=host(draft_result.verify_tokens),
+            rows=row_list[:n] if row_list is not None else None,
+            positions=positions[:n] if positions is not None else None,
+            vocab=int(self.target_worker.model_runner.model_config.vocab_size),
+        )
+
     def _step_diag_record(self, batch, verify_input) -> str:
         """Log-only (SGLANG_SPEC_STEP_DIAG=1): host-side inputs of one step."""
         def rng(t):
@@ -1079,6 +1158,7 @@ class TpuSpecWorker(BaseSpecWorker):
                     _step_diag_logger.info(
                         "Spec step diag readback: step=%d %s", count, text
                     )
+                    self.__dict__["_step_diag_draft_now"] = count
         except Exception as e:  # log-only
             _step_diag_logger.info("Spec step diag join: error %r", e)
         try:
@@ -1108,6 +1188,13 @@ class TpuSpecWorker(BaseSpecWorker):
             self.num_verify_rows,
         )
         draft_result = self.draft(batch, bucket, rows, verify_input)
+        diag_step = self.__dict__.pop("_step_diag_draft_now", None)
+        if diag_step is not None:
+            try:
+                text = self._step_diag_draft(batch, rows, draft_result)
+            except Exception as e:  # log-only
+                text = "error %r" % (e,)
+            _step_diag_logger.info("Spec step diag draft: step=%d %s", diag_step, text)
         logits_output, accept = self.verify(
             batch,
             bucket,
