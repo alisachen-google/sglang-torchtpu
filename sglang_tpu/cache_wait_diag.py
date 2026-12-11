@@ -13,10 +13,17 @@ How: the cache's entry points are wrapped once; with SGLANG_CACHE_WAIT_DIAG=1 (r
      ack_wait as the whole time blocked on device-to-host copies. "tokens:" gives the
      Full-KV tokens behind the copies (backup_sync, backup_async) and the load-backs, so a
      wait can be read as tokens per second; "stages ms:" the scheduler's own exclusive
-     stage clock where the tree has one (scheduler_stage_metrics). Nothing else changes.
+     stage clock where the tree has one (scheduler_stage_metrics). "sync backups:" says
+     why each victim backed up synchronously (backup_sync) had no window copy, as
+     count / Full-KV tokens: past_window (the eviction went past the copy-ahead
+     window's end, or the window was stale), larger_than_window (the node alone
+     exceeds the window), window_copies_in_flight (the walk reached it but the copies
+     not yet acked filled the window), no_copy_ahead, other (the walk reached it and
+     queued no copy: no host room, a stale SWA window, or only component state was
+     missing). Read from host-side tree and window state only. Nothing else changes.
      AROUND UnifiedRadixCache.evict / init_load_back / load_back / loading_check /
      check_hicache_events / writing_check(write_back=True) / backup_node_for_write_back
-     and WriteBackCopyAhead.wait_for_acks. Installed after the copy-ahead hooks, so the
+     and WriteBackCopyAhead.wait_for_acks / refill / _keep_copied. Installed after the copy-ahead hooks, so the
      timers see the functions that run.
 Remove when: the wait has a breakdown in the stage log itself.
 """
@@ -51,7 +58,14 @@ class _Stats:
         self.seconds = {n: 0.0 for n in _NAMES}
         self.tokens = {}
         self.stages = {}
+        # reason -> [victims, Full-KV tokens] of synchronous write_back backups
+        self.sync_reasons = {}
         self.since = time.monotonic()
+
+    def add_sync_reason(self, reason: str, tokens: int) -> None:
+        entry = self.sync_reasons.setdefault(reason, [0, 0])
+        entry[0] += 1
+        entry[1] += tokens
 
     def add_stage(self, stage: str, ns: int) -> None:
         self.stages[stage] = self.stages.get(stage, 0) + ns
@@ -69,7 +83,8 @@ class _Stats:
         if span < _INTERVAL_S:
             return
         logger.info(
-            "Cache wait diag over %.0fs: %s; tokens: %s; stages ms: %s",
+            "Cache wait diag over %.0fs: %s; tokens: %s; stages ms: %s; "
+            "sync backups: %s",
             span,
             ", ".join(
                 "%s %d / %.0f ms" % (n, self.count[n], self.seconds[n] * 1e3)
@@ -77,6 +92,11 @@ class _Stats:
             ),
             ", ".join("%s %d" % kv for kv in self.tokens.items()) or "-",
             ", ".join("%s %.0f" % (k, v / 1e6) for k, v in self.stages.items())
+            or "-",
+            ", ".join(
+                "%s %d / %d tok" % (reason, count, tokens)
+                for reason, (count, tokens) in sorted(self.sync_reasons.items())
+            )
             or "-",
         )
         self.reset()
@@ -96,6 +116,52 @@ def _enabled() -> bool:
             _STATS.reset()
             logger.info("Cache wait diag on: one line a minute per rank.")
     return _ENABLED
+
+
+# Node ids the copy-ahead walks reached on the last refill, and of those the ones
+# left without a copy, with why. Filled only while the diag is on.
+_WINDOW_SEEN: set = set()
+_WINDOW_SKIPPED: dict = {}
+
+
+def _note_window_victim(copy_ahead, node, swa: bool) -> None:
+    """After ``_keep_copied``: remember that the walk reached ``node`` and, if it
+    still has no host copy and none in flight, whether the window was full."""
+    from sglang.srt.mem_cache.unified_cache.components import BASE_COMPONENT_TYPE
+
+    _WINDOW_SEEN.add(node.id)
+    if node.backuped or node.id in copy_ahead._pending:
+        return
+    tokens = len(node.component_data[BASE_COMPONENT_TYPE].value)
+    full = copy_ahead._inflight(swa=swa) + tokens > copy_ahead._caps[swa]
+    _WINDOW_SKIPPED[node.id] = "window_copies_in_flight" if full else "other"
+
+
+def _count_sync_backup_reasons(cache, action) -> None:
+    """Before a synchronous write_back backup: one count per victim it copies."""
+    from sglang.srt.mem_cache.unified_cache.components import BASE_COMPONENT_TYPE
+
+    copy_ahead = getattr(cache, "_write_back_copy_ahead", None)
+    core = cache.tree_core
+    for node_id in action.node_ids:
+        node = core.node_by_id(node_id)
+        value = node.component_data[BASE_COMPONENT_TYPE].value
+        if value is None or (
+            node.backuped and not core.needs_incremental_component_backup(node_id)
+        ):
+            continue
+        tokens = len(value)
+        if copy_ahead is None:
+            reason = "no_copy_ahead"
+        elif node_id in _WINDOW_SKIPPED:
+            reason = _WINDOW_SKIPPED[node_id]
+        elif node_id in _WINDOW_SEEN:
+            reason = "other"
+        elif tokens > copy_ahead._caps[False]:
+            reason = "larger_than_window"
+        else:
+            reason = "past_window"
+        _STATS.add_sync_reason(reason, tokens)
 
 
 def _timed(name: str, fn, *, only_if=None, tokens_of=None):
@@ -155,6 +221,11 @@ def install(cache_cls=None) -> None:
     async_backup = _timed("backup_async", orig_backup, tokens_of=lambda r: r or 0)
 
     def _execute_and_commit_kv_backup(self, action, write_back=False):
+        if write_back and _enabled():
+            try:
+                _count_sync_backup_reasons(self, action)
+            except Exception:  # log-only
+                pass
         return (sync_backup if write_back else async_backup)(self, action, write_back)
 
     cache_cls._execute_and_commit_kv_backup = _execute_and_commit_kv_backup
@@ -196,3 +267,24 @@ def install(cache_cls=None) -> None:
     WriteBackCopyAhead.wait_for_acks = _timed(
         "ack_wait", WriteBackCopyAhead.wait_for_acks
     )
+
+    # Which victims the window walks reached, for the synchronous backups' reasons.
+    orig_refill = WriteBackCopyAhead.refill
+    orig_keep_copied = WriteBackCopyAhead._keep_copied
+
+    def refill(self):
+        if _enabled():
+            _WINDOW_SEEN.clear()
+            _WINDOW_SKIPPED.clear()
+        return orig_refill(self)
+
+    def _keep_copied(self, node, *, swa):
+        orig_keep_copied(self, node, swa=swa)
+        if _enabled():
+            try:
+                _note_window_victim(self, node, swa)
+            except Exception:  # log-only
+                pass
+
+    WriteBackCopyAhead.refill = refill
+    WriteBackCopyAhead._keep_copied = _keep_copied
