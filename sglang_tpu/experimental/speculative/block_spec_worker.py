@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import functools
 import itertools
+import os
 
 import torch
 
@@ -61,12 +62,14 @@ from sglang_tpu.experimental.speculative.dspark.dspark_draft_worker import (
 from sglang_tpu.experimental.speculative.spec_ops import (
     TARGET_CANDIDATES,
     build_draft_block_inputs,
+    select_block_step,
     select_verify_rows,
 )
 from sglang_tpu.experimental.speculative.spec_types import (
     AcceptResult,
     BucketState,
     CommitResult,
+    DraftBlockInputs,
     DraftResult,
     SpecState,
     TpuSpecVerifyInput,
@@ -78,6 +81,11 @@ from sglang_tpu.experimental.speculative.spec_utils import (
     prompt_positions,
 )
 from sglang_tpu.sampler import distributed_top_k_candidate_width_for_model
+
+# SGLANG_TPU_SPEC_LEGACY_STEP_ROWS=1: keep the step's addressing as separate uploads
+# and row ops (select_verify_rows, build_draft_block_inputs) instead of one packed
+# window and select_block_step. Read once; warmup compiles only the chosen path.
+_LEGACY_STEP_ROWS = os.environ.get("SGLANG_TPU_SPEC_LEGACY_STEP_ROWS") == "1"
 
 _DRAFT_WORKER_CLS: dict[SpeculativeAlgorithm, type[TpuBlockDraftWorker]] = {
     SpeculativeAlgorithm.DFLASH: TpuDflashDraftWorker,
@@ -97,6 +105,12 @@ def committed_verify_ids(
 
 
 class TpuBlockSpecWorker(TpuSpecWorker):
+    # select_step_rows' fused outputs for the step in flight: (target rows, draft
+    # block inputs, SWA rows). draft and commit take them by the identity of the
+    # rows they are handed.
+    _step_fused: tuple[VerifyRows, DraftBlockInputs, VerifyRows | None] | None = None
+    _step_window_maps: int | None = None
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -127,6 +141,65 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         self._draft_block_spec_info = make_draft_block_spec_info(
             draft_token_num=self._draft_block_width, device=self.device
         )
+
+    def step_window_maps(self) -> int:
+        maps = self._step_window_maps
+        if maps is None:
+            # First asked at warmup or the first decode, after alloc_memory_pool.
+            maps = self._step_window_maps = self._resolve_step_window_maps()
+        return maps
+
+    def _resolve_step_window_maps(self) -> int:
+        # The draft KV ring addresses its own slots and lengths per step.
+        draft_worker = self._block_draft_worker
+        if (
+            _LEGACY_STEP_ROWS
+            or draft_worker.kv_ring is not None
+            or draft_worker.kv_ring_floors is not None
+        ):
+            return 0
+        swa = (
+            draft_worker.swa_ring_pool is not None
+            or draft_worker.full_to_swa is not None
+        )
+        return 2 if swa else 1
+
+    def step_swa_candidates(
+        self,
+        *,
+        candidates_cpu: torch.Tensor,
+        req_pool_indices_cpu: torch.Tensor,
+        seq_lens_cpu: torch.Tensor,
+    ) -> torch.Tensor | None:
+        return self._swa_candidates_of(
+            candidates_cpu=candidates_cpu,
+            req_pool_indices_cpu=req_pool_indices_cpu,
+            seq_lens_cpu=seq_lens_cpu,
+        )
+
+    def select_step_rows(
+        self, bucket: BucketState, verify_input: TpuSpecVerifyInput
+    ) -> VerifyRows:
+        """With a packed window: the target's verify rows, the SWA draft's rows
+        and the draft block inputs from one compiled op."""
+        self._step_fused = None
+        window = verify_input.window
+        if window is None:
+            return super().select_step_rows(bucket, verify_input)
+        state = bucket.state
+        maps = verify_input.window_maps
+        rows, inputs = select_block_step(
+            window,
+            maps,
+            state.seq_lens,
+            self.num_verify_rows,
+            state.bonus_tokens,
+            bucket.live_mask,
+            self._mask_token_id,
+            self._draft_block_width,
+        )
+        self._step_fused = (rows[0], inputs, rows[1] if maps == 2 else None)
+        return rows[0]
 
     def _build_hicache_draft_plan(self) -> HiCacheDraftPlan:
         # The ring holds no prefix and spans no target locs: nothing to back up.
@@ -164,11 +237,14 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         del batch
         state = bucket.state
         bs = state.seq_lens.shape[0]
+        fused = self._step_fused
         block_hidden, graph_draft_tokens, draft_lattice = self._forward_draft_block(
             state=state,
             live_mask=bucket.live_mask,
             rows=self._draft_kv_rows(rows, verify_input, state.seq_lens),
             verify_input=verify_input,
+            # select_step_rows built them from these very rows (no draft KV ring).
+            inputs=fused[1] if fused is not None and fused[0] is rows else None,
         )
         # No confidence budget yet: every bucket verifies all gamma drafts.
         num_verify_drafts = self._all_drafts[bs]
@@ -241,15 +317,24 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         assert target_hidden.shape[0] == rows.cache_locs.numel(), (
             "verify hidden must keep the batch bucket rows"
         )
-        swa_candidates = self._draft_swa_candidates(verify_input)
-        if swa_candidates is not None:
-            rows = select_verify_rows(
-                padded_h2d(swa_candidates, rows.cache_locs.shape[0], self.device),
-                verify_input.committed_lens,
-                state.seq_lens,
-                self.num_verify_rows,
-            )
-        rows = self._draft_kv_rows(rows, verify_input, state.seq_lens)
+        if verify_input.window is not None:
+            # A hybrid-SWA draft writes the SWA slots of the same window (map 1),
+            # which select_step_rows selected with these target rows.
+            fused, self._step_fused = self._step_fused, None
+            if verify_input.window_maps == 2:
+                if fused is None or fused[0] is not rows or fused[2] is None:
+                    raise RuntimeError("commit needs select_step_rows' SWA rows")
+                rows = fused[2]
+        else:
+            swa_candidates = self._draft_swa_candidates(verify_input)
+            if swa_candidates is not None:
+                rows = select_verify_rows(
+                    padded_h2d(swa_candidates, rows.cache_locs.shape[0], self.device),
+                    verify_input.committed_lens,
+                    state.seq_lens,
+                    self.num_verify_rows,
+                )
+            rows = self._draft_kv_rows(rows, verify_input, state.seq_lens)
         # Padded rows commit 0 tokens, so the writer skips them.
         with self._block_draft_worker.draft_context():
             kv_fence_tail = self._block_draft_worker.write_draft_kv(
@@ -283,20 +368,35 @@ class TpuBlockSpecWorker(TpuSpecWorker):
     ) -> torch.Tensor | None:
         """Host [bs, 2 * capacity] int64 draft SWA slots of the verify candidate
         window, or None when the draft writes the target's slots."""
+        return self._swa_candidates_of(
+            candidates_cpu=verify_input.verify_cache_candidates_cpu,
+            req_pool_indices_cpu=verify_input.req_pool_indices_cpu,
+            seq_lens_cpu=verify_input.seq_lens_cpu,
+        )
+
+    def _swa_candidates_of(
+        self,
+        *,
+        candidates_cpu: torch.Tensor | None,
+        req_pool_indices_cpu: torch.Tensor,
+        seq_lens_cpu: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """_draft_swa_candidates from the host rows; req_pool_indices_cpu may be
+        bucket-padded past the live seq_lens_cpu rows."""
         # The window starts at the host committed base; select_verify_rows picks the
         # active rows on device, where seq_lens may lead the host by one commit.
         ring_pool = self._block_draft_worker.swa_ring_pool
         if ring_pool is not None:
-            bs = verify_input.seq_lens_cpu.shape[0]
+            bs = seq_lens_cpu.shape[0]
             offsets = torch.arange(2 * self.verify_window_rows, dtype=torch.int64)
             return ring_pool.swa_ring_rows(
-                slots=verify_input.req_pool_indices_cpu[:bs, None],
-                positions=verify_input.seq_lens_cpu.to(torch.int64)[:, None] + offsets,
+                slots=req_pool_indices_cpu[:bs, None],
+                positions=seq_lens_cpu.to(torch.int64)[:, None] + offsets,
             )
         full_to_swa = self._block_draft_worker.full_to_swa
         if full_to_swa is None:
             return None
-        return full_to_swa[verify_input.verify_cache_candidates_cpu].to(torch.int64)
+        return full_to_swa[candidates_cpu].to(torch.int64)
 
     def _draft_kv_rows(
         self,
@@ -522,18 +622,23 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         live_mask: torch.Tensor,
         rows: VerifyRows,
         verify_input: TpuSpecVerifyInput,
+        inputs: DraftBlockInputs | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, DraftLattice | None]:
-        """The block's flat [pbs * width, H] draft hidden, greedy [pbs, gamma] drafts and lattice."""
+        """The block's flat [pbs * width, H] draft hidden, greedy [pbs, gamma] drafts and lattice.
+
+        inputs: the block's draft inputs when select_step_rows already built them.
+        """
         padded_bs = state.seq_lens.shape[0]
         width = self._draft_block_width
-        inputs = build_draft_block_inputs(
-            state.bonus_tokens,
-            rows,
-            self._draft_seq_lens(state.seq_lens, verify_input),
-            live_mask,
-            self._mask_token_id,
-            width,
-        )
+        if inputs is None:
+            inputs = build_draft_block_inputs(
+                state.bonus_tokens,
+                rows,
+                self._draft_seq_lens(state.seq_lens, verify_input),
+                live_mask,
+                self._mask_token_id,
+                width,
+            )
         # Writes the block's draft KV into the same slots target verify uses next.
         with self._block_draft_worker.draft_context():
             logits_output = forward_draft_rows(
@@ -562,10 +667,39 @@ class TpuBlockSpecWorker(TpuSpecWorker):
 
     def _warmup_draft_block_inputs(self) -> None:
         # Width and mask token come from the draft config, so the shared spec-op grid cannot warm it.
+        window_maps = self.step_window_maps()
         with torch.no_grad():
             for width, padded_bs in itertools.product(
                 self.verify_widths(), self._bucket_sizes()
             ):
+                if window_maps:
+                    # The step takes select_block_step instead; its window is
+                    # uploaded like from_batch's (padded_h2d).
+                    window = padded_h2d(
+                        torch.zeros(
+                            (1, window_maps * 2 * self.verify_window_rows + 1),
+                            dtype=torch.int64,
+                        ),
+                        padded_bs,
+                        self.device,
+                    )
+                    window.cpu()
+                    warmup_compiled_op(
+                        select_block_step,
+                        window,
+                        window_maps,
+                        torch.zeros(
+                            (padded_bs,), dtype=torch.int64, device=self.device
+                        ),
+                        width,
+                        torch.zeros(
+                            (padded_bs,), dtype=torch.int64, device=self.device
+                        ),
+                        torch.ones((padded_bs,), dtype=torch.bool, device=self.device),
+                        self._mask_token_id,
+                        self._draft_block_width,
+                    )
+                    continue
                 block_shape = (padded_bs, width)
                 warmup_compiled_op(
                     build_draft_block_inputs,

@@ -186,6 +186,17 @@ class TestExperimentalEagle3(CustomTestCase):
         stream.assert_called_once_with()
         stream.return_value.synchronize.assert_called_once_with()
         self.assertEqual(idle.verify_cache_candidates.shape, (2, 8))
+        self.assertIsNone(idle.window)
+        # A worker that packs its addressing idles on the packed window.
+        packed_idle = TpuSpecVerifyInput.idle(
+            verify_window_rows=worker.verify_window_rows,
+            padded_bs=2,
+            device="cpu",
+            window_maps=2,
+        )
+        self.assertEqual(packed_idle.window.shape, (2, 17))
+        self.assertIsNone(packed_idle.verify_cache_candidates)
+        self.assertIsNone(packed_idle.committed_lens)
         self.assertEqual(
             set(drafts), {(bs, width) for bs in (1, 2) for width in (2, 4)}
         )

@@ -1113,6 +1113,34 @@ class TpuSpecWorker(BaseSpecWorker):
             )
         )
 
+    def step_window_maps(self) -> int:
+        """Slot maps of the packed window the step's addressing uploads as
+        (TpuSpecVerifyInput.window); 0 keeps the candidates and the committed
+        base as separate uploads."""
+        return 0
+
+    def step_swa_candidates(
+        self,
+        *,
+        candidates_cpu: torch.Tensor,
+        req_pool_indices_cpu: torch.Tensor,
+        seq_lens_cpu: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Host slots a packed window carries as map 1 (TpuSpecVerifyInput.from_batch)."""
+        del candidates_cpu, req_pool_indices_cpu, seq_lens_cpu
+        return None
+
+    def select_step_rows(
+        self, bucket: BucketState, verify_input: TpuSpecVerifyInput
+    ) -> VerifyRows:
+        """The step's target verify rows, from the separately uploaded addressing."""
+        return select_verify_rows(
+            verify_input.verify_cache_candidates,
+            verify_input.committed_lens,
+            bucket.state.seq_lens,
+            self.num_verify_rows,
+        )
+
     def step(
         self,
         batch: ScheduleBatch,
@@ -1183,12 +1211,7 @@ class TpuSpecWorker(BaseSpecWorker):
         grammar_barrier: Callable[[], None] | None = None,
     ) -> tuple[CommitResult, LogitsProcessorOutput, AcceptResult]:
         # Algorithms that only need these rows after drafting can fuse their preparation.
-        rows = select_verify_rows(
-            verify_input.verify_cache_candidates,
-            verify_input.committed_lens,
-            bucket.state.seq_lens,
-            self.num_verify_rows,
-        )
+        rows = self.select_step_rows(bucket, verify_input)
         draft_result = self.draft(batch, bucket, rows, verify_input)
         diag_step = self.__dict__.pop("_step_diag_draft_now", None)
         if diag_step is not None:
@@ -1297,7 +1320,14 @@ class TpuSpecWorker(BaseSpecWorker):
         )
         padded_bs = self._decode_bucket(batch, bs)
         verify_input = TpuSpecVerifyInput.from_batch(
-            batch, self.num_verify_rows, padded_bs
+            batch,
+            self.num_verify_rows,
+            padded_bs,
+            **(
+                {"pack_window": True, "swa_candidates": self.step_swa_candidates}
+                if self.step_window_maps()
+                else {}
+            ),
         )
         bucket = self._bucket_state(batch, padded_bs, verify_input)
         committed, logits_output, accept = self.step(
@@ -1434,6 +1464,7 @@ class TpuSpecWorker(BaseSpecWorker):
             verify_window_rows=self.verify_window_rows,
             padded_bs=padded_bs,
             device=self.device,
+            window_maps=self.step_window_maps(),
         )
         # Distinct tensors: the dynamo tracer guards on aliased inputs, and the
         # active step never passes one tensor for two of these fields.
@@ -1443,12 +1474,7 @@ class TpuSpecWorker(BaseSpecWorker):
             req_pool_indices=verify_input.req_pool_indices,
             draft_carry=self.make_dummy_carry(padded_bs),
         )
-        rows = select_verify_rows(
-            verify_input.verify_cache_candidates,
-            verify_input.committed_lens,
-            state.seq_lens,
-            self.num_verify_rows,
-        )
+        rows = self.select_step_rows(self._idle_bucket(state), verify_input)
         # The forwards' preparation writes these; the idle batch must stay idle.
         with overridden_fields(
             batch,
@@ -1461,6 +1487,23 @@ class TpuSpecWorker(BaseSpecWorker):
                 batch=batch, state=state, rows=rows, verify_input=verify_input
             )
 
+    def _idle_bucket(self, state: SpecState) -> BucketState:
+        """Greedy bucket of a DP rank's all-padding rows."""
+        # Padded rows have req_pool_indices 0; no temperatures means the greedy draft.
+        h2d_cache = self._host_metadata_cache
+        live_mask = h2d_cache.get_by_layout(
+            ("idle_live_mask", state.req_pool_indices.shape[0]),
+            lambda: torch.zeros(state.req_pool_indices.shape[0], dtype=torch.bool),
+            state.req_pool_indices.device,
+        )
+        return BucketState(
+            key=state.req_pool_indices,
+            state=state,
+            live_mask=live_mask,
+            temperatures=None,
+            top_ks=None,
+        )
+
     def _forward_idle_step(
         self,
         *,
@@ -1470,20 +1513,8 @@ class TpuSpecWorker(BaseSpecWorker):
         verify_input: TpuSpecVerifyInput,
     ) -> None:
         """The active step's forwards and syncs in order on idle rows: draft, verify, commit."""
-        # Padded rows have req_pool_indices 0; no temperatures means the greedy draft.
-        h2d_cache = self._host_metadata_cache
-        live_mask = h2d_cache.get_by_layout(
-            ("idle_live_mask", state.req_pool_indices.shape[0]),
-            lambda: torch.zeros(state.req_pool_indices.shape[0], dtype=torch.bool),
-            state.req_pool_indices.device,
-        )
-        idle_bucket = BucketState(
-            key=state.req_pool_indices,
-            state=state,
-            live_mask=live_mask,
-            temperatures=None,
-            top_ks=None,
-        )
+        idle_bucket = self._idle_bucket(state)
+        live_mask = idle_bucket.live_mask
         draft_result = self.draft(batch, idle_bucket, rows, verify_input)
         verify_tokens = draft_result.verify_tokens
         if verify_tokens is None:

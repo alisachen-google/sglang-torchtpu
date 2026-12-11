@@ -202,6 +202,14 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
       verify_cache_candidates_cpu: [bs, 2 * capacity] host copy of the live rows,
         which a hybrid-SWA draft maps to its SWA slots; None with no token slots.
       committed_lens: [pbs] device int64 committed base, or None with no token slots.
+      window: [pbs, window_maps * 2 * capacity + 1] device int64, the packed
+        form of the two fields above in one upload per step: each map's KV
+        slots of [base, base + 2 * capacity), then the committed base. Map 0 is
+        the target's slots; map 1, when present, a hybrid-SWA draft's slots of
+        the same rows. A worker that asks for it (from_batch pack_window) gets
+        it instead of verify_cache_candidates and committed_lens, which are
+        then None.
+      window_maps: Slot maps packed in window (0 without one).
       req_pool_indices: [pbs] device pool rows. 0 (reserved) marks padded rows
         in all three device fields.
       req_pool_indices_cpu: [pbs] host pool rows for host-built metadata.
@@ -219,12 +227,28 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
     seq_lens_cpu: torch.Tensor
     host_len_slack: int
     future_indices: torch.Tensor | None
+    window: torch.Tensor | None = None
+    window_maps: int = 0
 
     @classmethod
     def from_batch(
-        cls, batch: ScheduleBatch, num_verify_rows: int, padded_bs: int
+        cls,
+        batch: ScheduleBatch,
+        num_verify_rows: int,
+        padded_bs: int,
+        *,
+        pack_window: bool = False,
+        swa_candidates: Callable[..., torch.Tensor | None] | None = None,
     ) -> TpuSpecVerifyInput:
-        """Convert the algorithm's batch.spec_info; raise for types without a TPU window."""
+        """Convert the algorithm's batch.spec_info; raise for types without a TPU window.
+
+        pack_window: upload the token-slot addressing as one packed window
+        instead of the candidates and the committed base separately.
+        swa_candidates: with pack_window, called with the host candidates_cpu,
+        req_pool_indices_cpu and seq_lens_cpu of the live rows; a returned
+        [bs, 2 * capacity] host tensor (a hybrid-SWA draft's slots of the same
+        window) rides the upload as window map 1.
+        """
         draft_input = batch.spec_info
         if not isinstance(draft_input, HostPaddedDraftInput):
             raise NotImplementedError(
@@ -261,16 +285,41 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
         # since an adaptive worker may have just switched to a shorter step.
         # The plan stays on host until the forward fixes its bucket;
         # 0 is the reserved row and slot.
+        needs_slots = draft_input.needs_verify_cache_locs
+        window = None
+        window_maps = 0
+        if pack_window and needs_slots:
+            maps = [candidates]
+            swa = (
+                swa_candidates(
+                    candidates_cpu=candidates,
+                    req_pool_indices_cpu=req_pool_indices_cpu,
+                    seq_lens_cpu=seq_lens_cpu,
+                )
+                if swa_candidates is not None
+                else None
+            )
+            if swa is not None:
+                maps.append(swa)
+            window_maps = len(maps)
+            window = padded_h2d(
+                torch.cat(
+                    [m.to(torch.int64) for m in maps]
+                    + [committed_lens.to(torch.int64)[:, None]],
+                    dim=1,
+                ),
+                padded_bs,
+                batch.device,
+            )
+        unpacked = needs_slots and window is None
         return cls(
             verify_cache_candidates=(
-                padded_h2d(candidates, padded_bs, batch.device)
-                if draft_input.needs_verify_cache_locs
-                else None
+                padded_h2d(candidates, padded_bs, batch.device) if unpacked else None
             ),
             verify_cache_candidates_cpu=candidates,
             committed_lens=(
                 padded_h2d(committed_lens, padded_bs, batch.device)
-                if draft_input.needs_verify_cache_locs
+                if unpacked
                 else None
             ),
             # The scheduler already owns device pool rows. Only padding needs
@@ -286,30 +335,53 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
                 verify_window_rows if draft_input.tpu_host_seq_lens_is_committed else 0
             ),
             future_indices=draft_input.future_indices,
+            window=window,
+            window_maps=window_maps,
         )
 
     @classmethod
     def idle(
-        cls, *, verify_window_rows: int, padded_bs: int, device: str
+        cls,
+        *,
+        verify_window_rows: int,
+        padded_bs: int,
+        device: str,
+        window_maps: int = 0,
     ) -> TpuSpecVerifyInput:
         """All-padding addressing for a DP-attention rank with no requests.
 
         Every row holds pool row 0, slot 0 and host length 0, so RPA runs none.
+        window_maps > 0 gives the packed window of that many maps, as a worker
+        that packs its active steps' addressing (from_batch pack_window) expects.
         """
         zeros = torch.zeros((padded_bs,), dtype=torch.int64)
+        packed = window_maps > 0
         return cls(
-            verify_cache_candidates=torch.zeros(
-                (padded_bs, 2 * verify_window_rows), dtype=torch.int64
-            ).to(device, non_blocking=True),
+            verify_cache_candidates=(
+                None
+                if packed
+                else torch.zeros(
+                    (padded_bs, 2 * verify_window_rows), dtype=torch.int64
+                ).to(device, non_blocking=True)
+            ),
             verify_cache_candidates_cpu=torch.zeros(
                 (0, 2 * verify_window_rows), dtype=torch.int64
             ),
-            committed_lens=zeros.to(device, non_blocking=True),
+            committed_lens=None if packed else zeros.to(device, non_blocking=True),
             req_pool_indices=zeros.to(device, non_blocking=True),
             req_pool_indices_cpu=zeros,
             seq_lens_cpu=torch.zeros((0,), dtype=torch.int64),
             host_len_slack=0,
             future_indices=None,
+            window=(
+                torch.zeros(
+                    (padded_bs, window_maps * 2 * verify_window_rows + 1),
+                    dtype=torch.int64,
+                ).to(device, non_blocking=True)
+                if packed
+                else None
+            ),
+            window_maps=window_maps,
         )
 
     def kv_lens_after_rows(self, num_rows: int) -> tuple[torch.Tensor, int]:
