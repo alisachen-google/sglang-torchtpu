@@ -159,6 +159,43 @@ def mapped_window_report(swa_at, i: int, last: int, depth: int = 40) -> str:
     return f"win={lo + first}..{last}({len(mapped)})" + (f" holes={holes}" if holes else "")
 
 
+def shared_page_report(
+    *, seq_lens, pool_rows, tables, page_size: int, span: int = 8
+):
+    """Collisions among the pages the KV write will touch in shared buffers.
+
+    The unified pool keeps full-attention and sliding-window layers in the same
+    physical buffers, so the full page, the sliding-window page and every group
+    page of a write slot index one page space. ``tables`` is a list of
+    ``(name, at)`` with ``at(i, slot)`` the page of request ``i``. Reads the write
+    slots of positions ``seq .. seq + span - 1`` of every live request.
+
+    Returns (bad, text): bad if a group table holds an unmapped page (<= 0) at a
+    write slot, or if one page appears twice across requests or tables.
+    """
+    bad = False
+    seen = {}
+    notes = []
+    for i, (seq, pool) in enumerate(zip(seq_lens, pool_rows)):
+        if pool == 0:
+            continue
+        for s in range(seq // page_size, (seq + span - 1) // page_size + 1):
+            for name, at in tables:
+                page = at(i, s)
+                if page <= 0:
+                    if name.startswith("g"):
+                        bad = True
+                        notes.append(f"!{name}@{pool}:{s}")
+                    continue
+                prev = seen.get(page)
+                if prev is not None:
+                    bad = True
+                    notes.append(f"dup page {page}: {prev} and {name}@{pool}:{s}")
+                else:
+                    seen[page] = f"{name}@{pool}:{s}"
+    return bad, f"shared pages={len(seen)}" + ("" if not notes else " " + "; ".join(notes))
+
+
 def _get_pages_per_seq(max_context_len: int, page_size: int) -> int:
     return (max_context_len + page_size - 1) // page_size
 
@@ -1504,7 +1541,33 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 page_size=self._page_stride,
                 full_pages=full_pages,
             )
+            shared_text = ""
+            groups = self._swa_group_pages if swa_pages is not None else None
+            if groups is not None:
+                grp = groups[:, swa_pages]
+                tables = [
+                    ("full", lambda i, s: int(page_indices[i * pps + s])),
+                    ("swa", lambda i, s: int(swa_pages[i * pps + s])),
+                ] + [
+                    (f"g{g + 1}", lambda i, s, g=g: int(grp[g, i * pps + s]))
+                    for g in range(int(grp.shape[0]))
+                ]
+                shared_bad, shared_text = shared_page_report(
+                    seq_lens=seqs,
+                    pool_rows=rows,
+                    tables=tables,
+                    page_size=self._page_stride,
+                )
+                bad = bad or shared_bad
+                shared_text = f" | groups={int(grp.shape[0]) + 1} {shared_text}"
             state = self.__dict__.setdefault("_diag_pages_state", [None, 0, 0])
+            if state[1] == 0:
+                logger.info(
+                    "Spec step diag pages: pool=%s unified_groups=%s page_size=%d",
+                    type(self.token_to_kv_pool).__name__,
+                    None if self._swa_group_pages is None else int(self._swa_group_pages.shape[0]) + 1,
+                    self._page_stride,
+                )
             changed = state[0] != rows
             state[0] = rows
             state[1] += 1
@@ -1527,13 +1590,14 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                         if row != 0
                     )
                 logger.info(
-                    "Spec step diag pages: call=%d %s%s%s %s%s",
+                    "Spec step diag pages: call=%d %s%s%s %s%s%s",
                     state[1],
                     "BAD " if bad else "OK ",
                     "join " if changed else "",
                     "crossing" if crossing else "",
                     text,
                     windows,
+                    shared_text,
                 )
         except Exception as e:  # a diagnostic must not stop the step
             logger.info("Spec step diag pages: error %r", e)
