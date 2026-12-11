@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
@@ -34,6 +35,11 @@ def pad_rows(tensor: torch.Tensor, rows: int) -> torch.Tensor:
     return torch.nn.functional.pad(tensor, [0, 0] * (tensor.dim() - 1) + [0, pad])
 
 
+# SGLANG_TPU_SPEC_H2D_NONBLOCKING=1: issue the step's row uploads without waiting for the device
+# (TPU has no pinned memory, so the pinned test above makes every upload wait for the running forward).
+_H2D_NONBLOCKING = os.environ.get("SGLANG_TPU_SPEC_H2D_NONBLOCKING") == "1"
+
+
 def padded_h2d(rows_cpu: torch.Tensor, rows: int, device: str) -> torch.Tensor:
     """Zero-pad host rows to a batch bucket and upload asynchronously when pinned."""
     padded = torch.zeros(
@@ -42,7 +48,7 @@ def padded_h2d(rows_cpu: torch.Tensor, rows: int, device: str) -> torch.Tensor:
         pin_memory=is_pin_memory_available(device),
     )
     padded[: rows_cpu.shape[0]] = rows_cpu
-    return padded.to(device, non_blocking=padded.is_pinned())
+    return padded.to(device, non_blocking=padded.is_pinned() or _H2D_NONBLOCKING)
 
 
 @contextlib.contextmanager
