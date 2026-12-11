@@ -13,9 +13,12 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.overlap_utils import FutureMap, RelayPayload
-from sglang_tpu import patches
+from sglang_tpu import experimental, overlap_utils_tpu, patches
+from sglang_tpu.experimental.speculative.block_info import HostPaddedBlockDraftInput
 from sglang_tpu.overlap_utils_tpu import (
+    device_accept_resolved_tpu,
     flush_direct_handoff_tpu,
+    resolve_device_accept_seq_lens_tpu,
     resolve_direct_handoff_tpu,
 )
 
@@ -272,6 +275,173 @@ class TestDirectHandoff(CustomTestCase):
             stash(fm, indices, payload, seq_lens, published=None)
         self.assertIsNone(fm.dsa_topk_indices_buf)
         torch.testing.assert_close(fm.output_tokens_buf[indices], payload.bonus_tokens)
+
+
+def make_host_case():
+    """A block-draft TpuSpecWorker relay: bonus tokens and lengths only."""
+    algo = SimpleNamespace(
+        is_eagle3=lambda: False,
+        is_some=lambda: True,
+        is_ngram=lambda: False,
+        need_topk=lambda: False,
+    )
+    fm = FutureMap(
+        device="cpu",
+        spec_algo=algo,
+        req_to_token_pool=SimpleNamespace(req_to_token=torch.zeros(8, 16)),
+        needs_cpu_seq_lens=False,
+    )
+    fm.output_tokens_buf.zero_()
+    fm.new_seq_lens_buf.zero_()
+    indices = torch.tensor([2, 5])
+    seq_lens = torch.tensor([101, 203])
+    draft = HostPaddedBlockDraftInput(
+        bonus_tokens=torch.tensor([11, 12]), new_seq_lens=seq_lens
+    )
+    draft.future_indices = indices
+    # The verify window was planned from the committed host lengths.
+    draft.tpu_host_seq_lens_is_committed = True
+    payload = RelayPayload.from_draft_input(draft)
+    # host_pad_bs: a HOST_PADDED TpuSpecWorker batch (uses_host_batch).
+    batch = SimpleNamespace(spec_info=draft, host_pad_bs=lambda bs: bs)
+    return fm, batch, indices, payload, seq_lens
+
+
+@contextmanager
+def host_relay(enabled=True, dp_attention=False):
+    # The fallback store asks the spec config whether hidden states are relayed.
+    with (
+        patch.object(overlap_utils_tpu, "_DEFER_RELAY_STORES", enabled),
+        patch.object(experimental, "_host_batch_padder", lambda bs: bs),
+        patch.object(
+            overlap_utils_tpu, "is_experimental_spec_worker", lambda algo: True
+        ),
+        patch.object(overlap_utils_tpu, "is_experimental_chain", lambda algo: False),
+        patch(
+            "sglang.srt.layers.dp_attention.is_dp_attention_enabled",
+            return_value=dp_attention,
+        ),
+        patch(
+            "sglang.srt.speculative.spec_utils.spec_need_hidden_states",
+            return_value=False,
+        ),
+    ):
+        yield
+
+
+class TestHostRelayHandoff(CustomTestCase):
+    def test_unchanged_batch_skips_both_stores_and_both_gathers(self):
+        fm, batch, indices, payload, seq_lens = make_host_case()
+        with (
+            host_relay(),
+            patch.object(fm, "_store", side_effect=AssertionError("store")),
+        ):
+            self.assertTrue(stash(fm, indices, payload, seq_lens))
+            self.assertTrue(resolve_device_accept_seq_lens_tpu(fm, batch))
+        self.assertIs(batch.seq_lens, seq_lens)
+        self.assertIs(batch.spec_info.bonus_tokens, payload.bonus_tokens)
+        self.assertIsNone(fm.tpu_direct_handoff)
+        # _resolve_spec_extras skips its gather exactly once.
+        self.assertTrue(device_accept_resolved_tpu(fm, batch))
+        self.assertFalse(device_accept_resolved_tpu(fm, batch))
+
+    def test_changed_batch_flushes_both_rows_before_the_gather(self):
+        for change in ("filter", "generation", "uncommitted", "core_batch"):
+            with self.subTest(change=change):
+                fm, batch, indices, payload, seq_lens = make_host_case()
+                with host_relay():
+                    self.assertTrue(stash(fm, indices, payload, seq_lens))
+                    if change == "filter":
+                        batch.spec_info.future_indices = indices[:1]
+                    elif change == "generation":
+                        batch.spec_info.bonus_tokens = payload.bonus_tokens.clone()
+                    elif change == "uncommitted":
+                        # The host mirror must be read back from the stored relay.
+                        batch.spec_info.tpu_host_seq_lens_is_committed = False
+                    else:
+                        batch.host_pad_bs = None
+                    with tpu_future_map():
+                        self.assertFalse(resolve_direct_handoff_tpu(fm, batch))
+                torch.testing.assert_close(fm.new_seq_lens_buf[indices], seq_lens)
+                torch.testing.assert_close(
+                    fm.output_tokens_buf[indices], payload.bonus_tokens
+                )
+                self.assertIsNone(fm.tpu_direct_handoff)
+                with tpu_future_map():
+                    self.assertFalse(device_accept_resolved_tpu(fm, batch))
+
+    def test_next_publish_flushes_an_unconsumed_generation(self):
+        fm, batch, indices, payload, seq_lens = make_host_case()
+        with host_relay():
+            self.assertTrue(stash(fm, indices, payload, seq_lens))
+            other = torch.tensor([3, 4])
+            with tpu_future_map():
+                fm.publish(other, torch.tensor([7, 8]))
+            torch.testing.assert_close(fm.new_seq_lens_buf[indices], seq_lens)
+            torch.testing.assert_close(
+                fm.output_tokens_buf[indices], payload.bonus_tokens
+            )
+            # The new publish is pending, not stored.
+            self.assertEqual(fm.new_seq_lens_buf[other].tolist(), [0, 0])
+            self.assertFalse(fm.tpu_published_seq_lens.stored)
+            # A resolve with no stash paired to it stores it before any gather.
+            self.assertFalse(resolve_direct_handoff_tpu(fm, batch))
+            self.assertEqual(fm.new_seq_lens_buf[other].tolist(), [7, 8])
+            self.assertTrue(fm.tpu_published_seq_lens.stored)
+
+    def test_non_relay_stash_stores_the_deferred_publish(self):
+        fm, batch, indices, payload, seq_lens = make_host_case()
+        with host_relay():
+            # Beam tail slices the stash indices after publish.
+            self.assertFalse(
+                stash(fm, indices[:], payload, seq_lens, published=indices)
+            )
+        torch.testing.assert_close(fm.new_seq_lens_buf[indices], seq_lens)
+        torch.testing.assert_close(fm.output_tokens_buf[indices], payload.bonus_tokens)
+
+    def test_only_rows_a_gather_would_return_as_is_are_deferred(self):
+        # A seed's host lengths or int32 tokens are not what the relay hands back.
+        for field in ("seq_lens", "bonus_tokens"):
+            with self.subTest(field=field):
+                fm, batch, indices, payload, seq_lens = make_host_case()
+                if field == "seq_lens":
+                    seq_lens = seq_lens.to(torch.int32)
+                else:
+                    payload.bonus_tokens = payload.bonus_tokens.to(torch.int32)
+                with host_relay():
+                    self.assertFalse(stash(fm, indices, payload, seq_lens))
+                self.assertEqual(fm.new_seq_lens_buf[indices].tolist(), [101, 203])
+                self.assertEqual(fm.output_tokens_buf[indices].tolist(), [11, 12])
+
+    def test_publish_stores_without_the_switch_or_a_block_worker(self):
+        for case in ("switch_off", "dp_attention", "no_worker", "chain"):
+            with self.subTest(case=case):
+                fm, batch, indices, payload, seq_lens = make_host_case()
+                with ExitStack() as stack:
+                    stack.enter_context(
+                        host_relay(
+                            enabled=case != "switch_off",
+                            dp_attention=case == "dp_attention",
+                        )
+                    )
+                    if case == "no_worker":
+                        stack.enter_context(
+                            patch.object(experimental, "_host_batch_padder", None)
+                        )
+                    if case == "chain":
+                        stack.enter_context(
+                            patch.object(
+                                overlap_utils_tpu,
+                                "is_experimental_spec_worker",
+                                lambda algo: False,
+                            )
+                        )
+                    self.assertFalse(stash(fm, indices, payload, seq_lens))
+                torch.testing.assert_close(fm.new_seq_lens_buf[indices], seq_lens)
+                torch.testing.assert_close(
+                    fm.output_tokens_buf[indices], payload.bonus_tokens
+                )
+                self.assertIsNone(fm.tpu_published_seq_lens)
 
 
 if __name__ == "__main__":
