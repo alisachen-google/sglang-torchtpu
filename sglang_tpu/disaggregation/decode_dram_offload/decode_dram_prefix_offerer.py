@@ -87,10 +87,9 @@ class DecodeDramPrefixOfferer:
         """
         if len(self.offers) == len(self._released):
             return
-        owned = {dr.req.bootstrap_room for dr in self._queue.queue}
-        owned.update(
-            entry[0].req.bootstrap_room for entry in self._queue._deferred_releases
-        )
+        # Both are request lists: iterating one yields its requests.
+        owned = {req.bootstrap_room for req in self._queue.queue}
+        owned.update(req.bootstrap_room for req in self._queue._deferred_releases)
         for room in self.offers:
             if room not in owned and room not in self._released:
                 # Close before the tree pin goes: a late PULL on the listener

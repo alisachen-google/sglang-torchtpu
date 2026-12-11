@@ -14,14 +14,19 @@ from unittest.mock import MagicMock, create_autospec, patch
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    ListKind,
+    move,
+)
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 from sglang.srt.mem_cache.hicache_storage import PoolName, SidecarPoolSpec
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+
 from sglang_tpu.disaggregation.decode_dram_offload import (
     decode_dram_victim_receiver,
     dram_offload_hooks,
@@ -748,8 +753,17 @@ class TestHostOfferLeavesWithItsRequest(CustomTestCase):
     or every offered victim stays unevictable and the flush never runs."""
 
     def _queue_with_offer(self):
-        decode_req = SimpleNamespace(req=SimpleNamespace(bootstrap_room=ROOM))
-        queue = MagicMock(queue=[decode_req], _deferred_releases=[])
+        # The real list types: iterating one yields requests, not its wrappers.
+        decode_req = SimpleNamespace(
+            req=SimpleNamespace(bootstrap_room=ROOM, rid="r", owner_list=None)
+        )
+        queue = MagicMock(
+            queue=IndexedReqList(ListKind.PD_RECEIVING, req_of=lambda x: x.req),
+            _deferred_releases=IndexedReqList(
+                ListKind.PD_RELEASING, req_of=lambda x: x[0].req
+            ),
+        )
+        move([decode_req], queue.queue)
         manager = self.manager = MagicMock()
         manager.host_prefix_pending.return_value = False
         ctx = DramOffloadWorkerContext(
@@ -768,15 +782,15 @@ class TestHostOfferLeavesWithItsRequest(CustomTestCase):
         source.close_departed_offers()
         self.assertEqual(source._released, set())
         # Held for a deferred release: still owned by the queue.
-        queue.queue.clear()
-        queue._deferred_releases.append((decode_req, 0.0, 0.0, 0, 0))
+        move([(decode_req, 0.0, 0.0, 0, 0)], queue._deferred_releases)
+        self.assertEqual(len(queue.queue), 0)
         source.close_departed_offers()
         self.assertEqual(source._released, set())
         self.assertTrue(source.offers)
 
     def test_offer_is_released_once_the_request_left_and_the_read_settled(self):
-        queue, source, _ = self._queue_with_offer()
-        queue.queue.clear()
+        queue, source, decode_req = self._queue_with_offer()
+        queue.queue._leave([decode_req.req])
         self.manager.host_prefix_pending.return_value = True
         source.close_departed_offers()
         self.assertEqual(source._released, {ROOM})
@@ -789,11 +803,11 @@ class TestHostOfferLeavesWithItsRequest(CustomTestCase):
         self.assertFalse(source.offers)
 
     def test_cache_reset_refuses_while_an_offer_is_pinned(self):
-        queue, source, _ = self._queue_with_offer()
+        queue, source, decode_req = self._queue_with_offer()
         # A reset while the request is queued must refuse, not drop a pin.
         with self.assertRaisesRegex(RuntimeError, "not idle"):
             source.release_all()
-        queue.queue.clear()
+        queue.queue._leave([decode_req.req])
         source.settle_offers()
         source.release_all()
         self.assertFalse(source.offers)
@@ -1372,9 +1386,7 @@ class TestDraftWindowTravelsWithTheWindow(CustomTestCase):
         self.assertEqual(pull.prefix_swa_blocks, decode_pages)
         self._prefill_step(prefill, [req])
         plan = prefill.recall._plans[ROOM]
-        self.assertEqual(
-            plan.read_ids, [f"{ROOM}#px", f"{ROOM}#pxs", f"{ROOM}#pxd"]
-        )
+        self.assertEqual(plan.read_ids, [f"{ROOM}#px", f"{ROOM}#pxs", f"{ROOM}#pxd"])
         # The decode registered the sidecar pages of the offered window, and
         # the prefill reads them into the sidecar pages of its landing window.
         landing_pages = radix_host_ops.host_page_ids(p.swa_host, plan.swa_indices)
