@@ -803,7 +803,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
         for maps, slot_maps in ((1, [full]), (2, [full, swa])):
             with self.subTest(maps=maps):
                 window = torch.cat([*slot_maps, committed[:, None]], dim=1)
-                rows, inputs = select_block_step(
+                step = select_block_step(
                     window,
                     maps,
                     seq_lens,
@@ -812,6 +812,18 @@ class TestExperimentalSpecHooks(CustomTestCase):
                     live,
                     99,
                     width,
+                )
+                rows, inputs = step.rows, step.draft_inputs
+                # The RPA backend's TARGET_VERIFY lengths: the forward's seq_lens + width.
+                self.assertTrue(
+                    torch.equal(
+                        step.draft_kv_lens, (inputs.seq_lens + width).to(torch.int32)
+                    )
+                )
+                self.assertTrue(
+                    torch.equal(
+                        step.verify_kv_lens, (seq_lens + num_rows).to(torch.int32)
+                    )
                 )
                 self.assertEqual(len(rows), maps)
                 for got, slots in zip(rows, slot_maps):
@@ -854,8 +866,14 @@ class TestExperimentalSpecHooks(CustomTestCase):
             temperatures=None,
             top_ks=None,
         )
-        target, swa, inputs, legacy = [object() for _ in range(4)]
-        fused = MagicMock(return_value=((target, swa), inputs))
+        target, swa, legacy = [object() for _ in range(3)]
+        step = spec_types.BlockStep(
+            rows=(target, swa),
+            draft_inputs=object(),
+            draft_kv_lens=object(),
+            verify_kv_lens=object(),
+        )
+        fused = MagicMock(return_value=step)
         packed = SimpleNamespace(window=object(), window_maps=2)
         with patch.object(block_spec_worker, "select_block_step", fused):
             rows = worker.select_step_rows(bucket, packed)
@@ -871,10 +889,14 @@ class TestExperimentalSpecHooks(CustomTestCase):
             3,
         )
         worker.draft(None, bucket, rows, packed)
-        self.assertIs(seen["inputs"], inputs)
-        # Rows select_step_rows did not hand out never take its inputs.
+        self.assertIs(seen["fused"], step)
+        self.assertIs(worker.take_verify_kv_lens(rows), step.verify_kv_lens)
+        # Rows select_step_rows did not hand out never take its outputs.
         worker.draft(None, bucket, object(), packed)
-        self.assertIsNone(seen["inputs"])
+        self.assertIsNone(seen["fused"])
+        self.assertIsNone(worker.take_verify_kv_lens(object()))
+        with patch.object(block_spec_worker, "_DERIVE_VERIFY_KV_LENS", True):
+            self.assertIsNone(worker.take_verify_kv_lens(rows))
 
         unpacked = SimpleNamespace(
             window=None, verify_cache_candidates="cand", committed_lens="base"
@@ -890,7 +912,161 @@ class TestExperimentalSpecHooks(CustomTestCase):
         self.assertIs(rows, legacy)
         select.assert_called_once_with("cand", "base", state.seq_lens, 3)
         worker.draft(None, bucket, rows, unpacked)
-        self.assertIsNone(seen["inputs"])
+        self.assertIsNone(seen["fused"])
+        self.assertIsNone(worker.take_verify_kv_lens(rows))
+
+    def test_block_draft_hands_its_forward_the_fused_kv_lens(self):
+        """The draft forward takes select_block_step's inputs and kv lengths;
+        without them it builds its inputs and the backend derives the lengths."""
+        import contextlib
+
+        from sglang_tpu.attention_pallas_rpa_base import BaseTpuPallasRpaAttnBackend
+        from sglang_tpu.experimental.speculative import block_spec_worker
+
+        backend = object.__new__(BaseTpuPallasRpaAttnBackend)
+        worker = object.__new__(TpuBlockSpecWorker)
+        worker._draft_block_width = 3
+        worker._mask_token_id = 99
+        worker._draft_runner = SimpleNamespace(attn_backend=backend)
+        worker._block_draft_worker = SimpleNamespace(
+            draft_context=contextlib.nullcontext, kv_ring_floors=None
+        )
+        worker._spec_algorithm = None
+        worker._draft_block_spec_info = None
+        step = spec_types.BlockStep(
+            rows=(object(),),
+            draft_inputs=object(),
+            draft_kv_lens=torch.tensor([5, 0], dtype=torch.int32),
+            verify_kv_lens=torch.tensor([6, 0], dtype=torch.int32),
+        )
+        seen = []
+
+        def forward_draft_rows(**kwargs):
+            seen.append((kwargs["inputs"], backend._next_verify_kv_lens))
+            backend._next_verify_kv_lens = None
+            return SimpleNamespace(
+                hidden_states=torch.zeros(6, 1),
+                next_draft_tokens=torch.zeros(2, 2),
+                next_draft_lattice=None,
+            )
+
+        state = SimpleNamespace(
+            seq_lens=torch.zeros(2),
+            req_pool_indices=torch.zeros(2),
+            bonus_tokens=torch.zeros(2),
+        )
+        built = object()
+        build = MagicMock(return_value=built)
+        with (
+            patch.object(block_spec_worker, "forward_draft_rows", forward_draft_rows),
+            patch.object(block_spec_worker, "build_draft_block_inputs", build),
+        ):
+            for fused in (step, None):
+                worker._forward_draft_block(
+                    state=state,
+                    live_mask=None,
+                    rows=None,
+                    verify_input=None,
+                    fused=fused,
+                )
+            with patch.object(block_spec_worker, "_DERIVE_VERIFY_KV_LENS", True):
+                worker._forward_draft_block(
+                    state=state,
+                    live_mask=None,
+                    rows=None,
+                    verify_input=None,
+                    fused=step,
+                )
+        self.assertEqual(
+            seen,
+            [
+                (step.draft_inputs, (3, step.draft_kv_lens)),
+                (built, None),
+                (step.draft_inputs, None),
+            ],
+        )
+        build.assert_called_once()
+
+    def test_rpa_backend_uses_handed_verify_kv_lens_once(self):
+        from sglang_tpu.attention_pallas_rpa_base import BaseTpuPallasRpaAttnBackend
+
+        backend = object.__new__(BaseTpuPallasRpaAttnBackend)
+        batch = SimpleNamespace(seq_lens=torch.tensor([10, 0]))
+        handed = torch.tensor([7, 7], dtype=torch.int32)
+        backend.set_next_verify_kv_lens(4, handed)
+        with self.assertRaises(RuntimeError):
+            backend.set_next_verify_kv_lens(4, handed)
+        self.assertIs(backend._target_verify_kv_lens(batch, 4), handed)
+        # Nothing handed: derived from seq_lens, as for every other caller.
+        derived = backend._target_verify_kv_lens(batch, 4)
+        self.assertEqual(derived.dtype, torch.int32)
+        self.assertEqual(derived.tolist(), [14, 4])
+        # Lengths built for another width or bucket are dropped, not used.
+        for width, lens in ((3, handed), (4, handed[:1])):
+            backend.set_next_verify_kv_lens(width, lens)
+            self.assertEqual(
+                backend._target_verify_kv_lens(batch, 4).tolist(), [14, 4]
+            )
+            self.assertIsNone(backend._next_verify_kv_lens)
+        with self.assertRaises(TypeError):
+            backend.set_next_verify_kv_lens(4, handed.to(torch.int64))
+        # A forward that never reads them (not TARGET_VERIFY) still drops them.
+        backend.token_to_kv_pool = SimpleNamespace(
+            tpu_commit_pending_loads=lambda: None
+        )
+        backend._build_forward_metadata = lambda forward_batch: "metadata"
+        backend.set_next_verify_kv_lens(4, handed)
+        backend.init_forward_metadata(batch)
+        self.assertEqual(backend.forward_metadata, "metadata")
+        self.assertIsNone(backend._next_verify_kv_lens)
+
+    def test_verify_hands_the_target_backend_the_step_kv_lens(self):
+        from sglang_tpu.attention_pallas_rpa_base import BaseTpuPallasRpaAttnBackend
+
+        backend = object.__new__(BaseTpuPallasRpaAttnBackend)
+        kv_lens = torch.tensor([6, 0], dtype=torch.int32)
+        seen = []
+        worker = object.__new__(TpuBlockSpecWorker)
+        worker.num_verify_rows = 4
+        worker._target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(attn_backend=backend),
+            forward_batch_generation=lambda **kwargs: (
+                seen.append(backend._next_verify_kv_lens)
+                or SimpleNamespace(logits_output="out")
+            ),
+        )
+        rows = object()
+        for mode, handed, want in (
+            (ForwardMode.TARGET_VERIFY, kv_lens, (4, kv_lens)),
+            (ForwardMode.TARGET_VERIFY, None, None),
+            (ForwardMode.IDLE, kv_lens, None),
+        ):
+            with self.subTest(mode=mode, handed=handed is not None):
+                backend._next_verify_kv_lens = None
+                seen.clear()
+                forward_batch = SimpleNamespace(
+                    spec_info=SimpleNamespace(), forward_mode=mode
+                )
+                with (
+                    patch.object(
+                        worker, "_build_verify_batch", return_value=forward_batch
+                    ),
+                    patch.object(
+                        worker, "take_verify_kv_lens", return_value=handed
+                    ) as take,
+                ):
+                    out = worker._forward_target_verify(
+                        batch=None,
+                        bucket_state=None,
+                        verify_tokens=None,
+                        rows=rows,
+                        verify_input=None,
+                        spec_info=None,
+                        logits_output_mode=None,
+                    )
+                self.assertEqual(out, "out")
+                take.assert_called_once_with(rows)
+                self.assertEqual(seen, [want])
 
     def test_block_step_window_maps_follow_the_draft_kv_layout(self):
         from sglang_tpu.experimental.speculative import block_spec_worker

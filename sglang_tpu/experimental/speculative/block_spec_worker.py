@@ -44,6 +44,7 @@ from sglang_tpu.compilation.recompilation_checker import (
 )
 from sglang_tpu.experimental.speculative.base_spec_worker import (
     TpuSpecWorker,
+    hand_verify_kv_lens,
 )
 from sglang_tpu.experimental.speculative.block_draft_worker import (
     DraftLattice,
@@ -67,9 +68,9 @@ from sglang_tpu.experimental.speculative.spec_ops import (
 )
 from sglang_tpu.experimental.speculative.spec_types import (
     AcceptResult,
+    BlockStep,
     BucketState,
     CommitResult,
-    DraftBlockInputs,
     DraftResult,
     SpecState,
     TpuSpecVerifyInput,
@@ -86,6 +87,9 @@ from sglang_tpu.sampler import distributed_top_k_candidate_width_for_model
 # and row ops (select_verify_rows, build_draft_block_inputs) instead of one packed
 # window and select_block_step. Read once; warmup compiles only the chosen path.
 _LEGACY_STEP_ROWS = os.environ.get("SGLANG_TPU_SPEC_LEGACY_STEP_ROWS") == "1"
+# SGLANG_TPU_SPEC_DERIVE_VERIFY_KV_LENS=1: leave the RPA backend to derive the draft
+# and verify forwards' kv lengths instead of handing it select_block_step's. Read once.
+_DERIVE_VERIFY_KV_LENS = os.environ.get("SGLANG_TPU_SPEC_DERIVE_VERIFY_KV_LENS") == "1"
 
 _DRAFT_WORKER_CLS: dict[SpeculativeAlgorithm, type[TpuBlockDraftWorker]] = {
     SpeculativeAlgorithm.DFLASH: TpuDflashDraftWorker,
@@ -105,10 +109,9 @@ def committed_verify_ids(
 
 
 class TpuBlockSpecWorker(TpuSpecWorker):
-    # select_step_rows' fused outputs for the step in flight: (target rows, draft
-    # block inputs, SWA rows). draft and commit take them by the identity of the
-    # rows they are handed.
-    _step_fused: tuple[VerifyRows, DraftBlockInputs, VerifyRows | None] | None = None
+    # select_step_rows' fused outputs for the step in flight. draft, verify and
+    # commit take them by the identity of the target rows they are handed.
+    _step_fused: BlockStep | None = None
     _step_window_maps: int | None = None
 
     def __init__(
@@ -188,7 +191,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             return super().select_step_rows(bucket, verify_input)
         state = bucket.state
         maps = verify_input.window_maps
-        rows, inputs = select_block_step(
+        step = select_block_step(
             window,
             maps,
             state.seq_lens,
@@ -198,8 +201,19 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             self._mask_token_id,
             self._draft_block_width,
         )
-        self._step_fused = (rows[0], inputs, rows[1] if maps == 2 else None)
-        return rows[0]
+        self._step_fused = step
+        return step.rows[0]
+
+    def _fused_step_of(self, rows: VerifyRows) -> BlockStep | None:
+        """select_step_rows' outputs when rows are the target rows it returned."""
+        fused = self._step_fused
+        return fused if fused is not None and fused.rows[0] is rows else None
+
+    def take_verify_kv_lens(self, rows: VerifyRows) -> torch.Tensor | None:
+        fused = self._fused_step_of(rows)
+        if fused is None or _DERIVE_VERIFY_KV_LENS:
+            return None
+        return fused.verify_kv_lens
 
     def _build_hicache_draft_plan(self) -> HiCacheDraftPlan:
         # The ring holds no prefix and spans no target locs: nothing to back up.
@@ -237,14 +251,13 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         del batch
         state = bucket.state
         bs = state.seq_lens.shape[0]
-        fused = self._step_fused
         block_hidden, graph_draft_tokens, draft_lattice = self._forward_draft_block(
             state=state,
             live_mask=bucket.live_mask,
             rows=self._draft_kv_rows(rows, verify_input, state.seq_lens),
             verify_input=verify_input,
-            # select_step_rows built them from these very rows (no draft KV ring).
-            inputs=fused[1] if fused is not None and fused[0] is rows else None,
+            # select_step_rows built the inputs from these very rows (no draft KV ring).
+            fused=self._fused_step_of(rows),
         )
         # No confidence budget yet: every bucket verifies all gamma drafts.
         num_verify_drafts = self._all_drafts[bs]
@@ -320,11 +333,12 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         if verify_input.window is not None:
             # A hybrid-SWA draft writes the SWA slots of the same window (map 1),
             # which select_step_rows selected with these target rows.
-            fused, self._step_fused = self._step_fused, None
+            fused = self._fused_step_of(rows)
+            self._step_fused = None
             if verify_input.window_maps == 2:
-                if fused is None or fused[0] is not rows or fused[2] is None:
+                if fused is None or len(fused.rows) != 2:
                     raise RuntimeError("commit needs select_step_rows' SWA rows")
-                rows = fused[2]
+                rows = fused.rows[1]
         else:
             swa_candidates = self._draft_swa_candidates(verify_input)
             if swa_candidates is not None:
@@ -622,15 +636,16 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         live_mask: torch.Tensor,
         rows: VerifyRows,
         verify_input: TpuSpecVerifyInput,
-        inputs: DraftBlockInputs | None = None,
+        fused: BlockStep | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, DraftLattice | None]:
         """The block's flat [pbs * width, H] draft hidden, greedy [pbs, gamma] drafts and lattice.
 
-        inputs: the block's draft inputs when select_step_rows already built them.
+        fused: select_step_rows' outputs when it already built this block's
+        draft inputs and the draft forward's RPA kv lengths.
         """
         padded_bs = state.seq_lens.shape[0]
         width = self._draft_block_width
-        if inputs is None:
+        if fused is None:
             inputs = build_draft_block_inputs(
                 state.bonus_tokens,
                 rows,
@@ -639,6 +654,12 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 self._mask_token_id,
                 width,
             )
+        else:
+            inputs = fused.draft_inputs
+            if not _DERIVE_VERIFY_KV_LENS:
+                hand_verify_kv_lens(
+                    self._draft_runner.attn_backend, width, fused.draft_kv_lens
+                )
         # Writes the block's draft KV into the same slots target verify uses next.
         with self._block_draft_worker.draft_context():
             logits_output = forward_draft_rows(

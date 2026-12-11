@@ -882,13 +882,57 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             lens, self._dcp, self._dcp_rank, interleave_size=self.page_size
         )
 
+    # (width, int32 [bs] seq_lens + width) a spec worker's compiled program built
+    # for the next TARGET_VERIFY forward; spares two eager launches.
+    _next_verify_kv_lens: tuple[int, torch.Tensor] | None = None
+
+    def set_next_verify_kv_lens(self, width: int, kv_lens: torch.Tensor) -> None:
+        """Hand the next forward's metadata its int32 TARGET_VERIFY kv lengths
+        (seq_lens + width), built by a spec worker's compiled program.
+
+        Only the next init_forward_metadata may use them: it drops them whether or
+        not it was the TARGET_VERIFY forward they were built for.
+        """
+        if self._next_verify_kv_lens is not None:
+            raise RuntimeError("The previous TARGET_VERIFY kv lengths were never used.")
+        if kv_lens.dtype != torch.int32:
+            raise TypeError(
+                f"TARGET_VERIFY kv lengths must be int32, got {kv_lens.dtype}"
+            )
+        self._next_verify_kv_lens = (width, kv_lens)
+
+    def _target_verify_kv_lens(
+        self, forward_batch: ForwardBatch, verify_width: int
+    ) -> torch.Tensor:
+        """int32 kv lengths of a TARGET_VERIFY forward: the handed ones when they
+        fit this forward, else derived from seq_lens (two eager launches)."""
+        handed = self._next_verify_kv_lens
+        if handed is not None:
+            self._next_verify_kv_lens = None
+            width, kv_lens = handed
+            if width == verify_width and kv_lens.shape == forward_batch.seq_lens.shape:
+                return kv_lens
+            logger.warning(
+                "Handed TARGET_VERIFY kv lengths (width %d, shape %s) do not match "
+                "the forward (width %d, shape %s); deriving them.",
+                width,
+                tuple(kv_lens.shape),
+                verify_width,
+                tuple(forward_batch.seq_lens.shape),
+            )
+        return (forward_batch.seq_lens + verify_width).to(torch.int32)
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         # Land deferred HiCache reload commits into the KV buffers before any
         # layer reads KV; this hook runs per forward in eager AND compiled.
         # Use the backend's cached pool: upstream moved token_to_kv_pool off
         # ForwardBatch onto the attn backend (see self.token_to_kv_pool above).
         self.token_to_kv_pool.tpu_commit_pending_loads()
-        self.forward_metadata = self._build_forward_metadata(forward_batch)
+        try:
+            self.forward_metadata = self._build_forward_metadata(forward_batch)
+        finally:
+            # Handed kv lengths (set_next_verify_kv_lens) never outlive one forward.
+            self._next_verify_kv_lens = None
 
     def _build_forward_metadata(
         self, forward_batch: ForwardBatch
@@ -1072,7 +1116,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             assert forward_batch.spec_info is not None
             verify_width = forward_batch.spec_info.num_tokens_per_req
             kv_len_bump = verify_width
-            seq_lens = (forward_batch.seq_lens + verify_width).to(torch.int32)
+            seq_lens = self._target_verify_kv_lens(forward_batch, verify_width)
             extend_seq_lens = torch.full(
                 (bs,), verify_width, dtype=torch.int32, device=device
             )
@@ -1256,7 +1300,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             assert forward_batch.spec_info is not None
             verify_width = forward_batch.spec_info.num_tokens_per_req
             kv_len_bump = verify_width
-            kv_lens = (forward_batch.seq_lens + verify_width).to(torch.int32)
+            kv_lens = self._target_verify_kv_lens(forward_batch, verify_width)
             query_width = verify_width
         elif self._is_extend_including_draft(forward_batch.forward_mode):
             # EXTEND and DRAFT_EXTEND use current lengths.
