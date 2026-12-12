@@ -309,6 +309,11 @@ def _is_log_rank() -> bool:
     return _LOG_RANK
 
 
+def logs_on_this_rank() -> bool:
+    """Whether the diag is on and this rank prints its once-per-engine lines."""
+    return _enabled() and _is_log_rank()
+
+
 _STATS = _Stats()
 _LB = _LoadBackParts()
 _LB_SHARED_INSTALLED = False
