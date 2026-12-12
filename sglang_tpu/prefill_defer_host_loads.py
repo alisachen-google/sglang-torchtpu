@@ -318,6 +318,22 @@ class _Stats:
         # ack), and committed prefixes whose request left the queue.
         self.early_released = 0
         self.early_left_cached = 0
+        # Batches by what their allocations (host loads and the extend) did:
+        # evicted for room, and of those waited for a device-to-host copy; the
+        # rest were served from free room.
+        self.room_batches = 0
+        self.room_evicted = 0
+        self.room_waited = 0
+        # The allocation reserve as each batch found it, before its own extend
+        # allocation: tokens available in the Full and the window pool, summed
+        # and the lowest; the targets as of the last batch.
+        self.reserve_samples = 0
+        self.reserve_full_sum = 0
+        self.reserve_window_sum = 0
+        self.reserve_full_min: Optional[int] = None
+        self.reserve_window_min: Optional[int] = None
+        self.reserve_full_target = 0
+        self.reserve_window_target = 0
         self.since = time.monotonic()
 
 
@@ -391,6 +407,10 @@ class HostLoadDeferral:
         self._room_ready = False
         # Whether that room test asked the window for the load's room.
         self._room_asked = False
+        # Whether the last pass formed a batch whose evictions are not counted yet.
+        self._batch_formed = False
+        # The copy-ahead counters as of the last log line.
+        self._seen_reserve = (0, 0, 0, 0, 0, 0)
 
     # ----- the formation pass ---------------------------------------------------
 
@@ -404,6 +424,14 @@ class HostLoadDeferral:
         pin either."""
         self._pass_deferred.clear()
         self._last_deferred = None
+        # The evictions since the last pass began are those of the batch it
+        # formed: its host loads (before ``end_pass``) and its extend (after).
+        evictions, waited = self._copy_ahead.take_eviction_marks()
+        if self._batch_formed:
+            self._batch_formed = False
+            self.stats.room_batches += 1
+            self.stats.room_evicted += evictions > 0
+            self.stats.room_waited += waited > 0
         # Kept until a pass reaches ``end_pass``: a pass that returns before the
         # admission loop does not use it up.
         # Write_back only: a policy changed while the engine runs (a storage
@@ -778,6 +806,9 @@ class HostLoadDeferral:
             stats.batches_while_pending += 1
             for entry in self._pending.values():
                 entry.batches += 1
+        # Its evictions, those of its extend included, are counted when the
+        # next pass begins.
+        self._batch_formed = formed
         if self.defer_extends:
             if formed:
                 self._note_batch(can_run_list)
@@ -786,13 +817,33 @@ class HostLoadDeferral:
 
     def _note_batch(self, can_run_list: list) -> None:
         """A batch was formed: its new tokens size the copy-ahead window's
-        allocation reserve."""
+        allocation reserve, and the reserve is read as the batch finds it."""
+        copy_ahead = self._copy_ahead
         page_size = self._cache.page_size
         # What the batch's own allocation makes room for: a page per request on
         # top of its tokens (``_ask_extend_room`` counts the same).
-        self._copy_ahead.note_batch(
+        copy_ahead.note_batch(
             sum(req.extend_end - req.prefix_len + page_size for req in can_run_list)
         )
+        stats = self.stats
+        full_target, full_free, window_target, window_free = copy_ahead.reserve_levels()
+        stats.reserve_full_target = full_target
+        stats.reserve_window_target = window_target
+        stats.reserve_samples += 1
+        stats.reserve_full_sum += full_free
+        stats.reserve_window_sum += window_free
+        if full_target > 0:
+            stats.reserve_full_min = (
+                full_free
+                if stats.reserve_full_min is None
+                else min(stats.reserve_full_min, full_free)
+            )
+        if window_target > 0:
+            stats.reserve_window_min = (
+                window_free
+                if stats.reserve_window_min is None
+                else min(stats.reserve_window_min, window_free)
+            )
 
     def _forget_departed(self, waiting_queue: Iterable[Req]) -> None:
         """Drop, and unpin, the passed-over requests no longer in the queue."""
@@ -996,6 +1047,25 @@ class HostLoadDeferral:
             return
         from sglang_tpu import cache_wait_diag
 
+        copy_ahead = self._copy_ahead
+        reserve = (
+            copy_ahead.num_free_ahead_tokens,
+            copy_ahead.num_reserve_window_tokens,
+            copy_ahead.num_reserve_copies,
+            copy_ahead.num_reserve_stuck,
+            copy_ahead.num_waits_blocked,
+            copy_ahead.num_waits_behind_forward,
+        )
+        (
+            freed_full,
+            freed_window,
+            reserve_copies,
+            reserve_stuck,
+            waits_blocked,
+            waits_behind_forward,
+        ) = (now_ - seen for now_, seen in zip(reserve, self._seen_reserve))
+        self._seen_reserve = reserve
+        samples = max(stats.reserve_samples, 1)
         if cache_wait_diag.logs_on_this_rank():
             logger.info(
                 "Prefill defer diag over %.0fs: passes %d, batches %d; requests "
@@ -1020,7 +1090,13 @@ class HostLoadDeferral:
                 "released without admission %d (and left in the cache %d), "
                 "copies waited for %d, passes-over with the copy in flight %d, "
                 "not issued: targets not free %d, not a load it issues %d, in "
-                "flight now %d; pending now %d",
+                "flight now %d; room: batches %d, served from free room %d, "
+                "evicted for room %d, of those waited for a copy %d; ack waits "
+                "that blocked %d, of those behind a running forward %d; reserve "
+                "of %d batches: target full %d / window %d tokens, free at batch "
+                "time mean full %d / window %d, lowest full %d / window %d, freed "
+                "ahead full %d / window %d tokens, copies issued ahead %d, "
+                "window reserve dropped %d; pending now %d",
                 span,
                 stats.passes,
                 stats.batches,
@@ -1070,6 +1146,23 @@ class HostLoadDeferral:
                 stats.early_no_room,
                 stats.early_declined,
                 self.num_early_in_flight,
+                stats.room_batches,
+                stats.room_batches - stats.room_evicted,
+                stats.room_evicted,
+                stats.room_waited,
+                waits_blocked,
+                waits_behind_forward,
+                copy_ahead.reserve_ahead_batches,
+                stats.reserve_full_target,
+                stats.reserve_window_target,
+                stats.reserve_full_sum // samples,
+                stats.reserve_window_sum // samples,
+                -1 if stats.reserve_full_min is None else stats.reserve_full_min,
+                -1 if stats.reserve_window_min is None else stats.reserve_window_min,
+                freed_full,
+                freed_window,
+                reserve_copies,
+                reserve_stuck,
                 len(self._pending),
             )
         stats.reset()

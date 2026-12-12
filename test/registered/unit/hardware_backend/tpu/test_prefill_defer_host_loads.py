@@ -2049,7 +2049,8 @@ class TestAttach(CustomTestCase):
 
 
 class TestAllocationReserveAccounting(CustomTestCase):
-    """What the deferral tells the copy-ahead window's allocation reserve."""
+    """What the deferral tells the copy-ahead window's allocation reserve, and
+    what its diag line says of each batch's room."""
 
     def setUp(self):
         _install_copy_ahead(self)
@@ -2099,6 +2100,55 @@ class TestAllocationReserveAccounting(CustomTestCase):
         self.assertEqual(copy_ahead.reserve_target_tokens(FULL), 0)
         copy_ahead.note_eviction({FULL: 4})
         self.assertEqual(copy_ahead.reserve_target_tokens(FULL), 21)
+
+    def test_the_diag_line_says_which_batches_evicted_and_which_waited(self):
+        cache, allocator, controller, nodes, deferral = self._full_device(free=8)
+        copy_ahead = cache._write_back_copy_ahead
+        from sglang_tpu import cache_wait_diag
+
+        # A batch whose allocation evicted and waited for a copy.
+        deferral.begin_pass()
+        deferral.end_pass([_extend_req("a", extend=3)], [])
+        copy_ahead.note_eviction({FULL: 4})
+        copy_ahead._evictions_waited_marked += 1
+        copy_ahead.num_waits_blocked += 1
+        copy_ahead.num_waits_behind_forward += 1
+        # One that evicted without waiting, and one served from free room.
+        deferral.begin_pass()
+        deferral.end_pass([_extend_req("b", extend=3)], [])
+        copy_ahead.note_eviction({FULL: 4})
+        deferral.begin_pass()
+        deferral.end_pass([_extend_req("c", extend=3)], [])
+        # Evictions of a pass that forms no batch belong to no batch.
+        deferral.begin_pass()
+        copy_ahead.note_eviction({FULL: 4})
+        deferral.end_pass([], [])
+        deferral.begin_pass()
+
+        self.assertEqual(
+            (
+                deferral.stats.room_batches,
+                deferral.stats.room_evicted,
+                deferral.stats.room_waited,
+            ),
+            (3, 2, 1),
+        )
+        deferral.stats.since -= 2 * defer_module._STATS_LOG_INTERVAL_S
+        on_rank = patch.object(cache_wait_diag, "logs_on_this_rank", return_value=True)
+        with on_rank, patch.object(defer_module.logger, "info") as info:
+            deferral.end_pass([], [])
+        line = info.call_args.args[0] % info.call_args.args[1:]
+        self.assertIn(
+            "room: batches 3, served from free room 1, evicted for room 2, of "
+            "those waited for a copy 1; ack waits that blocked 1, of those behind "
+            "a running forward 1; reserve of 0 batches: target full 0 / window 0 "
+            "tokens",
+            line,
+        )
+        self.assertIn("window reserve dropped 0; pending now 0", line)
+        # The window restarts: the next line counts from here.
+        self.assertEqual(deferral.stats.room_batches, 0)
+        self.assertEqual(deferral._seen_reserve[4:], (1, 1))
 
 
 def _enable_loads(controller, allocator) -> None:
