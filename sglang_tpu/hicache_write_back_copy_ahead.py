@@ -109,6 +109,36 @@ The walk mirrored is ``_cover_swa``'s; where the eviction's own order differs
 freed early. Skipped when the request exceeds what the component can evict (a
 request of "everything", as the draft sidecar's reclaim makes) and when the walk's
 stop is only observable after each free (``satisfied``).
+
+Allocation reserve (``reserve_ahead_batches``, SGLANG_TPU_HICACHE_RESERVE_AHEAD_BATCHES,
+set for a P/D prefill engine by ``attach_host_load_deferral``; 0 on every other
+engine). Measured on a TP8 prefill under the overlap loop: a victim the batch's own
+eviction has to back up is copied behind the forward in flight (the KV free fence
+issues a device-to-host read only once the forwards formed so far are done, unless
+the victim is out of their reach), so the wait is the rest of that forward and the
+next batch is launched only after it. The copy must therefore be issued a forward
+earlier than the allocation that needs its pages. Once an eviction has been asked
+for tokens of a pool (Full, or the SWA window pool), that pool is kept
+``reserve_ahead_batches`` batches of new tokens free (``note_batch``; the largest of
+the last ``_DEMAND_HISTORY_BATCHES`` batches), at the HiCache poll:
+  * Full: the reserve is one more target of ``free_ahead`` (pages the fence holds
+    count, as for a prefill extend's room: a forward's own allocation takes them).
+  * Window: ``free_window_ahead`` takes the victims of the window (SWA) walk in its
+    order, one at a time, through the walk itself. A victim the walk would free
+    without a copy (its window slice is on host, or stale, or the leaf it collapses
+    is backed up) is freed. A victim the walk would back up first gets its copy
+    issued here instead, unwaited, as a window copy (``_keep_copied``: locked until
+    the ack of every rank); its tokens count as on their way and the walk goes on
+    to the next victim, exactly as an eviction run at that moment would pass a
+    locked node. A later poll finds the copy acknowledged and frees the victim. A
+    victim whose copy cannot be issued stops the walk: its own eviction backs it up.
+Nothing is freed before its copy is acknowledged on every rank, nothing locked is
+offered by either walk, and every input is rank-consistent (tree, allocator counts,
+the batches' sizes, reduced acks). A reserve that runs dry changes nothing: the
+allocation evicts as before, after ``land_issued_reserve_copies`` has finished the
+reserve's copies whose read is already issued (a wait for the copy only, never for
+a forward), so their victims are free to take. Tree cores that order the device walk
+by session keep the Full reserve only.
 """
 
 from __future__ import annotations
@@ -117,6 +147,7 @@ import heapq
 import logging
 import math
 import time
+from collections import deque
 from typing import TYPE_CHECKING, Callable, Optional
 
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -154,6 +185,10 @@ _DEFAULT_CHUNK_TOKENS = 4096
 _SWA_WINDOW_DIVISOR = 4
 # Default independent SWA copy-ahead budget on the unified KV pool.
 _DEFAULT_UNIFIED_SWA_COPY_AHEAD_TOKENS = 131072
+# Batches whose new tokens size the allocation reserve (the largest of them): long
+# enough to span the chunks of one long prompt between two short batches, short
+# enough to follow a change of the batch size within seconds.
+_DEMAND_HISTORY_BATCHES = 16
 
 
 def resolve_copy_ahead_tokens(
@@ -194,6 +229,7 @@ class WriteBackCopyAhead:
         swa_copy_ahead_tokens: Optional[int] = None,
         free_ahead_tokens: int = 0,
         batch_window_backups: bool = False,
+        reserve_ahead_batches: int = 0,
     ) -> None:
         self._cache = cache
         self.copy_ahead_tokens = copy_ahead_tokens
@@ -225,6 +261,32 @@ class WriteBackCopyAhead:
         # Evictions that waited once for copies issued together, and those copies.
         self.num_batched_window_waits = 0
         self.num_batched_window_backups = 0
+        # Allocation reserve: batches of new tokens kept free in a pool an eviction
+        # was asked for; 0: none. Set for a P/D prefill engine when its loop starts.
+        self.reserve_ahead_batches = reserve_ahead_batches
+        # New tokens of the last batches formed (``note_batch``).
+        self._batch_tokens: deque[int] = deque(maxlen=_DEMAND_HISTORY_BATCHES)
+        # Components an eviction was asked for: the pools that have a reserve.
+        self._reserve_components: set[ComponentType] = set()
+        # Pools whose reserve was given up for good (see ``free_window_ahead``).
+        self._reserve_dropped: set[ComponentType] = set()
+        # node id -> window tokens its victim frees, for the window reserve's
+        # copies not yet acknowledged.
+        self._reserve_pending: dict[int, int] = {}
+        # What the reserve walks did: window victims freed and their window
+        # tokens, copies issued; passes that freed victims without making room
+        # in the pool (the reserve of that pool is then dropped).
+        self.num_reserve_window_frees = 0
+        self.num_reserve_window_tokens = 0
+        self.num_reserve_copies = 0
+        self.num_reserve_stuck = 0
+        # Ack waits that found the copy not done, and of those the ones whose
+        # read was not issued yet (the wait is then for the forwards in flight).
+        self.num_waits_blocked = 0
+        self.num_waits_behind_forward = 0
+        # Evictions, and those that waited for a copy, since ``take_eviction_marks``.
+        self._evictions_marked = 0
+        self._evictions_waited_marked = 0
         # Window copies whose ack was finished; the result-wait poll walks again
         # only when this moved, which is the same pass on every rank.
         self.num_acks_finished = 0
@@ -285,6 +347,12 @@ class WriteBackCopyAhead:
             ):
                 kept.append(ack)
                 continue
+            if not ack.finish_event.query():
+                self.num_waits_blocked += 1
+                # A read the KV free fence has not issued yet waits for the
+                # forwards in flight first; any other event is the copy itself.
+                if not getattr(ack.finish_event, "issued", True):
+                    self.num_waits_behind_forward += 1
             ack.finish_event.synchronize()
             for ack_id in ack.node_ids:
                 if ack_id in cache.ongoing_write_through:
@@ -356,7 +424,205 @@ class WriteBackCopyAhead:
 
     def wants_free_ahead(self) -> bool:
         """Whether ``free_ahead`` has a target: the reserve or a room demand."""
-        return self.free_target_tokens() > 0 or self.extend_room_demand_tokens > 0
+        return (
+            self.free_target_tokens() > 0
+            or self.extend_room_demand_tokens > 0
+            or self.reserve_target_tokens(BASE_COMPONENT_TYPE) > 0
+        )
+
+    # ----- allocation reserve -----------------------------------------------------
+
+    def note_batch(self, new_tokens: int) -> None:
+        """A batch was formed whose own allocation takes ``new_tokens`` of each
+        pool. Called on formation passes, which the ranks make together."""
+        if new_tokens > 0:
+            self._batch_tokens.append(int(new_tokens))
+
+    def note_eviction(self, request_by_type: dict[ComponentType, int]) -> None:
+        """An eviction was asked for these tokens: its pools get a reserve."""
+        self._evictions_marked += 1
+        if self.reserve_ahead_batches <= 0:
+            return
+        for component_type, tokens in request_by_type.items():
+            if (
+                tokens > 0
+                and component_type in (BASE_COMPONENT_TYPE, ComponentType.SWA)
+                and component_type not in self._reserve_dropped
+            ):
+                self._reserve_components.add(component_type)
+
+    def take_eviction_marks(self) -> tuple[int, int]:
+        """(evictions, evictions that waited for a copy) since the last call."""
+        marks = (self._evictions_marked, self._evictions_waited_marked)
+        self._evictions_marked = 0
+        self._evictions_waited_marked = 0
+        return marks
+
+    def reserve_target_tokens(self, component_type: ComponentType) -> int:
+        """Tokens of ``component_type``'s pool the allocation reserve keeps free:
+        ``reserve_ahead_batches`` batches of the largest recent batch, once an
+        eviction was asked for that pool; 0 before, and with no reserve."""
+        if (
+            self.reserve_ahead_batches <= 0
+            or component_type not in self._reserve_components
+            or not self._batch_tokens
+        ):
+            return 0
+        return self.reserve_ahead_batches * max(self._batch_tokens)
+
+    def reserve_levels(self) -> tuple[int, int, int, int]:
+        """(Full target, Full tokens available, window target, window tokens
+        available) of the allocation reserve; a pool without a reserve reads 0, 0."""
+        cache = self._cache
+        levels = []
+        for component_type in (BASE_COMPONENT_TYPE, ComponentType.SWA):
+            target = self.reserve_target_tokens(component_type)
+            levels += [
+                target,
+                cache._pool_available(component_type) if target > 0 else 0,
+            ]
+        return tuple(levels)
+
+    def _window_reserve_supported(self) -> bool:
+        cache = self._cache
+        core = cache.tree_core
+        return (
+            cache.is_swa_enabled
+            and core.has_swa_host_pool
+            and ComponentType.SWA in cache.window_slots()
+            # The walk mirrored below starts at the LRU end; a session-ordered
+            # walk does not.
+            and not core.session_orders_device
+        )
+
+    def _window_walk_copies_first(self, node: UnifiedTreeNode) -> bool:
+        """Whether the window (SWA) device walk would back ``node`` up, and wait,
+        before it frees the node's window slice: the tests of
+        ``SWAComponent._evict_device_next_node`` and, for a leaf it collapses, of
+        the leaf eviction."""
+        cache = self._cache
+        core: UnifiedTreeCore = cache.tree_core
+        ct = ComponentType.SWA
+        if node in core.evictable_device_leaves:
+            return (
+                not node.backuped
+                or node.write_through_pending_id is not None
+                or core.needs_incremental_component_backup(node.id)
+                or any(cd.lock_ref > 0 for cd in node.component_data)
+            )
+        swa = cache.components[ct]
+        return bool(
+            core.enable_hicache
+            and core.is_write_back
+            and node.component_data[ct].host_value is None
+            and swa._walk_backs_up(node)
+            and node.component_data[BASE_COMPONENT_TYPE].value is not None
+            and swa._collect_unbacked_swa_nodes(node)
+        )
+
+    def free_window_ahead(self) -> int:
+        """Keep the window pool's allocation reserve: free the next victims of the
+        window (SWA) walk that need no copy, issue (without waiting) the copies of
+        those that do; the window tokens freed. See the module docstring."""
+        cache = self._cache
+        ct = ComponentType.SWA
+        target = self.reserve_target_tokens(ct)
+        if (
+            target <= 0
+            or cache.disable
+            or cache.cache_controller is None
+            or not cache.is_write_back
+            or not self._window_reserve_supported()
+        ):
+            return 0
+        self._prune_acked()
+        self._reserve_pending = {
+            node_id: tokens
+            for node_id, tokens in self._reserve_pending.items()
+            if node_id in self._pending
+        }
+        available = cache._pool_available(ct)
+        shortfall = target - available - sum(self._reserve_pending.values())
+        if shortfall <= 0:
+            return 0
+        core: UnifiedTreeCore = cache.tree_core
+        swa = cache.components[ct]
+        lru = core.lru_lists[ct]
+        tracker = {component: 0 for component in cache.tree_components}
+        freed_victims = 0
+        caps = self._caps
+        # No cap on these copies in flight: the next allocations' evictions would
+        # make each of them, and the reserve's shortfall bounds them.
+        self._caps = {False: caps[False], True: math.inf}
+        try:
+            while shortfall > 0:
+                # The walk's next victim: the least recently used unlocked node.
+                node = lru.get_lru_no_lock()
+                if node is None or node.write_through_pending_id is not None:
+                    # Nothing evictable; or a copy in flight the walk does not
+                    # pass (its lock does not cover the window): left alone.
+                    break
+                # Read before a copy commits a host value.
+                tokens = swa.reclaimable_value_len(node)
+                if self._window_walk_copies_first(node):
+                    self._keep_copied(node, swa=True)
+                    if node.id not in self._pending:
+                        # No copy could be issued (no host room, a stale window,
+                        # a lock): the victim's own eviction deals with it.
+                        break
+                    # Locked until its ack: the walk passes it from now on.
+                    self._reserve_pending[node.id] = tokens
+                    self.num_reserve_copies += 1
+                    shortfall -= tokens
+                    continue
+                before = tracker[ct]
+                # One step of the eviction's own walk, which starts at ``node``.
+                core.evict_device_start(ct, before + max(tokens, 1))
+                try:
+                    node_id, _ = cache._evict_device_next_node(ct, tracker)
+                    if node_id is not None:
+                        backup_kv = cache._evict_device_leaf(node_id, tracker)
+                        assert backup_kv is None, (
+                            f"reserve victim {node_id} needs a copy"
+                        )
+                finally:
+                    core.evict_device_end(ct)
+                took = tracker[ct] - before
+                if took <= 0:
+                    break
+                freed_victims += 1
+                shortfall -= took
+        finally:
+            self._caps = caps
+        freed = tracker[ct]
+        self.num_reserve_window_frees += freed_victims
+        self.num_reserve_window_tokens += freed
+        if freed > 0 and cache._pool_available(ct) <= available:
+            # The victims left and the pool has no more room: what it is short of
+            # is not what this walk frees. Leave that pool to its own evictions.
+            self._reserve_components.discard(ct)
+            self._reserve_dropped.add(ct)
+            self.num_reserve_stuck += 1
+        return freed
+
+    def land_issued_reserve_copies(self) -> None:
+        """Before an eviction walks: finish the window reserve's copies whose
+        device read is already issued. The wait is for the copy alone (a read the
+        KV free fence still holds behind a forward is left alone), and the
+        victims it unlocks are the next the walk takes. Every rank issued the
+        same reads at the same points of its loop, so every rank waits for the
+        same acks."""
+        if not self._reserve_pending:
+            return
+        issued = {
+            ack_id
+            for ack in self._cache.cache_controller.ack_write_queue
+            if getattr(ack.finish_event, "issued", True)
+            for ack_id in ack.node_ids
+            if ack_id in self._reserve_pending and ack_id in self._pending
+        }
+        if issued:
+            self.wait_for_acks(window_acks=issued)
 
     def _free_ahead_shortfall(self) -> int:
         """Full-KV tokens ``free_ahead`` still has to free: for the reserve and a
@@ -365,7 +631,13 @@ class WriteBackCopyAhead:
         free = self.free_device_tokens()
         return max(
             self.free_target_tokens() - free,
-            self.extend_room_demand_tokens - free - self.held_device_tokens(),
+            # The allocation reserve is room for prefill extends too.
+            max(
+                self.extend_room_demand_tokens,
+                self.reserve_target_tokens(BASE_COMPONENT_TYPE),
+            )
+            - free
+            - self.held_device_tokens(),
         )
 
     def _extend_window_tokens(self) -> int:
@@ -502,6 +774,13 @@ class WriteBackCopyAhead:
             full_cap = max(full_cap, extend_window)
             if swa_cap > 0:
                 swa_cap = max(swa_cap, extend_window)
+        reserve = self.reserve_target_tokens(BASE_COMPONENT_TYPE)
+        if reserve > 0:
+            # The victims the Full reserve still needs gone are copied now.
+            full_cap = max(
+                full_cap,
+                reserve - self.free_device_tokens() - self.held_device_tokens(),
+            )
         return standing_full, standing_swa, full_cap, swa_cap
 
     def copy_before_window_eviction(self, swa_tokens: int) -> set[int]:
@@ -941,6 +1220,10 @@ def evict_with_copy_ahead(
     tracker = {ct: 0 for ct in cache.tree_components}
     request_by_type = cache._evict_request_by_type(params)
     copy_ahead = cache._write_back_copy_ahead
+    copy_ahead.note_eviction(request_by_type)
+    waits_blocked = copy_ahead.num_waits_blocked
+    # The reserve's copies already being read: their victims are the walk's next.
+    copy_ahead.land_issued_reserve_copies()
     # Batched only while the policy is still write_back (a storage backend
     # attached at runtime may change it): the walk's own backups otherwise.
     if copy_ahead.batch_window_backups and satisfied is None and cache.is_write_back:
@@ -960,6 +1243,8 @@ def evict_with_copy_ahead(
         cache._evict_components(
             request_by_type, tracker, demand=demand, satisfied=satisfied
         )
+    if copy_ahead.num_waits_blocked > waits_blocked:
+        copy_ahead._evictions_waited_marked += 1
     cache.update_eviction_metrics(tracker[BASE_COMPONENT_TYPE], start_time)
     return EvictResult(
         num_tokens_evicted=tracker[BASE_COMPONENT_TYPE],
@@ -1032,6 +1317,9 @@ def install(cache_cls: Optional[type] = None) -> None:
                 # the refill, which then covers the victims behind the demoted ones.
                 copy_ahead._walked_in_wait = False
                 copy_ahead.free_ahead()
+            # The window pool's allocation reserve, after the Full one: a Full
+            # victim that left took its window slice with it.
+            copy_ahead.free_window_ahead()
             copy_ahead.refill()
             # Submit now, not at the end of the step: the copy lands a forward earlier.
             self.flush_pending_backups()
@@ -1051,6 +1339,7 @@ def install(cache_cls: Optional[type] = None) -> None:
             return
         copy_ahead._walked_in_wait = True
         copy_ahead.free_ahead()
+        copy_ahead.free_window_ahead()
         copy_ahead.refill()
         self.flush_pending_backups()
 

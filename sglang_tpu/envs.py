@@ -606,6 +606,15 @@ class TpuEnvs:
     # Copies only: nothing leaves the device before the chunk's own eviction.
     # 0: the window keeps its configured size.
     SGLANG_TPU_PREFILL_DEFER_EXTEND_AHEAD_CHUNKS = EnvInt(4)
+    # Room kept free on device for the next batches' own allocations, in batches:
+    # once an allocation has come up short in a pool, that pool is kept this many
+    # batches of new tokens ahead (the largest of the recent batches). The next
+    # eviction victims are copied to host without a wait and leave the device at
+    # the HiCache poll once every rank acknowledged the copy, so the batch being
+    # formed takes free pages and waits for no copy. A copy issued in one step
+    # is acknowledged two steps later, so fewer than 3 leaves evictions on the
+    # allocation path. 0: nothing leaves ahead of the allocation that needs it.
+    SGLANG_TPU_HICACHE_RESERVE_AHEAD_BATCHES = EnvInt(4)
 
     # TPU PD KV transfer (disaggregation/tpu/conn.py)
     # Transfers between logged latency summaries; 0 disables.

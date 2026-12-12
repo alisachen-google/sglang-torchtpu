@@ -1781,6 +1781,231 @@ class TestBatchedWindowBackups(CustomTestCase):
         self.assertFalse(cache._write_back_copy_ahead.batch_window_backups)
 
 
+class TestAllocationReserve(CustomTestCase):
+    """The allocation reserve (``WriteBackCopyAhead.reserve_ahead_batches``, which a
+    write_back P/D prefill engine sets): once an eviction was asked for a pool's
+    tokens, the pool is kept that many batches free at the HiCache poll. The
+    victims are those of the eviction's own walks; one that needs a copy gets it
+    without a wait and leaves only at a poll that found the copy acknowledged."""
+
+    setUp = TestWriteBackCopyAhead.setUp
+
+    _chain = TestBatchedWindowBackups._chain
+    _state = staticmethod(TestBatchedWindowBackups._state)
+    _internal_window_tokens = staticmethod(
+        TestBatchedWindowBackups._internal_window_tokens
+    )
+
+    def _window_reserve(self, *, batch: bool = True):
+        """The chain with a window reserve as large as its internal window
+        slices on top of what is free, and those tokens."""
+        cache, allocator, controller, path = self._chain(batch=batch)
+        copy_ahead = cache._write_back_copy_ahead
+        tokens = self._internal_window_tokens(path)
+        free = cache._pool_available(SWA)
+        copy_ahead.reserve_ahead_batches = 1
+        copy_ahead.note_batch(free + tokens)
+        copy_ahead.note_eviction({FULL: 0, SWA: 1})
+        self.assertEqual(copy_ahead.reserve_target_tokens(SWA), free + tokens)
+        return cache, allocator, controller, path, tokens, free
+
+    def test_no_pool_has_a_reserve_before_an_eviction_was_asked_for_it(self):
+        cache, allocator, controller, path = self._chain(batch=True)
+        copy_ahead = cache._write_back_copy_ahead
+        copy_ahead.reserve_ahead_batches = 4
+        copy_ahead.note_batch(8)
+        before = self._state(path)
+
+        self.assertEqual(copy_ahead.reserve_target_tokens(FULL), 0)
+        self.assertEqual(copy_ahead.reserve_target_tokens(SWA), 0)
+        self.assertEqual(copy_ahead.free_window_ahead(), 0)
+        self.assertEqual(copy_ahead.num_reserve_copies, 0)
+        self.assertEqual(self._state(path), before)
+
+        # The window pool alone was short: it alone gets a reserve, of the
+        # largest recent batch times the batches kept ahead.
+        copy_ahead.note_batch(6)
+        copy_ahead.note_eviction({FULL: 0, SWA: 3})
+        self.assertEqual(copy_ahead.reserve_target_tokens(FULL), 0)
+        self.assertEqual(copy_ahead.reserve_target_tokens(SWA), 32)
+        self.assertEqual(copy_ahead.reserve_levels()[:3], (0, 0, 32))
+
+    def test_zero_batches_ahead_keeps_no_reserve(self):
+        cache, allocator, controller, path = self._chain(batch=True)
+        copy_ahead = cache._write_back_copy_ahead
+        self.assertEqual(copy_ahead.reserve_ahead_batches, 0)
+        copy_ahead.note_batch(64)
+        copy_ahead.note_eviction({FULL: 8, SWA: 8})
+        before = self._state(path)
+
+        cache.check_hicache_events()
+
+        self.assertEqual(copy_ahead.reserve_target_tokens(SWA), 0)
+        self.assertEqual(copy_ahead.reserve_target_tokens(FULL), 0)
+        self.assertFalse(copy_ahead.wants_free_ahead())
+        self.assertEqual(copy_ahead.num_reserve_copies, 0)
+        self.assertEqual(self._state(path), before)
+        self.assertEqual(controller.waits, [])
+
+    def test_window_victims_are_copied_without_a_wait_and_leave_after_the_ack(self):
+        # What an eviction of the same tokens does, one wait per victim.
+        cache, allocator, controller, path = self._chain(batch=False)
+        _evict_window(cache, self._internal_window_tokens(path))
+        state_off = self._state(path)
+
+        cache, allocator, controller, path, tokens, free = self._window_reserve()
+        copy_ahead = cache._write_back_copy_ahead
+        before = self._state(path)
+
+        # The poll issues the copies and frees nothing: no copy is acknowledged.
+        cache.check_hicache_events()
+        self.assertGreaterEqual(copy_ahead.num_reserve_copies, 2)
+        self.assertEqual(
+            len(copy_ahead.pending_node_ids), copy_ahead.num_reserve_copies
+        )
+        self.assertEqual(
+            [(swa, full) for swa, _, full, _ in self._state(path)],
+            [(swa, full) for swa, _, full, _ in before],
+        )
+        self.assertEqual(cache._pool_available(SWA), free)
+        self.assertEqual(copy_ahead.num_reserve_window_tokens, 0)
+
+        # Landed on this rank only: the walk frees nothing before the poll's
+        # reduced count finishes the acks, and issues nothing twice.
+        controller.land_all()
+        copies = copy_ahead.num_reserve_copies
+        self.assertEqual(copy_ahead.free_window_ahead(), 0)
+        self.assertEqual(copy_ahead.num_reserve_copies, copies)
+        self.assertEqual(cache._pool_available(SWA), free)
+
+        # The poll that reaps the acks frees the victims, in the eviction's order.
+        cache.check_hicache_events()
+        self.assertEqual(cache._pool_available(SWA), free + tokens)
+        self.assertEqual(copy_ahead.num_reserve_window_tokens, tokens)
+        self.assertEqual(self._state(path), state_off)
+        self.assertEqual(copy_ahead.pending_node_ids, set())
+        self.assertEqual(cache.ongoing_write_through, {})
+        # Nobody waited for a copy, and the reserve is met: nothing more leaves.
+        self.assertEqual(controller.waits, [])
+        self.assertEqual(copy_ahead.num_waits_blocked, 0)
+        cache.check_hicache_events()
+        self.assertEqual(self._state(path), state_off)
+        self.assertEqual(copy_ahead.num_reserve_stuck, 0)
+        cache.sanity_check()
+
+    def test_no_window_page_leaves_while_its_copy_is_pending(self):
+        cache, allocator, controller, path, tokens, free = self._window_reserve()
+        free_swa = allocator.free_swa
+
+        def checked_free_swa(free_index):
+            for node in path:
+                self.assertIsNone(node.write_through_pending_id)
+            self.assertEqual(cache.ongoing_write_through, {})
+            return free_swa(free_index)
+
+        with patch.object(allocator, "free_swa", checked_free_swa):
+            cache.check_hicache_events()
+            cache.check_hicache_events()
+            controller.land_all()
+            cache.check_hicache_events()
+
+        self.assertEqual(cache._pool_available(SWA), free + tokens)
+
+    def test_an_eviction_served_by_the_reserve_copies_waits_for_the_copy_only(self):
+        cache, allocator, controller, path = self._chain(batch=False)
+        _evict_window(cache, self._internal_window_tokens(path))
+        state_off = self._state(path)
+
+        cache, allocator, controller, path, tokens, free = self._window_reserve()
+        copy_ahead = cache._write_back_copy_ahead
+        cache.check_hicache_events()
+        (ack,) = controller.ack_write_queue
+
+        # A read the KV free fence still holds behind a forward is not waited
+        # for ahead of the walk.
+        ack.finish_event.issued = False
+        copy_ahead.land_issued_reserve_copies()
+        self.assertEqual(controller.waits, [])
+        self.assertEqual(
+            len(copy_ahead.pending_node_ids), copy_ahead.num_reserve_copies
+        )
+
+        # Issued: the eviction finishes the reserve's copies first, one wait for
+        # the copy, and its walk then takes their victims with no copy of its own.
+        ack.finish_event.issued = True
+        _evict_window(cache, tokens)
+        self.assertEqual(len(controller.waits), 1)
+        self.assertEqual(copy_ahead.num_waits_blocked, 1)
+        self.assertEqual(copy_ahead.num_waits_behind_forward, 0)
+        self.assertEqual(copy_ahead.num_batched_window_waits, 0)
+        self.assertEqual(self._state(path), state_off)
+        self.assertEqual(copy_ahead.take_eviction_marks(), (2, 1))
+        self.assertEqual(copy_ahead.take_eviction_marks(), (0, 0))
+        cache.sanity_check()
+
+    def test_a_wait_behind_a_forward_is_counted_as_one(self):
+        cache, allocator, controller, path, tokens, free = self._window_reserve()
+        copy_ahead = cache._write_back_copy_ahead
+        cache.check_hicache_events()
+        (ack,) = controller.ack_write_queue
+        # The KV free fence has not issued the read: the wait is for the forward.
+        ack.finish_event.issued = False
+
+        copy_ahead.wait_for_acks(window_acks=copy_ahead.pending_node_ids)
+
+        self.assertEqual(copy_ahead.num_waits_blocked, 1)
+        self.assertEqual(copy_ahead.num_waits_behind_forward, 1)
+        # A wait that finds the copy done is not one.
+        copy_ahead.wait_for_acks()
+        self.assertEqual(copy_ahead.num_waits_blocked, 1)
+
+    def test_a_pool_the_walk_makes_no_room_in_loses_its_reserve(self):
+        cache, allocator, controller, path, tokens, free = self._window_reserve()
+        copy_ahead = cache._write_back_copy_ahead
+        cache.check_hicache_events()
+        controller.land_all()
+
+        # The pool is short of something this walk does not free.
+        with patch.object(cache, "_pool_available", return_value=free):
+            cache.check_hicache_events()
+            self.assertEqual(copy_ahead.num_reserve_stuck, 1)
+            self.assertEqual(copy_ahead.reserve_target_tokens(SWA), 0)
+            freed = copy_ahead.num_reserve_window_tokens
+            self.assertGreater(freed, 0)
+            cache.check_hicache_events()
+            self.assertEqual(copy_ahead.num_reserve_window_tokens, freed)
+        # For good: a later eviction of that pool does not bring it back.
+        copy_ahead.note_eviction({FULL: 0, SWA: 1})
+        self.assertEqual(copy_ahead.reserve_target_tokens(SWA), 0)
+        self.assertEqual(controller.waits, [])
+
+    def test_the_full_pool_reserve_is_kept_by_the_free_ahead_walk(self):
+        cache, allocator = _build_cache()
+        controller = _attach_write_back(cache, host_capacity=64, copy_ahead_tokens=16)
+        nodes = [_insert(cache, allocator, [i + 1] * 8) for i in range(6)]
+        a, b = nodes[:2]
+        copy_ahead = cache._write_back_copy_ahead
+        free = allocator.available_size()
+        copy_ahead.reserve_ahead_batches = 2
+        copy_ahead.note_batch(free // 2 + 8)
+        self.assertFalse(copy_ahead.wants_free_ahead())
+        copy_ahead.note_eviction({FULL: 8})
+        self.assertEqual(copy_ahead.reserve_target_tokens(FULL), free + 16)
+        self.assertTrue(copy_ahead.wants_free_ahead())
+
+        # Nothing is copied yet, so nothing can leave.
+        cache.check_hicache_events()
+        self.assertEqual([n for n in nodes if _node(cache, n).evicted], [])
+        self.assertEqual(copy_ahead.pending_node_ids, {a, b})
+
+        controller.land_all()
+        cache.check_hicache_events()
+        self.assertEqual([n for n in nodes if _node(cache, n).evicted], [a, b])
+        self.assertEqual(allocator.available_size(), free + 16)
+        self.assertEqual(controller.waits, [])
+        self.assertEqual(copy_ahead.reserve_levels()[:2], (free + 16, free + 16))
+
+
 class TestCopyAheadSelection(CustomTestCase):
     def test_copy_ahead_tokens_follow_the_env_var_then_four_chunks(self):
         with tpu_envs.SGLANG_TPU_HICACHE_WRITE_BACK_COPY_AHEAD_TOKENS.override(None):
