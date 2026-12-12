@@ -4966,9 +4966,10 @@ class Scheduler(
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
         running_batch: ScheduleBatch,
     ) -> Tuple[Optional[ScheduleBatch], ScheduleBatch]:
-        # TPU P/D prefill, SGLANG_TPU_PREFILL_DEFER_HOST_LOADS: set by the prefill
-        # overlap loop, absent everywhere else (read from the instance, so a
-        # scheduler that never set it has none).
+        # TPU P/D prefill, SGLANG_TPU_PREFILL_DEFER_HOST_LOADS and
+        # SGLANG_TPU_PREFILL_DEFER_EXTEND_EVICTIONS: set by the prefill overlap
+        # loop, absent everywhere else (read from the instance, so a scheduler
+        # that never set it has none).
         host_load_deferral = vars(self).get("host_load_deferral")
         if host_load_deferral is not None:
             host_load_deferral.begin_pass()
@@ -5285,9 +5286,9 @@ class Scheduler(
             )
 
             if host_load_deferral is not None and host_load_deferral.take_deferred(req):
-                # Passed over, not refused: its host load-back must first make
-                # room, which is being made off this path. The requests behind
-                # it are tried; it stays queued in place.
+                # Passed over, not refused: its host load-back, or its new
+                # tokens, must first make room, which is being made off this
+                # path. The requests behind it are tried; it stays queued in place.
                 self._drop_unadmitted_match(req)
                 if bounded_active:
                     self.policy.mark_admission_skipped(req)

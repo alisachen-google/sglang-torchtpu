@@ -590,6 +590,20 @@ class TpuEnvs:
     # Formation passes one request may be passed over before it takes the
     # unmodified (waiting) path; each pass forms at most one batch.
     SGLANG_TPU_PREFILL_DEFER_HOST_LOADS_MAX_PASSES = EnvInt(4)
+    # The same for a queued request without a host load-back whose new tokens would
+    # make the batch being formed evict (its allocation in prepare_for_extend waits
+    # for a victim's backup): it is passed over while the batch so far fits in free
+    # pages, its room is asked of free-ahead and the copy-ahead window, and it is
+    # admitted by the unmodified path once the room is free or after the bound
+    # above, which it shares. A batch that has to evict anyway takes it as before.
+    # See ``prefill_defer_host_loads``. Off: admission is unchanged.
+    SGLANG_TPU_PREFILL_DEFER_EXTEND_EVICTIONS = EnvBool(False)
+    # With SGLANG_TPU_PREFILL_DEFER_EXTEND_EVICTIONS: when a batch leaves a request
+    # mid-prompt (chunked prefill), the copy-ahead window is sized to the room of
+    # this many of its next chunks, so their victims are copied to host, unwaited,
+    # while the forwards before them run. Copies only: nothing leaves the device
+    # before the chunk's own eviction. 0: the window keeps its configured size.
+    SGLANG_TPU_PREFILL_DEFER_EXTEND_AHEAD_CHUNKS = EnvInt(4)
 
     # TPU PD KV transfer (disaggregation/tpu/conn.py)
     # Transfers between logged latency summaries; 0 disables.

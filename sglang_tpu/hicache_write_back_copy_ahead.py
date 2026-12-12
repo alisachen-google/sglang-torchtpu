@@ -70,6 +70,12 @@ that one request: while it is set the Full window covers at least the tokens sti
 to be freed for it and ``free_ahead`` demotes up to it, under the rules above. The
 victims and their order are those the request's own eviction would have taken; they
 are copied and acknowledged before they leave, where that eviction waits.
+``extend_room_demand_tokens`` is the same for a queued request whose prefill extend
+would evict, except that pages the KV free fence holds count as free (a forward's own
+allocation may take them). ``extend_copy_demand_tokens`` is a window size only (more
+tokens to have available, on top of that room): the victims of the next allocations
+are copied ahead and stay on device until an eviction takes them. Both size the Full
+window and, when the SWA order has one, that window as well.
 
 Batched window backups (``SGLANG_TPU_HICACHE_EVICT_BATCH_WINDOW_BACKUPS=1``, off by
 default). The Full device walk of an eviction already queues its victims' copies and
@@ -184,6 +190,13 @@ class WriteBackCopyAhead:
         # fence holds do not count); 0: none. Set and cleared on batch-formation
         # passes only, which the ranks make together.
         self.room_demand_tokens = 0
+        # Full-KV tokens a passed-over prefill extend needs available on device
+        # (pages the fence holds count); 0: none. A free-ahead target and a
+        # window size, like the room demand above.
+        self.extend_room_demand_tokens = 0
+        # More Full-KV tokens the next prefill extends need available, on top of
+        # the extend room: a window size only; 0: none. Set on formation passes.
+        self.extend_copy_demand_tokens = 0
         # Whether a window (SWA) eviction issues its victims' backups together
         # and waits once (SGLANG_TPU_HICACHE_EVICT_BATCH_WINDOW_BACKUPS).
         self.batch_window_backups = batch_window_backups
@@ -275,6 +288,36 @@ class WriteBackCopyAhead:
         load-back's room when that is larger."""
         return max(self.free_ahead_tokens, self.room_demand_tokens)
 
+    def held_device_tokens(self) -> int:
+        """Full-KV tokens of free pages the KV free fence holds."""
+        allocator = self._cache.token_to_kv_pool_allocator
+        pool = getattr(allocator, "full_attn_allocator", allocator)
+        held = getattr(pool, "held_pages", None)
+        return 0 if held is None else held.num_pages * self._cache.page_size
+
+    def wants_free_ahead(self) -> bool:
+        """Whether ``free_ahead`` has a target: the reserve or a room demand."""
+        return self.free_target_tokens() > 0 or self.extend_room_demand_tokens > 0
+
+    def _free_ahead_shortfall(self) -> int:
+        """Full-KV tokens ``free_ahead`` still has to free: for the reserve and a
+        host load-back's room, against free pages the fence does not hold; for a
+        prefill extend's room, against free pages, held or not."""
+        free = self.free_device_tokens()
+        return max(
+            self.free_target_tokens() - free,
+            self.extend_room_demand_tokens - free - self.held_device_tokens(),
+        )
+
+    def _extend_window_tokens(self) -> int:
+        """Full-KV tokens still to be freed for the prefill extends asked for."""
+        return (
+            self.extend_room_demand_tokens
+            + self.extend_copy_demand_tokens
+            - self.free_device_tokens()
+            - self.held_device_tokens()
+        )
+
     def _ready_to_demote(self, node: UnifiedTreeNode) -> bool:
         """Whether ``node`` can leave the device with no copy and no wait, into pages
         that are free at once."""
@@ -297,11 +340,14 @@ class WriteBackCopyAhead:
         ``free_target_tokens`` are free; the Full tokens demoted. See the module
         docstring for the rules."""
         cache = self._cache
-        target = self.free_target_tokens()
-        if target <= 0 or cache.disable or cache.cache_controller is None:
+        if (
+            not self.wants_free_ahead()
+            or cache.disable
+            or cache.cache_controller is None
+        ):
             return 0
         ct = BASE_COMPONENT_TYPE
-        shortfall = target - self.free_device_tokens()
+        shortfall = self._free_ahead_shortfall()
         if shortfall <= 0:
             return 0
         core: UnifiedTreeCore = cache.tree_core
@@ -352,6 +398,15 @@ class WriteBackCopyAhead:
             full_cap = max(
                 full_cap, self.room_demand_tokens - self.free_device_tokens()
             )
+        if self.extend_room_demand_tokens > 0 or self.extend_copy_demand_tokens > 0:
+            # Likewise the victims the prefill extends asked for still need gone.
+            # Their evictions take the window (SWA) order too (the unified pool
+            # evicts the internal window tail first), so that order's window, when
+            # it has one, covers the same tokens: an upper bound for either order.
+            extend_window = self._extend_window_tokens()
+            full_cap = max(full_cap, extend_window)
+            if swa_cap > 0:
+                swa_cap = max(swa_cap, extend_window)
         self._prune_acked()
         window: set[int] = set()
         # Copies in flight are locked, so neither walk sees them: subtract them.
@@ -837,7 +892,7 @@ def install(cache_cls: Optional[type] = None) -> None:
         orig_check_hicache_events(self)
         copy_ahead = self._write_back_copy_ahead
         if copy_ahead is not None:
-            if copy_ahead.free_target_tokens() > 0:
+            if copy_ahead.wants_free_ahead():
                 # After the poll above finished the acks every rank has, and before
                 # the refill, which then covers the victims behind the demoted ones.
                 copy_ahead._walked_in_wait = False

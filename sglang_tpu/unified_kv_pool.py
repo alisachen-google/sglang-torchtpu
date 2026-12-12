@@ -1441,6 +1441,18 @@ class TpuUnifiedSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
         )
         return need * ps, ready
 
+    def extend_room(self, num_tokens: int) -> Tuple[int, bool]:
+        """For a prefill extend whose allocation makes room for ``num_tokens``
+        (``evict_to_free_tokens(tree_cache, num_tokens)``): the tokens of shared
+        pages that reclaim needs free, and whether it would evict nothing for
+        shared pages. Reads counts only. Pages the KV free fence holds count: a
+        forward's own allocation may take them (``_ensure_free_pages``). A draft
+        sidecar short of pages is not counted, as in ``load_back_room``."""
+        ps = self.page_size
+        pages = _cdiv(max(0, int(num_tokens)), ps)
+        need = self._page_ids_needed(pages, pages)
+        return need * ps, need <= self._free_page_count()
+
     def _demand_tokens(self, demand) -> Tuple[int, int]:
         """(full, swa) tokens of an upstream ``KVDemand``."""
         demand = demand.completed(self.window_pool_names())

@@ -10,6 +10,15 @@ the device before the reduced ack; a load whose room is free is not touched; the
 bound on passes; the retry of a pass that admitted nothing; queue order of the room;
 the counters; that nothing exists with the switch off; and the unified pool's
 read-only room test against what its ``prepare_load_back`` then does.
+
+SGLANG_TPU_PREFILL_DEFER_EXTEND_EVICTIONS (TestExtendDeferral and below): a request
+without a host load whose new tokens would make the batch evict is passed over while
+the batch so far fits; its room is freed from acknowledged victims only and copied
+for without a wait; a pass that admits nothing issues no copy and retries at once; a
+batch that evicts anyway takes the request; a chunked prefill does not start ahead
+of a passed-over request; the next chunks' room is copied ahead and nothing is
+freed for it; the bound; the counters; the admission hook; the unified pool's
+``extend_room`` against what ``evict_to_free_tokens`` then does.
 """
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -621,6 +630,425 @@ class TestHostLoadDeferral(CustomTestCase):
         self.assertIn("pending now 1", line)
 
 
+def _extend_req(rid: str, *, extend: int, total: int = 0, prefix: int = 0):
+    """What the deferral reads of a request admitted for ``extend`` new tokens of a
+    prompt of ``total`` (default: the extend finishes it)."""
+    total = total or prefix + extend
+    return SimpleNamespace(
+        rid=rid,
+        prefix_len=prefix,
+        extend_end=prefix + extend,
+        full_untruncated_fill_ids=[0] * total,
+    )
+
+
+class TestExtendDeferral(CustomTestCase):
+    """A queued request with no host load whose new tokens would make the batch
+    evict is passed over, and its room is made without a wait."""
+
+    def setUp(self):
+        _install_copy_ahead(self)
+
+    def _full_device(
+        self, *, free: int = 4, max_passes: int = 4, ahead_chunks: int = 0
+    ):
+        """Seven device-only leaves of 8 tokens and one that leaves ``free`` tokens
+        free; no copy is issued yet. Page size 1: an extend of n tokens makes
+        room for n + 1."""
+        cache, allocator = _build_cache()
+        controller = _attach_write_back(cache)
+        nodes = [_insert(cache, allocator, [i + 1] * 8) for i in range(7)]
+        if free < 8:
+            nodes.append(_insert(cache, allocator, [9] * (8 - free)))
+        self.assertEqual(allocator.available_size(), free)
+        deferral = HostLoadDeferral(
+            cache=cache,
+            copy_ahead=cache._write_back_copy_ahead,
+            max_passes=max_passes,
+            defer_extends=True,
+            ahead_chunks=ahead_chunks,
+        )
+        return cache, allocator, controller, nodes, deferral
+
+    @staticmethod
+    def _evicted(cache, nodes) -> list:
+        return [n for n in nodes if _node(cache, n).evicted]
+
+    @staticmethod
+    def _defer(deferral, adder, req, *, extend: int = 7, chunked: bool = False):
+        return deferral.should_defer_extend(
+            adder, req, extend_len=extend, is_chunked=chunked
+        )
+
+    def test_an_extend_that_fits_is_not_passed_over_and_nothing_moves(self):
+        cache, allocator, controller, nodes, deferral = self._full_device(free=8)
+        copy_ahead = cache._write_back_copy_ahead
+        adder = _stub_adder(cache, allocator)
+        deferral.begin_pass()
+
+        self.assertFalse(self._defer(deferral, adder, _req("x")))
+
+        self.assertEqual(copy_ahead.extend_room_demand_tokens, 0)
+        self.assertEqual(copy_ahead.pending_node_ids, set())
+        self.assertEqual(controller.ack_write_queue, [])
+        self.assertEqual(self._evicted(cache, nodes), [])
+        self.assertEqual(deferral.num_pending, 0)
+        self.assertEqual(deferral.stats.extend_ready, 1)
+
+    def test_with_the_switch_off_an_extend_is_never_passed_over(self):
+        cache, allocator, controller, nodes, deferral = self._full_device(free=4)
+        deferral.defer_extends = False
+        copy_ahead = cache._write_back_copy_ahead
+        adder = _stub_adder(cache, allocator)
+        deferral.begin_pass()
+
+        with patch.object(
+            copy_ahead, "free_ahead", wraps=copy_ahead.free_ahead
+        ) as walk:
+            self.assertFalse(self._defer(deferral, adder, _req("x")))
+            deferral.end_pass([], [])
+        walk.assert_not_called()
+        self.assertEqual(copy_ahead.extend_room_demand_tokens, 0)
+        self.assertEqual(copy_ahead.extend_copy_demand_tokens, 0)
+        self.assertEqual(copy_ahead.pending_node_ids, set())
+        self.assertEqual(deferral.stats.extend_deferrals, 0)
+
+    def test_room_is_made_without_a_wait_and_only_after_the_reduced_ack(self):
+        cache, allocator, controller, nodes, deferral = self._full_device(free=4)
+        copy_ahead = cache._write_back_copy_ahead
+        x = _req("x")
+        # Pass 1: z (2 new tokens, room for 3) fits in the 4 free tokens; x (7 new
+        # tokens, room for 8) would make the batch evict.
+        z = _extend_req("z", extend=2)
+        adder = _stub_adder(cache, allocator)
+        deferral.begin_pass()
+        self.assertTrue(self._defer(deferral, adder, x))
+        self.assertTrue(deferral.take_deferred(x))
+        # Nothing was copied or freed on the admission path.
+        self.assertEqual(copy_ahead.pending_node_ids, set())
+        self.assertEqual(self._evicted(cache, nodes), [])
+        self.assertFalse(self._defer(deferral, adder, z, extend=2))
+        adder.can_run_list.append(z)
+        deferral.end_pass(adder.can_run_list, [x, z])
+
+        # The batch formed without x and evicts nothing: x's room is asked for and
+        # its victims' copies are issued, unwaited; no page left the device.
+        self.assertEqual(copy_ahead.extend_room_demand_tokens, 8)
+        self.assertEqual(copy_ahead.extend_copy_demand_tokens, 0)
+        self.assertEqual(copy_ahead.pending_node_ids, set(nodes[:2]))
+        self.assertEqual(controller.waits, [])
+        self.assertEqual(self._evicted(cache, nodes), [])
+
+        # The batch takes its pages; the copies land on this rank; without the
+        # poll's reduced count nothing may leave.
+        self.assertIsNotNone(allocator.alloc(3))
+        controller.land_all()
+        self.assertEqual(copy_ahead.free_ahead(), 0)
+        self.assertEqual(self._evicted(cache, nodes), [])
+
+        # The next step's HiCache poll reaps the acks and demotes for the room, in
+        # eviction order and no further than the room.
+        cache.check_hicache_events()
+        self.assertEqual(self._evicted(cache, nodes), nodes[:1])
+        self.assertEqual(allocator.available_size(), 9)
+
+        # Pass 2: the room is free, the request takes the unmodified path.
+        adder = _stub_adder(cache, allocator)
+        deferral.begin_pass()
+        self.assertEqual(copy_ahead.extend_room_demand_tokens, 0)
+        self.assertFalse(self._defer(deferral, adder, x))
+        self.assertFalse(deferral.take_deferred(x))
+        x_admitted = _extend_req("x", extend=7)
+        deferral.end_pass([x_admitted], [x_admitted])
+        self.assertEqual(deferral.num_pending, 0)
+        self.assertEqual(controller.waits, [])
+        stats = deferral.stats
+        self.assertEqual((stats.extend_requests, stats.extend_deferrals), (1, 1))
+        self.assertEqual((stats.admitted, stats.extend_admitted), (1, 1))
+        # Host-load counters are not touched.
+        self.assertEqual((stats.requests, stats.deferrals), (0, 0))
+
+    def test_acked_victims_leave_at_once_and_the_request_is_not_passed_over(self):
+        cache, allocator, controller, nodes, deferral = self._full_device(free=4)
+        copy_ahead = cache._write_back_copy_ahead
+        # The window's copies were made and acknowledged in earlier steps.
+        cache.check_hicache_events()
+        controller.land_all()
+        cache.check_hicache_events()
+        self.assertEqual(self._evicted(cache, nodes), [])
+        adder = _stub_adder(cache, allocator)
+
+        deferral.begin_pass()
+        self.assertFalse(self._defer(deferral, adder, _req("x")))
+
+        # What its own eviction would have demoted first, without a wait.
+        self.assertEqual(self._evicted(cache, nodes), nodes[:1])
+        self.assertEqual(deferral.stats.extend_made_ready, 1)
+        self.assertEqual(deferral.num_pending, 0)
+        self.assertEqual(copy_ahead.extend_room_demand_tokens, 0)
+        self.assertEqual(controller.waits, [])
+
+    def test_a_pass_that_admits_nothing_retries_at_once_and_issues_no_copy(self):
+        cache, allocator, controller, nodes, deferral = self._full_device(free=4)
+        copy_ahead = cache._write_back_copy_ahead
+        adder = _stub_adder(cache, allocator)
+        # The requests as the scheduler holds them: the same objects are queued,
+        # passed over and admitted.
+        x, y = _extend_req("x", extend=7), _extend_req("y", extend=7)
+
+        deferral.begin_pass()
+        seen = []
+        for req in deferral.with_retry([x, y], adder):
+            seen.append(req.rid)
+            if self._defer(deferral, adder, req):
+                self.assertTrue(deferral.take_deferred(req))
+                continue
+            # The unmodified path (whose allocation may evict and wait).
+            adder.can_run_list.append(req)
+        deferral.end_pass(adder.can_run_list, [x, y])
+
+        # Every queued request would evict: the oldest is taken again at once, in
+        # queue order, and y joins the batch that evicts anyway.
+        self.assertEqual(seen, ["x", "y", "x", "y"])
+        self.assertEqual([r.rid for r in adder.can_run_list], ["x", "y"])
+        self.assertEqual(deferral.stats.retried, 1)
+        self.assertEqual(deferral.num_pending, 0)
+        # No copy was issued for it: its own eviction finds its victims unlocked.
+        self.assertEqual(copy_ahead.pending_node_ids, set())
+        self.assertEqual(controller.ack_write_queue, [])
+        self.assertEqual(copy_ahead.extend_room_demand_tokens, 0)
+        self.assertEqual(self._evicted(cache, nodes), [])
+
+    def test_a_batch_that_evicts_anyway_takes_the_request(self):
+        cache, allocator, controller, nodes, deferral = self._full_device(free=4)
+        copy_ahead = cache._write_back_copy_ahead
+        # The batch already holds a request whose 20 new tokens do not fit.
+        adder = _stub_adder(
+            cache, allocator, can_run_list=[_extend_req("big", extend=20)]
+        )
+        deferral.begin_pass()
+
+        self.assertFalse(self._defer(deferral, adder, _req("x")))
+
+        self.assertEqual(deferral.stats.extend_joined, 1)
+        self.assertEqual(deferral.num_pending, 0)
+        self.assertEqual(copy_ahead.extend_room_demand_tokens, 0)
+        self.assertEqual(copy_ahead.pending_node_ids, set())
+
+    def test_the_batch_so_far_is_part_of_the_room(self):
+        cache, allocator, controller, nodes, deferral = self._full_device(free=8)
+        # 3 tokens of room are taken by z; x alone (room for 6) would fit in 8.
+        adder = _stub_adder(cache, allocator, can_run_list=[_extend_req("z", extend=2)])
+        deferral.begin_pass()
+        self.assertTrue(self._defer(deferral, adder, _req("x"), extend=5))
+        self.assertEqual(cache._write_back_copy_ahead.extend_room_demand_tokens, 9)
+
+        adder = _stub_adder(cache, allocator)
+        deferral.begin_pass()
+        self.assertFalse(self._defer(deferral, adder, _req("x"), extend=5))
+
+    def test_a_request_is_passed_over_in_at_most_max_passes_passes(self):
+        cache, allocator, controller, nodes, deferral = self._full_device(
+            free=4, max_passes=3
+        )
+        x = _req("x")
+        z = _extend_req("z", extend=1)
+        passed_over = []
+        # The copies never land: the room is never free.
+        for _ in range(6):
+            adder = _stub_adder(cache, allocator)
+            deferral.begin_pass()
+            passed_over.append(self._defer(deferral, adder, x))
+            deferral.take_deferred(x)
+            deferral.end_pass([z], [x, z])
+
+        self.assertEqual(passed_over, [True, True, True, False, False, False])
+        self.assertEqual(deferral.stats.expired, 1)
+        self.assertEqual(deferral.stats.extend_deferrals, 3)
+        self.assertEqual(controller.waits, [])
+        self.assertEqual(self._evicted(cache, nodes), [])
+
+    def test_only_the_oldest_passed_over_request_asks_for_room(self):
+        cache, allocator, controller, nodes, deferral = self._full_device(free=4)
+        copy_ahead = cache._write_back_copy_ahead
+        adder = _stub_adder(cache, allocator)
+        deferral.begin_pass()
+        self.assertTrue(self._defer(deferral, adder, _req("x"), extend=7))
+        with patch.object(
+            copy_ahead, "free_ahead", wraps=copy_ahead.free_ahead
+        ) as walk:
+            self.assertTrue(self._defer(deferral, adder, _req("y"), extend=23))
+            walk.assert_not_called()
+        self.assertEqual(copy_ahead.extend_room_demand_tokens, 8)
+        deferral.end_pass([], [_req("x"), _req("y")])
+        self.assertEqual(copy_ahead.extend_room_demand_tokens, 8)
+
+    def test_a_chunked_prefill_does_not_start_ahead_of_a_passed_over_request(self):
+        cache, allocator, controller, nodes, deferral = self._full_device(free=4)
+        adder = _stub_adder(cache, allocator)
+        deferral.begin_pass()
+        # Nothing is passed over yet: a first chunk that fits is admitted.
+        self.assertFalse(
+            self._defer(deferral, adder, _req("w"), extend=2, chunked=True)
+        )
+        self.assertTrue(self._defer(deferral, adder, _req("x")))
+        # y's first chunk fits, but y would hold the chunk slot ahead of x.
+        self.assertTrue(self._defer(deferral, adder, _req("y"), extend=2, chunked=True))
+        self.assertEqual(deferral.stats.extend_held_back, 1)
+        # A request that fits whole is admitted behind x as before.
+        self.assertFalse(self._defer(deferral, adder, _req("z"), extend=2))
+        self.assertEqual(deferral.num_pending, 2)
+
+    def test_the_next_chunks_room_is_copied_ahead_and_nothing_is_freed_for_it(self):
+        cache, allocator, controller, nodes, deferral = self._full_device(
+            free=4, ahead_chunks=4
+        )
+        copy_ahead = cache._write_back_copy_ahead
+        copy_ahead.copy_ahead_tokens = 8
+        # The batch is one 4-token chunk (room for 5: it must evict) of a
+        # 40-token prompt.
+        chunk = _extend_req("c", extend=4, total=40)
+        deferral.begin_pass()
+        deferral.end_pass([chunk], [])
+
+        # Four more chunks, a page each: 20 tokens. The batch's own eviction comes
+        # first, so no copy is issued under it.
+        self.assertEqual(copy_ahead.extend_copy_demand_tokens, 20)
+        self.assertEqual(copy_ahead.extend_room_demand_tokens, 0)
+        self.assertEqual(copy_ahead.pending_node_ids, set())
+        self.assertEqual(
+            (deferral.stats.ahead_passes, deferral.stats.ahead_tokens), (1, 20)
+        )
+
+        # The next poll sizes the window to the 16 tokens still to be freed for
+        # them (8 configured) and copies their victims, unwaited.
+        cache.check_hicache_events()
+        self.assertEqual(copy_ahead.pending_node_ids, set(nodes[:2]))
+        self.assertEqual(controller.waits, [])
+        # Acknowledged, they stay on device: nothing is freed ahead for a chunk.
+        controller.land_all()
+        cache.check_hicache_events()
+        self.assertEqual(self._evicted(cache, nodes), [])
+        self.assertEqual(allocator.available_size(), 4)
+
+        # The chunk's own eviction then demotes them without a wait.
+        cache.evict(EvictParams(num_tokens=16))
+        self.assertEqual(self._evicted(cache, nodes), nodes[:2])
+        self.assertEqual(controller.waits, [])
+
+        # The next pass drops the demand until it asks again.
+        deferral.begin_pass()
+        self.assertEqual(copy_ahead.extend_copy_demand_tokens, 0)
+
+    def test_chunks_ahead_of_a_batch_that_fits_are_copied_at_the_end_of_the_pass(
+        self,
+    ):
+        cache, allocator, controller, nodes, deferral = self._full_device(
+            free=4, ahead_chunks=4
+        )
+        copy_ahead = cache._write_back_copy_ahead
+        copy_ahead.copy_ahead_tokens = 8
+        # A 3-token chunk (room for 4) fits in the 4 free tokens.
+        chunk = _extend_req("c", extend=3, total=40)
+        deferral.begin_pass()
+        deferral.end_pass([chunk], [])
+
+        # 16 tokens of chunks ahead and the 4 the batch is about to take, 4 free:
+        # 16 to be freed.
+        self.assertEqual(copy_ahead.pending_node_ids, set(nodes[:2]))
+        self.assertEqual(controller.waits, [])
+        self.assertEqual(self._evicted(cache, nodes), [])
+        self.assertEqual(copy_ahead.extend_copy_demand_tokens, 16)
+
+    def test_a_prompt_that_ends_in_the_batch_asks_for_nothing(self):
+        cache, allocator, controller, nodes, deferral = self._full_device(
+            free=4, ahead_chunks=4
+        )
+        copy_ahead = cache._write_back_copy_ahead
+        deferral.begin_pass()
+        deferral.end_pass([_extend_req("c", extend=3)], [])
+        self.assertEqual(copy_ahead.extend_copy_demand_tokens, 0)
+        self.assertEqual(copy_ahead.pending_node_ids, set())
+        self.assertEqual(deferral.stats.ahead_passes, 0)
+
+    def test_the_diag_line_counts_extend_deferrals_separately(self):
+        cache, allocator, controller, nodes, deferral = self._full_device(free=4)
+        adder = _stub_adder(cache, allocator)
+        x = _req("x")
+        from sglang_tpu import cache_wait_diag
+
+        deferral.begin_pass()
+        self._defer(deferral, adder, x)
+        deferral.stats.since -= 2 * defer_module._STATS_LOG_INTERVAL_S
+        on_rank = patch.object(cache_wait_diag, "logs_on_this_rank", return_value=True)
+        with on_rank, patch.object(defer_module.logger, "info") as info:
+            deferral.end_pass([], [x])
+        line = info.call_args.args[0] % info.call_args.args[1:]
+        self.assertIn("requests deferred 0 in 0 deferrals; admitted", line)
+        self.assertIn("extends: requests deferred 1 in 1 deferrals", line)
+        self.assertIn("pending now 1", line)
+
+
+class TestExtendRoomOnCopyAhead(CustomTestCase):
+    """``extend_room_demand_tokens`` and ``extend_copy_demand_tokens``: 0 leaves the
+    window and the free-ahead walk as they were."""
+
+    def setUp(self):
+        _install_copy_ahead(self)
+
+    def _cache(self, *, copy_ahead_tokens: int):
+        cache, allocator = _build_cache()
+        controller = _attach_write_back(cache, copy_ahead_tokens=copy_ahead_tokens)
+        nodes = [_insert(cache, allocator, [i + 1] * 8) for i in range(7)]
+        return cache, allocator, controller, nodes
+
+    def test_the_extend_room_is_a_window_and_a_free_ahead_target(self):
+        cache, allocator, controller, nodes = self._cache(copy_ahead_tokens=8)
+        copy_ahead = cache._write_back_copy_ahead
+        # 8 free; an extend that needs 32 has 24 still to free: three victims.
+        copy_ahead.extend_room_demand_tokens = 32
+        self.assertTrue(copy_ahead.wants_free_ahead())
+        self.assertEqual(copy_ahead.free_target_tokens(), 0)
+
+        cache.check_hicache_events()
+        self.assertEqual(copy_ahead.pending_node_ids, set(nodes[:3]))
+        self.assertEqual(controller.waits, [])
+        controller.land_all()
+        cache.check_hicache_events()
+        self.assertEqual([n for n in nodes if _node(cache, n).evicted], nodes[:3])
+        self.assertEqual(allocator.available_size(), 32)
+
+    def test_the_copy_demand_is_a_window_only(self):
+        cache, allocator, controller, nodes = self._cache(copy_ahead_tokens=8)
+        copy_ahead = cache._write_back_copy_ahead
+        copy_ahead.extend_copy_demand_tokens = 32
+        self.assertFalse(copy_ahead.wants_free_ahead())
+
+        with patch.object(
+            copy_ahead, "free_ahead", wraps=copy_ahead.free_ahead
+        ) as walk:
+            cache.check_hicache_events()
+            controller.land_all()
+            cache.check_hicache_events()
+        walk.assert_not_called()
+        for node_id in nodes[:3]:
+            self.assertTrue(cache.tree_core.is_backuped(node_id))
+        self.assertFalse(cache.tree_core.is_backuped(nodes[3]))
+        self.assertEqual([n for n in nodes if _node(cache, n).evicted], [])
+        self.assertEqual(controller.waits, [])
+
+    def test_no_demand_leaves_the_shortfall_as_it_was(self):
+        cache, allocator, controller, nodes = self._cache(copy_ahead_tokens=8)
+        copy_ahead = cache._write_back_copy_ahead
+        self.assertFalse(copy_ahead.wants_free_ahead())
+        copy_ahead.free_ahead_tokens = 24
+        self.assertTrue(copy_ahead.wants_free_ahead())
+        # 8 free of a reserve of 24.
+        self.assertEqual(copy_ahead._free_ahead_shortfall(), 16)
+        copy_ahead.room_demand_tokens = 40
+        self.assertEqual(copy_ahead._free_ahead_shortfall(), 32)
+
+
 class TestRoomDemandOnCopyAhead(CustomTestCase):
     """``WriteBackCopyAhead.room_demand_tokens``: a window and a free-ahead target
     for one request; 0 leaves both as they were."""
@@ -764,6 +1192,75 @@ class TestAdmissionHook(CustomTestCase):
         prepare.assert_called_once()
         self.assertIs(result, AddReqResult.NO_TOKEN)
 
+    def _fresh_request(self):
+        """A cache with nothing cached and a request of 4 new tokens, no host load."""
+        cache, allocator = _build_cache()
+        _attach_write_back(cache)
+        req = Req(
+            rid="fresh",
+            origin_input_text="",
+            origin_input_ids=array("q", [7] * 4),
+            sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
+        )
+        req.init_next_round_input(cache)
+        self.assertEqual((req.prefix_len, req.host_hit_length), (0, 0))
+        adder = PrefillAdder(
+            page_size=1,
+            tree_cache=cache,
+            token_to_kv_pool_allocator=allocator,
+            running_batch=None,
+            new_token_ratio=1.0,
+            rem_input_tokens=100,
+            rem_chunk_tokens=None,
+        )
+        return cache, allocator, req, adder
+
+    def test_an_extend_passed_over_takes_nothing_and_ends_no_pass(self):
+        cache, allocator, req, adder = self._fresh_request()
+        free = allocator.available_size()
+        deferral = Mock()
+        deferral.should_defer_extend.return_value = True
+        adder.host_load_deferral = deferral
+
+        with patch.object(adder, "_commit_prefill_admission") as commit:
+            result = adder.add_one_req(req, False, None)
+
+        self.assertIs(result, AddReqResult.OTHER)
+        commit.assert_not_called()
+        deferral.should_defer_load.assert_not_called()
+        deferral.should_defer_extend.assert_called_once()
+        args, kwargs = deferral.should_defer_extend.call_args
+        self.assertEqual(args, (adder, req))
+        self.assertEqual(kwargs, {"extend_len": 4, "is_chunked": False})
+        # Nothing allocated, locked or admitted.
+        self.assertEqual(adder.can_run_list, [])
+        self.assertEqual(allocator.available_size(), free)
+        self.assertEqual(cache.ongoing_load_back, {})
+
+    def test_an_extend_not_passed_over_reaches_the_unmodified_path(self):
+        cache, allocator, req, adder = self._fresh_request()
+        deferral = Mock()
+        deferral.should_defer_extend.return_value = False
+        adder.host_load_deferral = deferral
+
+        with patch.object(adder, "_commit_prefill_admission") as commit:
+            adder.add_one_req(req, False, None)
+
+        deferral.should_defer_extend.assert_called_once()
+        commit.assert_called_once()
+
+    def test_a_request_with_a_host_load_is_not_asked_about_its_extend(self):
+        cache, allocator, controller, prefix, req, adder = self._host_only_prefix()
+        deferral = Mock()
+        deferral.should_defer_load.return_value = False
+        adder.host_load_deferral = deferral
+
+        with patch.object(adder.memory_budget, "prepare_load_back", return_value=False):
+            adder.add_one_req(req, False, None)
+
+        deferral.should_defer_load.assert_called_once()
+        deferral.should_defer_extend.assert_not_called()
+
     def test_the_real_deferral_passes_over_a_load_that_must_evict(self):
         cache, allocator, controller, prefix, req, adder = self._host_only_prefix()
         # Fill the device: 4 tokens stay free, the load needs 8.
@@ -817,6 +1314,42 @@ class TestAttach(CustomTestCase):
                 self.assertEqual(
                     attach_host_load_deferral(self._scheduler()).max_passes, 2
                 )
+
+    def test_the_extend_switch_alone_attaches_a_deferral_that_defers_no_load(self):
+        with tpu_envs.SGLANG_TPU_PREFILL_DEFER_HOST_LOADS.override(False):
+            with tpu_envs.SGLANG_TPU_PREFILL_DEFER_EXTEND_EVICTIONS.override(False):
+                self.assertIsNone(attach_host_load_deferral(object()))
+            with tpu_envs.SGLANG_TPU_PREFILL_DEFER_EXTEND_EVICTIONS.override(True):
+                scheduler = self._scheduler()
+                deferral = attach_host_load_deferral(scheduler)
+                self.assertIsInstance(deferral, HostLoadDeferral)
+                self.assertEqual(
+                    (deferral.defer_loads, deferral.defer_extends), (False, True)
+                )
+                self.assertEqual((deferral.max_passes, deferral.ahead_chunks), (4, 4))
+                with tpu_envs.SGLANG_TPU_PREFILL_DEFER_EXTEND_AHEAD_CHUNKS.override(0):
+                    self.assertEqual(
+                        attach_host_load_deferral(self._scheduler()).ahead_chunks, 0
+                    )
+                # A host load is admitted as before: nothing is read or asked.
+                cache = scheduler.tree_cache
+                deferral.begin_pass()
+                self.assertFalse(
+                    deferral.should_defer_load(
+                        _stub_adder(cache, cache.token_to_kv_pool_allocator),
+                        _req("x"),
+                        load_budget=dict(_BUDGET),
+                        host_load_tokens=64,
+                    )
+                )
+                self.assertEqual(cache._write_back_copy_ahead.room_demand_tokens, 0)
+
+    def test_the_load_switch_alone_defers_no_extend(self):
+        with tpu_envs.SGLANG_TPU_PREFILL_DEFER_HOST_LOADS.override(True):
+            with tpu_envs.SGLANG_TPU_PREFILL_DEFER_EXTEND_EVICTIONS.override(False):
+                deferral = attach_host_load_deferral(self._scheduler())
+        self.assertEqual((deferral.defer_loads, deferral.defer_extends), (True, False))
+        self.assertEqual(deferral.ahead_chunks, 0)
 
     def test_engines_it_does_not_support_get_none(self):
         with tpu_envs.SGLANG_TPU_PREFILL_DEFER_HOST_LOADS.override(True):
@@ -917,6 +1450,29 @@ class TestUnifiedPoolLoadBackRoom(unittest.TestCase):
             alloc.load_back_room(16, 8, load_full_tokens=8, load_swa_tokens=0),
             (48, True),
         )
+
+    def test_extend_room_says_what_the_extend_reclaim_then_does(self):
+        alloc = self._allocator()
+        tree = _RecordingTree()
+        # 2 pages of new tokens: 2 Full + 4 * 2 SWA page ids of the 24.
+        self.assertEqual(alloc.extend_room(8), (40, True))
+        self.assertEqual(alloc.extend_room(5), (40, True))
+        alloc.evict_to_free_tokens(tree, 8)
+        self.assertEqual(tree.evictions, [])
+        # 5 pages: 25 page ids, one more than there are.
+        self.assertEqual(alloc.extend_room(20), (100, False))
+        alloc.evict_to_free_tokens(tree, 20)
+        self.assertNotEqual(tree.evictions, [])
+
+        # Pages freed under a running forward count: a forward's own allocation
+        # may take them, and the reclaim sees them as free.
+        store = alloc._page_store
+        held, store.free_pages = store.free_pages[:20], store.free_pages[20:]
+        store.held_pages.push(1, held)
+        self.assertEqual(alloc.extend_room(8), (40, True))
+        tree.evictions.clear()
+        alloc.evict_to_free_tokens(tree, 8)
+        self.assertEqual(tree.evictions, [])
 
     def test_the_budget_reads_what_its_prepare_load_back_reclaims_for(self):
         alloc = self._allocator()

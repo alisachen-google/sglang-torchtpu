@@ -954,8 +954,9 @@ def windows_retire_behind_checkpoints(tree_cache: Optional[BasePrefixCache]) -> 
 
 class PrefillAdder:
     # TPU P/D prefill (sglang_tpu/prefill_defer_host_loads.py): set by the
-    # scheduler when a host load-back that must first make room is passed over
-    # instead of making it on the admission path. None: admission is unchanged.
+    # scheduler when a host load-back that must first make room, or a request
+    # whose new tokens would make the batch evict, is passed over instead of
+    # making that room on the admission path. None: admission is unchanged.
     host_load_deferral = None
 
     def __init__(
@@ -2177,6 +2178,19 @@ class PrefillAdder:
                             req.prefix_len - req.host_loaded_length :
                         ]
                     )
+            elif (
+                self.host_load_deferral is not None
+                and self.host_load_deferral.should_defer_extend(
+                    self,
+                    req,
+                    extend_len=admission.extend_len,
+                    is_chunked=admission.is_chunked,
+                )
+            ):
+                # Its new tokens would make this batch evict, and wait: nothing
+                # was allocated, locked or admitted for it; the scheduler passes
+                # it over (take_deferred) and goes on.
+                return AddReqResult.OTHER
 
             if (
                 self.kv_shard_scratch_spec is not None

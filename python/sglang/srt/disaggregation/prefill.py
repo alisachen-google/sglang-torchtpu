@@ -969,8 +969,10 @@ class SchedulerDisaggregationPrefillMixin:
         if _is_tpu:
             from sglang_tpu.prefill_defer_host_loads import attach_host_load_deferral
 
-            # None unless SGLANG_TPU_PREFILL_DEFER_HOST_LOADS is on: batch
-            # formation then passes over a host load-back that must make room.
+            # None unless SGLANG_TPU_PREFILL_DEFER_HOST_LOADS or
+            # SGLANG_TPU_PREFILL_DEFER_EXTEND_EVICTIONS is on: batch formation
+            # then passes over a host load-back that must make room, or a
+            # request whose new tokens would make the batch evict.
             self.host_load_deferral = attach_host_load_deferral(self)
         self.result_queue = deque()
         if _is_tpu:
