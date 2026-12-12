@@ -5363,7 +5363,21 @@ class Scheduler(
             and prefill_delayer_single_pass is None
             and not adder.preempt_list
         ):
+            capped_end = resumed_req.extend_end
             adder = self._return_unshared_chunk_cap(adder, resumed_req, new_adder)
+            if host_load_deferral is not None:
+                host_load_deferral.note_chunk_cap(
+                    unused=True,
+                    memory_refusal=memory_blocked,
+                    returned_tokens=resumed_req.extend_end - capped_end,
+                )
+        elif (
+            host_load_deferral is not None
+            and resumed_req is not None
+            and adder.chunked_req_limit is not None
+            and any(req is resumed_req for req in adder.can_run_list)
+        ):
+            host_load_deferral.note_chunk_cap(unused=len(adder.can_run_list) == 1)
 
         for req in unschedulable:
             if self.disaggregation_mode == DisaggregationMode.PREFILL:

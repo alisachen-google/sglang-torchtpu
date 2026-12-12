@@ -2145,10 +2145,33 @@ class TestAllocationReserveAccounting(CustomTestCase):
             "tokens",
             line,
         )
-        self.assertIn("window reserve dropped 0; pending now 0", line)
+        self.assertIn("window reserve dropped 0; chunk sharing: chunks capped 0", line)
+        self.assertIn("; pending now 0", line)
         # The window restarts: the next line counts from here.
         self.assertEqual(deferral.stats.room_batches, 0)
         self.assertEqual(deferral._seen_reserve[4:], (1, 1))
+
+    def test_the_diag_line_says_what_chunk_sharing_capped_and_gave_back(self):
+        cache, allocator, controller, nodes, deferral = self._full_device(free=8)
+        from sglang_tpu import cache_wait_diag
+
+        # A capped chunk a waiting request joined; one nobody joined, which
+        # took the cap back after a refusal for memory; one nobody joined
+        # that something else had cut, so it took nothing back.
+        deferral.note_chunk_cap(unused=False)
+        deferral.note_chunk_cap(unused=True, memory_refusal=True, returned_tokens=7168)
+        deferral.note_chunk_cap(unused=True, returned_tokens=0)
+        deferral.stats.since -= 2 * defer_module._STATS_LOG_INTERVAL_S
+        on_rank = patch.object(cache_wait_diag, "logs_on_this_rank", return_value=True)
+        with on_rank, patch.object(defer_module.logger, "info") as info:
+            deferral.end_pass([], [])
+        line = info.call_args.args[0] % info.call_args.args[1:]
+        self.assertIn(
+            "chunk sharing: chunks capped 3, cap unused 2 (admission ended by a "
+            "refusal for memory 1), taken back 1 for 7168 tokens; pending now 0",
+            line,
+        )
+        self.assertEqual(deferral.stats.chunk_caps, 0)
 
 
 def _enable_loads(controller, allocator) -> None:

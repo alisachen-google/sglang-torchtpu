@@ -271,7 +271,7 @@ class TestHeldRowAdmission(CustomTestCase):
         self.assertEqual(built.exception.args[0], [chunk, turn])
         self.assertEqual(list(s.waiting_queue), [cold])
 
-    def _capped_pass(self, adder_class, share_limit=1024):
+    def _capped_pass(self, adder_class, share_limit=1024, deferral=None):
         """One pass over a continuing chunk that chunk sharing caps at
         `share_limit` tokens for one waiting request."""
         running = [_Req(holds_row=True)]
@@ -286,6 +286,8 @@ class TestHeldRowAdmission(CustomTestCase):
             DisaggregationMode.PREFILL, running, chunk, [waiting], adder_class
         )
         s.policy.continuing_chunk_limit = Mock(return_value=share_limit)
+        if deferral is not None:
+            s.host_load_deferral = deferral
 
         def capture(can_run_list, *args, **kwargs):
             raise _BatchBuilt(list(can_run_list))
@@ -301,6 +303,41 @@ class TestHeldRowAdmission(CustomTestCase):
                     running_batch=ScheduleBatch(reqs=running),
                 )
         return s, built.exception.args[0], chunk, waiting, adder_class.built
+
+    @staticmethod
+    def _deferral():
+        """The hooks of a write_back P/D prefill's deferral that passes nobody
+        over; it records what the pass tells it of the chunk's cap."""
+        return SimpleNamespace(
+            begin_pass=lambda waiting_queue: None,
+            with_retry=lambda candidates, adder: candidates,
+            take_deferred=lambda req: False,
+            end_pass=lambda can_run_list, waiting_queue: None,
+            note_chunk_cap=Mock(),
+        )
+
+    def test_the_deferral_is_told_what_became_of_the_cap(self):
+        class Refusing(_CappedAdder):
+            pass
+
+        class Admitting(_CappedAdder):
+            admits = True
+
+        class Cut(_CappedAdder):
+            MEMORY_LIMIT = 512
+
+        for adder_class, told in (
+            (
+                Refusing,
+                dict(unused=True, memory_refusal=True, returned_tokens=7168),
+            ),
+            (Admitting, dict(unused=False)),
+            (Cut, dict(unused=True, memory_refusal=True, returned_tokens=0)),
+        ):
+            with self.subTest(adder=adder_class.__name__):
+                deferral = self._deferral()
+                self._capped_pass(adder_class, deferral=deferral)
+                deferral.note_chunk_cap.assert_called_once_with(**told)
 
     def test_chunk_takes_back_a_cap_no_waiting_request_used(self):
         """Chunk sharing caps the continuing chunk for a waiting request that is
