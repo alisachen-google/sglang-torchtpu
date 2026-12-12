@@ -4972,7 +4972,7 @@ class Scheduler(
         # that never set it has none).
         host_load_deferral = vars(self).get("host_load_deferral")
         if host_load_deferral is not None:
-            host_load_deferral.begin_pass()
+            host_load_deferral.begin_pass(self.waiting_queue)
 
         # Check if the grammar is ready in the grammar queue
         if self.grammar_manager.has_waiting_grammars():

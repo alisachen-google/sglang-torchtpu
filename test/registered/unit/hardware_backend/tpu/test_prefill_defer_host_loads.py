@@ -7,9 +7,17 @@ of test_hicache_write_back_copy_ahead.py), a real ``PrefillBudget``, and for the
 admission hook a real ``PrefillAdder`` and ``Req``. Covers: a load that must make
 room is passed over and its room is made with no blocking wait and nothing leaving
 the device before the reduced ack; a load whose room is free is not touched; the
-bound on passes; the retry of a pass that admitted nothing; queue order of the room;
+bound on batches; the retry of a pass that admitted nothing; queue order of the room;
 the counters; that nothing exists with the switch off; and the unified pool's
 read-only room test against what its ``prepare_load_back`` then does.
+
+What a passed-over request waits for (TestDeferredHostPrefix and below): its matched
+host prefix is host-locked and survives host pressure; the pin is released when the
+request is admitted, leaves the queue, or the cache is reset, and dropped when the
+host tier is stuck; the room's copies take free host room only, and a request whose
+room the host tier cannot take that way is not passed over; no new room is asked
+for behind an earlier demand's copies; a chunked prefill does not start ahead of a
+passed-over host load.
 
 SGLANG_TPU_PREFILL_DEFER_EXTEND_EVICTIONS (TestExtendDeferral and below): a request
 without a host load whose new tokens would make the batch evict is passed over while
@@ -316,7 +324,7 @@ class TestHostLoadDeferral(CustomTestCase):
     def setUp(self):
         _install_copy_ahead(self)
 
-    def _full_device(self, *, free: int = 4, max_passes: int = 4):
+    def _full_device(self, *, free: int = 4, max_batches: int = 4):
         """Seven device-only leaves of 8 tokens and one that leaves ``free`` tokens
         free; no copy is issued yet."""
         cache, allocator = _build_cache()
@@ -328,7 +336,7 @@ class TestHostLoadDeferral(CustomTestCase):
         deferral = HostLoadDeferral(
             cache=cache,
             copy_ahead=cache._write_back_copy_ahead,
-            max_passes=max_passes,
+            max_batches=max_batches,
         )
         return cache, allocator, controller, nodes, deferral
 
@@ -443,19 +451,19 @@ class TestHostLoadDeferral(CustomTestCase):
         self.assertEqual(self._evicted(cache, nodes), nodes[1:2])
         self.assertEqual(controller.waits, [])
 
-    def test_a_request_is_passed_over_in_at_most_max_passes_passes(self):
+    def test_a_request_is_passed_over_while_at_most_max_batches_are_launched(self):
         cache, allocator, controller, nodes, deferral = self._full_device(
-            free=4, max_passes=3
+            free=4, max_batches=3
         )
         adder = _stub_adder(cache, allocator)
-        x = _req("x")
+        x, z = _req("x"), _req("z")
         passed_over = []
-        # The copies never land: the room is never free.
+        # The copies never land: the room is never free. Every pass forms a batch.
         for _ in range(6):
-            deferral.begin_pass()
+            deferral.begin_pass([x, z])
             passed_over.append(self._defer(deferral, adder, x))
             deferral.take_deferred(x)
-            deferral.end_pass([], [x])
+            deferral.end_pass([z], [x, z])
 
         self.assertEqual(passed_over, [True, True, True, False, False, False])
         self.assertEqual(deferral.stats.expired, 1)
@@ -464,9 +472,65 @@ class TestHostLoadDeferral(CustomTestCase):
         # Still queued: it stays known, so it is never passed over again.
         self.assertEqual(deferral.num_pending, 1)
 
-    def test_max_passes_zero_never_passes_over(self):
+    def test_batches_of_passes_that_do_not_reach_the_request_count(self):
         cache, allocator, controller, nodes, deferral = self._full_device(
-            free=4, max_passes=0
+            free=4, max_batches=3
+        )
+        adder = _stub_adder(cache, allocator)
+        x, z = _req("x"), _req("z")
+        deferral.begin_pass([x, z])
+        self.assertTrue(self._defer(deferral, adder, x))
+        deferral.take_deferred(x)
+        deferral.end_pass([z], [x, z])
+        # Two passes that end before x's place in the queue (a chunked prefill
+        # that spends the pass's budget): each launches a batch, x is not asked.
+        for _ in range(2):
+            deferral.begin_pass([x, z])
+            deferral.end_pass([z], [x, z])
+
+        # Three batches were launched while x was passed over: no more.
+        deferral.begin_pass([x, z])
+        self.assertFalse(self._defer(deferral, adder, x))
+        self.assertEqual(deferral.stats.expired, 1)
+        self.assertEqual(deferral.stats.deferrals, 1)
+        self.assertEqual(deferral.stats.batches_while_pending, 3)
+
+    def test_a_pass_that_forms_no_batch_is_followed_by_one_that_passes_nobody_over(
+        self,
+    ):
+        cache, allocator, controller, nodes, deferral = self._full_device(free=4)
+        adder = _stub_adder(cache, allocator)
+        x = _req("x")
+        passed_over = []
+        # The passes end at a request behind x that is refused, with nothing
+        # admitted: no batch, and no retry inside the pass.
+        for _ in range(4):
+            deferral.begin_pass([x])
+            passed_over.append(self._defer(deferral, adder, x))
+            deferral.take_deferred(x)
+            deferral.end_pass([], [x])
+
+        # No batch ran ahead of x, so the bound is not used up; every other pass
+        # gives x the unmodified path.
+        self.assertEqual(passed_over, [True, False, True, False])
+        self.assertEqual(deferral.stats.expired, 0)
+        self.assertEqual(deferral.stats.batches_while_pending, 0)
+
+    def test_a_pass_that_returns_early_does_not_use_up_the_unmodified_pass(self):
+        cache, allocator, controller, nodes, deferral = self._full_device(free=4)
+        adder = _stub_adder(cache, allocator)
+        x = _req("x")
+        deferral.begin_pass([x])
+        self.assertTrue(self._defer(deferral, adder, x))
+        deferral.end_pass([], [x])
+        # A pass that returns before the admission loop (no end_pass).
+        deferral.begin_pass([x])
+        deferral.begin_pass([x])
+        self.assertFalse(self._defer(deferral, adder, x))
+
+    def test_max_batches_zero_never_passes_over(self):
+        cache, allocator, controller, nodes, deferral = self._full_device(
+            free=4, max_batches=0
         )
         deferral.begin_pass()
         self.assertFalse(
@@ -612,6 +676,7 @@ class TestHostLoadDeferral(CustomTestCase):
         x = _req("x")
         from sglang_tpu import cache_wait_diag
 
+        z = _req("z")
         for on_log_rank in (False, True):
             deferral.begin_pass()
             self._defer(deferral, adder, x)
@@ -620,13 +685,17 @@ class TestHostLoadDeferral(CustomTestCase):
                 cache_wait_diag, "logs_on_this_rank", return_value=on_log_rank
             )
             with on_rank, patch.object(defer_module.logger, "info") as info:
-                deferral.end_pass([], [x])
+                deferral.end_pass([z], [x, z])
             self.assertEqual(info.call_count, int(on_log_rank))
             # The window restarts either way.
             self.assertEqual(deferral.stats.deferrals, 0)
         line = info.call_args.args[0] % info.call_args.args[1:]
         self.assertIn("Prefill defer diag over", line)
         self.assertIn("requests deferred 0 in 1 deferrals", line)
+        self.assertIn("reached the bound of 4 batches 0", line)
+        self.assertIn("host pins taken 0, released 0, held now 0", line)
+        self.assertIn("the host tier could not take the room 0", line)
+        self.assertIn("lost their prefix while deferred 0", line)
         self.assertIn("pending now 1", line)
 
 
@@ -650,7 +719,7 @@ class TestExtendDeferral(CustomTestCase):
         _install_copy_ahead(self)
 
     def _full_device(
-        self, *, free: int = 4, max_passes: int = 4, ahead_chunks: int = 0
+        self, *, free: int = 4, max_batches: int = 4, ahead_chunks: int = 0
     ):
         """Seven device-only leaves of 8 tokens and one that leaves ``free`` tokens
         free; no copy is issued yet. Page size 1: an extend of n tokens makes
@@ -664,7 +733,7 @@ class TestExtendDeferral(CustomTestCase):
         deferral = HostLoadDeferral(
             cache=cache,
             copy_ahead=cache._write_back_copy_ahead,
-            max_passes=max_passes,
+            max_batches=max_batches,
             defer_extends=True,
             ahead_chunks=ahead_chunks,
         )
@@ -847,9 +916,9 @@ class TestExtendDeferral(CustomTestCase):
         deferral.begin_pass()
         self.assertFalse(self._defer(deferral, adder, _req("x"), extend=5))
 
-    def test_a_request_is_passed_over_in_at_most_max_passes_passes(self):
+    def test_a_request_is_passed_over_while_at_most_max_batches_are_launched(self):
         cache, allocator, controller, nodes, deferral = self._full_device(
-            free=4, max_passes=3
+            free=4, max_batches=3
         )
         x = _req("x")
         z = _extend_req("z", extend=1)
@@ -1270,7 +1339,7 @@ class TestAdmissionHook(CustomTestCase):
         req.init_next_round_input(cache)
         self.assertEqual((req.prefix_len, req.host_hit_length), (0, 8))
         deferral = HostLoadDeferral(
-            cache=cache, copy_ahead=cache._write_back_copy_ahead, max_passes=4
+            cache=cache, copy_ahead=cache._write_back_copy_ahead, max_batches=4
         )
         deferral.begin_pass()
         adder.host_load_deferral = deferral
@@ -1290,6 +1359,545 @@ class TestAdmissionHook(CustomTestCase):
         self.assertEqual([n for n in nodes if _node(cache, n).evicted], [])
 
 
+class TestDeferredHostPrefix(CustomTestCase):
+    """What a passed-over request waits for is kept: its matched host prefix is
+    host-locked from the pass that passes it over until it is admitted, leaves the
+    queue, or the cache is reset; and the pins never wedge the host tier."""
+
+    def setUp(self):
+        _install_copy_ahead(self)
+
+    def _host_prefix_and_full_device(self, **deferral_kwargs):
+        """A [1] * 8 prefix on host only and unpinned, a device with 4 tokens
+        free, a real request extending the prefix, and a real adder with the
+        deferral, whose pass has begun."""
+        cache, allocator = _build_cache()
+        controller = _attach_write_back(cache)
+        prefix = _insert(cache, allocator, [1] * 8)
+        cache.check_hicache_events()
+        controller.land_all()
+        cache.check_hicache_events()
+        cache.evict(EvictParams(num_tokens=8))
+        # The window lets go of the copy of a node that left the device.
+        cache.check_hicache_events()
+        self.assertTrue(_node(cache, prefix).evicted)
+        self.assertEqual(self._host_locks(cache, prefix), 0)
+        nodes = [_insert(cache, allocator, [i + 2] * 8) for i in range(7)]
+        nodes.append(_insert(cache, allocator, [9] * 4))
+        self.assertEqual(allocator.available_size(), 4)
+        req = Req(
+            rid="host-hit",
+            origin_input_text="",
+            origin_input_ids=array("q", [1] * 8 + [7] * 4),
+            sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
+        )
+        req.init_next_round_input(cache)
+        self.assertEqual((req.prefix_len, req.host_hit_length), (0, 8))
+        adder = PrefillAdder(
+            page_size=1,
+            tree_cache=cache,
+            token_to_kv_pool_allocator=allocator,
+            running_batch=None,
+            new_token_ratio=1.0,
+            rem_input_tokens=100,
+            rem_chunk_tokens=None,
+        )
+        deferral = HostLoadDeferral(
+            cache=cache,
+            copy_ahead=cache._write_back_copy_ahead,
+            max_batches=4,
+            **deferral_kwargs,
+        )
+        adder.host_load_deferral = deferral
+        deferral.begin_pass([req])
+        return cache, allocator, controller, prefix, req, adder, deferral
+
+    @staticmethod
+    def _host_locks(cache, node_id) -> int:
+        return _node(cache, node_id).component_data[FULL].host_lock_ref
+
+    def _pass_over(self, adder, deferral, req) -> None:
+        """One ``add_one_req`` that passes ``req`` over for its host load, after
+        the match the scheduler makes on every pass."""
+        req.init_next_round_input(adder.tree_cache)
+        with patch.object(
+            adder.memory_budget, "prepare_load_back", return_value=False
+        ) as prepare:
+            result = adder.add_one_req(req, False, None)
+        self.assertIs(result, AddReqResult.OTHER)
+        prepare.assert_not_called()
+        self.assertTrue(deferral.take_deferred(req))
+
+    def _host_hit(self, cache, req) -> int:
+        req.init_next_round_input(cache)
+        return req.host_hit_length
+
+    def test_the_prefix_of_a_passed_over_request_survives_host_pressure(self):
+        (cache, allocator, controller, prefix, req, adder, deferral) = (
+            self._host_prefix_and_full_device()
+        )
+        self._pass_over(adder, deferral, req)
+        deferral.end_pass([], [req])
+
+        # Pinned by the deferral alone: the adder's own host lock is gone.
+        self.assertEqual(deferral.num_pinned, 1)
+        self.assertEqual(self._host_locks(cache, prefix), 1)
+        self.assertEqual(deferral.stats.pins_taken, 1)
+        # Device pages are not held: nothing of the request is on device.
+        self.assertTrue(
+            all(cd.lock_ref == 0 for cd in _node(cache, prefix).component_data)
+        )
+
+        # Host pressure: an eviction of everything the host tier may give up.
+        self.assertEqual(cache.evict_host(KV_SIZE), 0)
+        self.assertEqual(self._host_hit(cache, req), 8)
+        self.assertEqual(deferral.stats.lost_prefix, 0)
+
+    def test_an_unpinned_host_prefix_is_what_host_pressure_takes(self):
+        """The premise of the test above: without the pin the prefix goes."""
+        (cache, allocator, controller, prefix, req, adder, deferral) = (
+            self._host_prefix_and_full_device()
+        )
+        self.assertEqual(cache.evict_host(KV_SIZE), 8)
+        self.assertEqual(self._host_hit(cache, req), 0)
+
+    def test_the_pin_is_released_when_the_request_is_admitted(self):
+        (cache, allocator, controller, prefix, req, adder, deferral) = (
+            self._host_prefix_and_full_device()
+        )
+        self._pass_over(adder, deferral, req)
+        deferral.end_pass([], [req])
+        self.assertEqual(self._host_locks(cache, prefix), 1)
+
+        # The pass that admits it: the pin is held through the admission and
+        # released at the end of the pass.
+        deferral.begin_pass([req])
+        self.assertEqual(self._host_locks(cache, prefix), 1)
+        deferral.end_pass([req], [req])
+
+        self.assertEqual(deferral.num_pinned, 0)
+        self.assertEqual(deferral.num_pending, 0)
+        self.assertEqual(self._host_locks(cache, prefix), 0)
+        stats = deferral.stats
+        self.assertEqual((stats.pins_taken, stats.pins_released), (1, 1))
+        self.assertEqual(stats.admitted, 1)
+
+    def test_the_pin_is_released_when_the_request_leaves_the_queue(self):
+        for at_end_of_pass in (False, True):
+            (cache, allocator, controller, prefix, req, adder, deferral) = (
+                self._host_prefix_and_full_device()
+            )
+            self._pass_over(adder, deferral, req)
+            deferral.end_pass([], [req])
+            self.assertEqual(self._host_locks(cache, prefix), 1)
+
+            # Aborted while queued: the next pass does not find it.
+            if at_end_of_pass:
+                deferral.begin_pass()
+                self.assertEqual(self._host_locks(cache, prefix), 1)
+                deferral.end_pass([], [])
+            else:
+                # Also a pass that returns before the admission loop.
+                deferral.begin_pass([])
+
+            self.assertEqual(deferral.num_pinned, 0)
+            self.assertEqual(deferral.num_pending, 0)
+            self.assertEqual(self._host_locks(cache, prefix), 0)
+            stats = deferral.stats
+            self.assertEqual((stats.pins_taken, stats.pins_released), (1, 1))
+            self.assertEqual(stats.left_queue, 1)
+
+    def test_a_request_passed_over_again_is_not_pinned_twice(self):
+        (cache, allocator, controller, prefix, req, adder, deferral) = (
+            self._host_prefix_and_full_device()
+        )
+        other = _req("other")
+        self._pass_over(adder, deferral, req)
+        deferral.end_pass([other], [req, other])
+        deferral.begin_pass([req, other])
+        self._pass_over(adder, deferral, req)
+        deferral.end_pass([other], [req, other])
+
+        self.assertEqual(self._host_locks(cache, prefix), 1)
+        self.assertEqual(deferral.stats.pins_taken, 1)
+        self.assertEqual(deferral.stats.deferrals, 2)
+
+    def test_a_cache_reset_releases_the_pins_first(self):
+        (cache, allocator, controller, prefix, req, adder, deferral) = (
+            self._host_prefix_and_full_device()
+        )
+        defer_module._release_pins_before_reset(cache, deferral)
+        self._pass_over(adder, deferral, req)
+        deferral.end_pass([], [req])
+        seen = []
+
+        def upstream(reset_cache):
+            # The nodes still exist here, and nothing of the deferral holds them.
+            seen.append((deferral.num_pinned, self._host_locks(cache, prefix)))
+
+        with patch.object(UnifiedRadixCache, "reset", side_effect=upstream) as reset:
+            cache.reset()
+
+        reset.assert_called_once_with(cache)
+        self.assertEqual(seen, [(0, 0)])
+        self.assertEqual(deferral.stats.pins_released, 1)
+        # The request is still queued and known; a later pass-over pins it again.
+        self.assertEqual(deferral.num_pending, 1)
+
+    def test_pins_are_dropped_and_nobody_is_passed_over_when_the_host_is_stuck(self):
+        (cache, allocator, controller, prefix, req, adder, deferral) = (
+            self._host_prefix_and_full_device()
+        )
+        other = _req("other")
+        self._pass_over(adder, deferral, req)
+        deferral.end_pass([other], [req, other])
+        self.assertEqual(deferral.num_pinned, 1)
+
+        # Everything on host is pinned or in flight, and no page is free.
+        controller.host.used = controller.host.capacity
+        self.assertEqual(len(cache.tree_core.evictable_host_leaves), 0)
+        deferral.begin_pass([req, other])
+
+        self.assertEqual(deferral.num_pinned, 0)
+        self.assertEqual(self._host_locks(cache, prefix), 0)
+        self.assertEqual(deferral.stats.pins_dropped_stuck, 1)
+        # The unmodified path in this pass, not another wait.
+        req.init_next_round_input(cache)
+        with patch.object(
+            adder.memory_budget, "prepare_load_back", return_value=False
+        ) as prepare:
+            result = adder.add_one_req(req, False, None)
+        prepare.assert_called_once()
+        self.assertIs(result, AddReqResult.NO_TOKEN)
+        self.assertFalse(deferral.take_deferred(req))
+
+    def test_a_window_copy_the_host_had_no_room_for_drops_the_pins(self):
+        (cache, allocator, controller, prefix, req, adder, deferral) = (
+            self._host_prefix_and_full_device()
+        )
+        other = _req("other")
+        self._pass_over(adder, deferral, req)
+        deferral.end_pass([other], [req, other])
+
+        cache._write_back_copy_ahead.num_host_full += 1
+        deferral.begin_pass([req, other])
+
+        self.assertEqual(deferral.num_pinned, 0)
+        self.assertEqual(deferral.stats.pins_dropped_stuck, 1)
+        # Seen once: the next pass may pass over, and pin, again.
+        deferral.end_pass([other], [req, other])
+        deferral.begin_pass([req, other])
+        self._pass_over(adder, deferral, req)
+        self.assertEqual(deferral.num_pinned, 1)
+
+    def test_a_request_that_lost_its_prefix_while_passed_over_is_counted(self):
+        (cache, allocator, controller, prefix, req, adder, deferral) = (
+            self._host_prefix_and_full_device()
+        )
+        other = _req("other")
+        self._pass_over(adder, deferral, req)
+        deferral.end_pass([other], [req, other])
+        # What the pin prevents, forced: the pins are dropped (as with the host
+        # tier stuck), then host pressure.
+        deferral.release_all_pins()
+        self.assertEqual(cache.evict_host(KV_SIZE), 8)
+        self.assertEqual(self._host_hit(cache, req), 0)
+
+        # No host load is left: the adder asks about its extend.
+        deferral.begin_pass([req, other])
+        self.assertFalse(
+            deferral.should_defer_extend(adder, req, extend_len=12, is_chunked=False)
+        )
+        # Counted once, and apart from a loss under the pin, which stays 0.
+        deferral.should_defer_extend(adder, req, extend_len=12, is_chunked=False)
+        self.assertEqual(deferral.stats.lost_unpinned, 1)
+        self.assertEqual(deferral.stats.lost_prefix, 0)
+
+    def test_the_diag_line_counts_the_pins(self):
+        (cache, allocator, controller, prefix, req, adder, deferral) = (
+            self._host_prefix_and_full_device()
+        )
+        from sglang_tpu import cache_wait_diag
+
+        self._pass_over(adder, deferral, req)
+        deferral.stats.since -= 2 * defer_module._STATS_LOG_INTERVAL_S
+        on_rank = patch.object(cache_wait_diag, "logs_on_this_rank", return_value=True)
+        with on_rank, patch.object(defer_module.logger, "info") as info:
+            deferral.end_pass([], [req])
+        line = info.call_args.args[0] % info.call_args.args[1:]
+        self.assertIn("host pins taken 1, released 0, held now 1", line)
+        self.assertIn("dropped with the host tier stuck on 0 passes", line)
+        self.assertIn("lost their prefix while deferred 0", line)
+
+
+class TestRoomSparesTheHostTier(CustomTestCase):
+    """The copies a room demand adds take free host room only, and a request whose
+    room the host tier cannot take that way is not passed over."""
+
+    def setUp(self):
+        _install_copy_ahead(self)
+
+    def _queued_prefix_and_full_host(self, **deferral_kwargs):
+        """A [1] * 8 prefix on host only, which a queued request no pass has
+        matched yet would load; seven device-only leaves of 8 tokens, 8 tokens
+        free; a standing window of 8 tokens; and a host tier with 8 tokens free."""
+        cache, allocator = _build_cache()
+        controller = _attach_write_back(cache, copy_ahead_tokens=8)
+        _insert(cache, allocator, [1] * 8)
+        cache.check_hicache_events()
+        controller.land_all()
+        cache.check_hicache_events()
+        cache.evict(EvictParams(num_tokens=8))
+        cache.check_hicache_events()
+        nodes = [_insert(cache, allocator, [i + 2] * 8) for i in range(7)]
+        self.assertEqual(allocator.available_size(), 8)
+        controller.host.capacity = 16
+        self.assertEqual(controller.host.available_size(), 8)
+        queued = Req(
+            rid="queued",
+            origin_input_text="",
+            origin_input_ids=array("q", [1] * 8 + [7] * 4),
+            sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
+        )
+        deferral = HostLoadDeferral(
+            cache=cache,
+            copy_ahead=cache._write_back_copy_ahead,
+            max_batches=4,
+            **deferral_kwargs,
+        )
+        return cache, allocator, controller, nodes, queued, deferral
+
+    def _host_hit(self, cache, req) -> int:
+        req.init_next_round_input(cache)
+        return req.host_hit_length
+
+    @staticmethod
+    def _defer(deferral, adder, req, *, tokens: int) -> bool:
+        return deferral.should_defer_load(
+            adder, req, load_budget=dict(_BUDGET), host_load_tokens=tokens
+        )
+
+    def test_a_room_the_host_cannot_take_is_refused_and_nothing_moves(self):
+        cache, allocator, controller, nodes, queued, deferral = (
+            self._queued_prefix_and_full_host()
+        )
+        copy_ahead = cache._write_back_copy_ahead
+        self.assertTrue(copy_ahead.demand_spares_host)
+        adder = _stub_adder(cache, allocator)
+        x = _req("x")
+        deferral.begin_pass([x])
+
+        # 32 tokens to load, 8 free: 24 to free, three victims, the first inside
+        # the standing window. The other two need 16 tokens of host room; 8 are
+        # free and the rest would come out of the queued request's prefix.
+        self.assertFalse(self._defer(deferral, adder, x, tokens=32))
+
+        self.assertEqual(deferral.stats.refused_host, 1)
+        self.assertEqual(deferral.num_pending, 0)
+        self.assertEqual(copy_ahead.room_demand_tokens, 0)
+        self.assertEqual(copy_ahead.pending_node_ids, set())
+        self.assertEqual(controller.host.available_size(), 8)
+        self.assertEqual(self._host_hit(cache, queued), 8)
+
+    def test_a_room_inside_the_standing_window_is_not_refused(self):
+        cache, allocator, controller, nodes, queued, deferral = (
+            self._queued_prefix_and_full_host()
+        )
+        copy_ahead = cache._write_back_copy_ahead
+        adder = _stub_adder(cache, allocator)
+        x = _req("x")
+        deferral.begin_pass([x])
+
+        # 16 to load, 8 free: one victim, which the standing window copies anyway.
+        self.assertTrue(self._defer(deferral, adder, x, tokens=16))
+
+        self.assertEqual(deferral.stats.refused_host, 0)
+        self.assertEqual(copy_ahead.pending_node_ids, set(nodes[:1]))
+        self.assertEqual(self._host_hit(cache, queued), 8)
+
+    def test_with_the_switch_on_the_room_evicts_from_the_host_tier(self):
+        cache, allocator, controller, nodes, queued, deferral = (
+            self._queued_prefix_and_full_host(room_evicts_host=True)
+        )
+        copy_ahead = cache._write_back_copy_ahead
+        self.assertFalse(copy_ahead.demand_spares_host)
+        adder = _stub_adder(cache, allocator)
+        x = _req("x")
+        deferral.begin_pass([x])
+
+        self.assertTrue(self._defer(deferral, adder, x, tokens=32))
+
+        # The second victim's copy took the queued request's prefix out of host.
+        self.assertEqual(deferral.stats.refused_host, 0)
+        self.assertEqual(copy_ahead.pending_node_ids, set(nodes[:2]))
+        self.assertEqual(self._host_hit(cache, queued), 0)
+
+    def test_a_demand_copy_is_issued_into_free_host_room_only(self):
+        cache, allocator, controller, nodes, queued, deferral = (
+            self._queued_prefix_and_full_host()
+        )
+        copy_ahead = cache._write_back_copy_ahead
+        # The window itself, whatever asked: a demand of 32 with 8 free.
+        copy_ahead.room_demand_tokens = 32
+        self.assertEqual(copy_ahead.demand_host_tokens(), 16)
+
+        cache.check_hicache_events()
+
+        # The standing window's victim is copied into the 8 free tokens; the two
+        # the demand adds are left to their own eviction.
+        self.assertEqual(copy_ahead.pending_node_ids, set(nodes[:1]))
+        self.assertEqual(copy_ahead.num_copies_spared, 2)
+        self.assertEqual(copy_ahead.num_host_full, 0)
+        self.assertEqual(self._host_hit(cache, queued), 8)
+
+    def test_without_a_demand_the_window_evicts_from_the_host_as_before(self):
+        cache, allocator, controller, nodes, queued, deferral = (
+            self._queued_prefix_and_full_host()
+        )
+        copy_ahead = cache._write_back_copy_ahead
+        copy_ahead.copy_ahead_tokens = 16
+
+        cache.check_hicache_events()
+
+        # Both victims are inside the standing window: its copies are unchanged.
+        self.assertEqual(copy_ahead.pending_node_ids, set(nodes[:2]))
+        self.assertEqual(copy_ahead.num_copies_spared, 0)
+        self.assertEqual(self._host_hit(cache, queued), 0)
+
+
+class TestBusyCopyChannel(CustomTestCase):
+    """No new room is asked for while the window has more copies in flight than
+    the threshold; a request already passed over is not affected."""
+
+    def setUp(self):
+        _install_copy_ahead(self)
+
+    def _full_device(self, **deferral_kwargs):
+        cache, allocator = _build_cache()
+        controller = _attach_write_back(cache)
+        nodes = [_insert(cache, allocator, [i + 1] * 8) for i in range(7)]
+        nodes.append(_insert(cache, allocator, [9] * 4))
+        deferral = HostLoadDeferral(
+            cache=cache,
+            copy_ahead=cache._write_back_copy_ahead,
+            max_batches=4,
+            **deferral_kwargs,
+        )
+        return cache, allocator, controller, nodes, deferral
+
+    @staticmethod
+    def _defer(deferral, adder, req, **kwargs) -> bool:
+        return deferral.should_defer_load(
+            adder, req, load_budget=dict(_BUDGET), host_load_tokens=8, **kwargs
+        )
+
+    def test_the_window_counts_its_copies_in_flight_until_the_reduced_ack(self):
+        cache, allocator, controller, nodes, deferral = self._full_device()
+        copy_ahead = cache._write_back_copy_ahead
+        self.assertEqual(copy_ahead.standing_window_tokens(), 16)
+        self.assertEqual(copy_ahead.inflight_copy_tokens(), 0)
+        cache.check_hicache_events()
+        self.assertEqual(copy_ahead.inflight_copy_tokens(), 16)
+        # Landed on this rank is not acknowledged on every rank.
+        controller.land_all()
+        self.assertEqual(copy_ahead.inflight_copy_tokens(), 16)
+        cache.check_hicache_events()
+        self.assertEqual(copy_ahead.inflight_copy_tokens(), 0)
+
+    def test_no_new_room_is_asked_for_above_the_threshold(self):
+        cache, allocator, controller, nodes, deferral = self._full_device(
+            busy_copy_tokens=8
+        )
+        copy_ahead = cache._write_back_copy_ahead
+        adder = _stub_adder(cache, allocator)
+        # The standing window's 16 tokens are in flight.
+        cache.check_hicache_events()
+        x = _req("x")
+        deferral.begin_pass([x])
+
+        self.assertFalse(self._defer(deferral, adder, x))
+
+        self.assertEqual(deferral.stats.refused_busy, 1)
+        self.assertEqual(deferral.num_pending, 0)
+        self.assertEqual(copy_ahead.room_demand_tokens, 0)
+
+        # Acknowledged: the channel is free again.
+        controller.land_all()
+        cache.check_hicache_events()
+        deferral.begin_pass([x])
+        # Not refused: its room is asked for (and the acknowledged victims make
+        # it at once).
+        self.assertFalse(self._defer(deferral, adder, _req("y")))
+        self.assertEqual(deferral.stats.refused_busy, 1)
+        self.assertEqual(deferral.stats.made_ready, 1)
+
+    def test_the_standing_window_alone_is_not_busy_and_zero_turns_it_off(self):
+        for busy_copy_tokens in (None, 0):
+            cache, allocator, controller, nodes, deferral = self._full_device(
+                busy_copy_tokens=busy_copy_tokens
+            )
+            adder = _stub_adder(cache, allocator)
+            cache.check_hicache_events()
+            x = _req("x")
+            deferral.begin_pass([x])
+            self.assertTrue(self._defer(deferral, adder, x))
+            self.assertEqual(deferral.stats.refused_busy, 0)
+
+    def test_a_request_already_passed_over_is_not_refused(self):
+        cache, allocator, controller, nodes, deferral = self._full_device(
+            busy_copy_tokens=8
+        )
+        adder = _stub_adder(cache, allocator)
+        x, z = _req("x"), _req("z")
+        deferral.begin_pass([x, z])
+        self.assertTrue(self._defer(deferral, adder, x))
+        deferral.end_pass([z], [x, z])
+
+        # Its own room's copies are what is in flight.
+        deferral.begin_pass([x, z])
+        self.assertTrue(self._defer(deferral, adder, x))
+        self.assertEqual(deferral.stats.refused_busy, 0)
+
+    def test_a_chunked_prefill_does_not_start_ahead_of_a_passed_over_load(self):
+        cache, allocator, controller, nodes, deferral = self._full_device()
+        adder = _stub_adder(cache, allocator)
+        deferral.begin_pass()
+        # Nothing is passed over yet: a first chunk is admitted.
+        self.assertFalse(
+            deferral.should_defer_extend(
+                adder, _req("w"), extend_len=2, is_chunked=True
+            )
+        )
+        self.assertTrue(self._defer(deferral, adder, _req("x")))
+
+        # Host loads only: an extend is not looked at, unless it would hold the
+        # chunk slot ahead of x.
+        self.assertFalse(
+            deferral.should_defer_extend(
+                adder, _req("y"), extend_len=2, is_chunked=False
+            )
+        )
+        self.assertTrue(
+            deferral.should_defer_extend(
+                adder, _req("c"), extend_len=2, is_chunked=True
+            )
+        )
+        self.assertEqual(deferral.stats.extend_held_back, 1)
+        # Likewise a host load whose room is free but that would start a chunked
+        # prefill.
+        self.assertTrue(
+            deferral.should_defer_load(
+                adder,
+                _req("l"),
+                load_budget=dict(_BUDGET),
+                host_load_tokens=0,
+                is_chunked=True,
+            )
+        )
+        self.assertEqual(deferral.stats.held_back, 1)
+        self.assertEqual(deferral.num_pending, 3)
+
+
 class TestAttach(CustomTestCase):
     def _scheduler(self, *, copy_ahead=True, mode=DisaggregationMode.PREFILL):
         cache, allocator = _build_cache()
@@ -1307,12 +1915,27 @@ class TestAttach(CustomTestCase):
 
     def test_switch_on_attaches_with_the_bound_of_the_env_var(self):
         with tpu_envs.SGLANG_TPU_PREFILL_DEFER_HOST_LOADS.override(True):
-            deferral = attach_host_load_deferral(self._scheduler())
+            scheduler = self._scheduler()
+            self.assertNotIn("reset", vars(scheduler.tree_cache))
+            deferral = attach_host_load_deferral(scheduler)
             self.assertIsInstance(deferral, HostLoadDeferral)
-            self.assertEqual(deferral.max_passes, 4)
-            with tpu_envs.SGLANG_TPU_PREFILL_DEFER_HOST_LOADS_MAX_PASSES.override(2):
+            self.assertEqual(deferral.max_batches, 4)
+            # The room's copies spare the host tier, the window's standing size
+            # is the busy threshold, and a cache reset lets go of the pins first.
+            self.assertFalse(deferral.room_evicts_host)
+            self.assertTrue(
+                scheduler.tree_cache._write_back_copy_ahead.demand_spares_host
+            )
+            self.assertIsNone(deferral.busy_copy_tokens)
+            self.assertIn("reset", vars(scheduler.tree_cache))
+            with tpu_envs.SGLANG_TPU_PREFILL_DEFER_ROOM_EVICTS_HOST.override(True):
+                with tpu_envs.SGLANG_TPU_PREFILL_DEFER_BUSY_COPY_TOKENS.override(0):
+                    other = attach_host_load_deferral(self._scheduler())
+            self.assertTrue(other.room_evicts_host)
+            self.assertEqual(other.busy_copy_tokens, 0)
+            with tpu_envs.SGLANG_TPU_PREFILL_DEFER_HOST_LOADS_MAX_BATCHES.override(2):
                 self.assertEqual(
-                    attach_host_load_deferral(self._scheduler()).max_passes, 2
+                    attach_host_load_deferral(self._scheduler()).max_batches, 2
                 )
 
     def test_the_extend_switch_alone_attaches_a_deferral_that_defers_no_load(self):
@@ -1326,7 +1949,7 @@ class TestAttach(CustomTestCase):
                 self.assertEqual(
                     (deferral.defer_loads, deferral.defer_extends), (False, True)
                 )
-                self.assertEqual((deferral.max_passes, deferral.ahead_chunks), (4, 4))
+                self.assertEqual((deferral.max_batches, deferral.ahead_chunks), (4, 4))
                 with tpu_envs.SGLANG_TPU_PREFILL_DEFER_EXTEND_AHEAD_CHUNKS.override(0):
                     self.assertEqual(
                         attach_host_load_deferral(self._scheduler()).ahead_chunks, 0

@@ -2094,6 +2094,7 @@ class PrefillAdder:
                             req,
                             load_budget=load_budget,
                             host_load_tokens=full_load_tokens,
+                            is_chunked=admission.is_chunked,
                         )
                     ):
                         # Nothing was reclaimed, allocated or queued for it: the

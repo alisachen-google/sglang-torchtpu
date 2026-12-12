@@ -584,18 +584,33 @@ class TpuEnvs:
     # backup to be acknowledged, or wait for a running forward to release held
     # pages), admits the requests behind it, and has the copy-ahead window and the
     # free-ahead walk make that room without waiting; the request is admitted by the
-    # unmodified path in a later pass, once the room is free. Needs write_back
+    # unmodified path in a later pass, once the room is free. While it is passed
+    # over its matched prefix is pinned in the host tier. Needs write_back
     # copy-ahead. See ``prefill_defer_host_loads``. Off: admission is unchanged.
     SGLANG_TPU_PREFILL_DEFER_HOST_LOADS = EnvBool(False)
-    # Formation passes one request may be passed over before it takes the
-    # unmodified (waiting) path; each pass forms at most one batch.
-    SGLANG_TPU_PREFILL_DEFER_HOST_LOADS_MAX_PASSES = EnvInt(4)
+    # Batches that may be launched while one request is passed over; after that
+    # every pass that reaches it gives it the unmodified (waiting) path. Counted
+    # whether or not the pass that formed a batch reached the request. (Replaces
+    # ..._MAX_PASSES, which counted only the passes that passed the request over.)
+    SGLANG_TPU_PREFILL_DEFER_HOST_LOADS_MAX_BATCHES = EnvInt(4)
+    # Off: the copies made for a passed-over request's room take free host room
+    # only, so they evict no host prefix a queued request may be about to load,
+    # and a request whose room the host tier cannot take that way is not passed
+    # over. On: those copies evict from the host tier as an eviction's own backups
+    # do (pinned prefixes excepted).
+    SGLANG_TPU_PREFILL_DEFER_ROOM_EVICTS_HOST = EnvBool(False)
+    # No new room is asked for (the request takes the unmodified path) while the
+    # copy-ahead window has more than this many tokens of copies issued and not
+    # acknowledged on every rank. Unset: the window's standing size, so only an
+    # earlier demand's copies count. 0: never refused.
+    SGLANG_TPU_PREFILL_DEFER_BUSY_COPY_TOKENS = EnvInt(None)
     # The same for a queued request without a host load-back whose new tokens would
     # make the batch being formed evict (its allocation in prepare_for_extend waits
     # for a victim's backup): it is passed over while the batch so far fits in free
     # pages, its room is asked of free-ahead and the copy-ahead window, and it is
     # admitted by the unmodified path once the room is free or after the bound
-    # above, which it shares. A batch that has to evict anyway takes it as before.
+    # above, which it shares, as it does the two switches after it. A batch that
+    # has to evict anyway takes it as before.
     # See ``prefill_defer_host_loads``. Off: admission is unchanged.
     SGLANG_TPU_PREFILL_DEFER_EXTEND_EVICTIONS = EnvBool(False)
     # With SGLANG_TPU_PREFILL_DEFER_EXTEND_EVICTIONS: when a batch leaves a request

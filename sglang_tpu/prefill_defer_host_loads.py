@@ -20,8 +20,9 @@ How: ``SGLANG_TPU_PREFILL_DEFER_HOST_LOADS=1`` (off by default) on a P/D prefill
      would have taken are copied now without waiting, and the free-ahead walk
      demotes them at the HiCache poll once their copies carry the acknowledgement
      of every rank. A later pass finds the room free and admits the request by the
-     unmodified path. Nothing of the request is loaded, reserved, locked or made
-     visible while it is passed over: it is a queued request like any other.
+     unmodified path. Nothing of the request is loaded or reserved on device, and
+     nothing of it is made visible, while it is passed over; only its matched
+     prefix is pinned in the host tier (see the rules).
 
 Rules (the reasons are next to each check):
   * Page safety is that of the paths used, none of which is changed: a victim
@@ -31,23 +32,66 @@ Rules (the reasons are next to each check):
     until the ack, and the load itself, its copy targets and the forward that
     waits for it are the unmodified admission of a later pass.
   * Every decision reads state every rank shares: the waiting queue and its
-    order, the tree, the allocators' free and held page counts (held pages change
-    only when a forward is formed or its result processed), the pass counter kept
-    here, and, through ``free_ahead``, acks reaped from the MIN-reduced count. No
-    clock and no local event enters a decision; the clock is for the log line.
-  * No starvation: a request is passed over in at most ``max_passes`` formation
-    passes (``SGLANG_TPU_PREFILL_DEFER_HOST_LOADS_MAX_PASSES``, default 4), each
-    of which forms at most one batch; after that it takes the unmodified path at
-    its place in the queue. A pass that reaches the end of the queue with nothing
-    admitted tries the passed-over requests again at once, unmodified, in queue
-    order: with nothing else to run, waiting for the room is what the engine
-    should do. Requests keep their queue order otherwise; only the oldest
+    order, the tree, the allocators' and host pools' free and held page counts
+    (held pages change only when a forward is formed or its result processed),
+    the counters kept here, the window copies in flight (counted at issue,
+    forgotten at the reduced ack), and, through ``free_ahead``, acks reaped from
+    the MIN-reduced count. No clock and no local event enters a decision; the
+    clock is for the log line.
+  * No starvation. The bound is on batches: a request is passed over only while
+    fewer than ``max_batches`` batches
+    (``SGLANG_TPU_PREFILL_DEFER_HOST_LOADS_MAX_BATCHES``, default 4) have been
+    launched since it was first passed over, whether or not the passes that
+    formed them reached it (a pass that only continues a chunked prefill, or
+    that ends before its place in the queue, launches a batch all the same).
+    After that every pass that reaches it gives it the unmodified path at its
+    place in the queue. A pass that forms no batch does not leave it passed
+    over either: one that reaches the end of the queue with nothing admitted
+    tries the passed-over requests again at once, unmodified, in queue order
+    (with nothing else to run, waiting for the room is what the engine should
+    do), and one that ends earlier is followed by a pass that passes nobody
+    over. Requests keep their queue order otherwise; only the oldest
     passed-over request's room is asked for, so the room is made in queue order.
+    A request that would start a chunked prefill is not admitted ahead of a
+    request passed over in the same pass: it would hold the one chunk slot, for
+    its whole prompt, in passes that never reach the older request.
+  * What a passed-over request waits for is kept. Its matched prefix is
+    host-locked, every node of the path and every component (so its window
+    slice too), by the lock the load path and the offload to decode DRAM use
+    (``lock_host_path``), from the pass that first passes it over until the end
+    of the pass that admits it, by which time the load holds its own locks; or
+    until the start or end of the first pass that no longer finds it in the
+    waiting queue (aborted, or taken out by something else); or until the cache
+    is reset. A host lock holds host pages only: nothing of the request is on
+    device, and its device prefix, if any, is evicted as before. Every rank
+    takes and releases the pins in the same passes.
+  * The room does not push out what queued requests need. The copies the room
+    demand adds (victims past the standing copy-ahead window) are issued only
+    into free host room (``WriteBackCopyAhead.demand_spares_host``): they evict
+    nothing from the host tier, so not the prefix of a queued request either,
+    whether or not a pass has matched it yet. When the host tier cannot take
+    them that way the request is not passed over: it takes the unmodified path
+    in this pass. ``SGLANG_TPU_PREFILL_DEFER_ROOM_EVICTS_HOST=1`` lifts this
+    (the room's copies then evict from the host tier as an eviction's would;
+    pinned prefixes are still safe, prefixes of requests no pass has matched are
+    not).
+  * Pins cannot wedge the host tier. When the host tier is stuck (a window copy
+    found no host room even after evicting all it may, or no host leaf is
+    evictable and no page is free) every pin is released at the start of the
+    pass and that pass passes nobody over: the unmodified path, not a wait.
+  * No new room while the copy channel is busy. A request that would be the one
+    to ask for room is not passed over for the first time while the window has
+    more copies in flight than its standing size allows, that is, while an
+    earlier demand's copies have not been acknowledged: its room's copies would
+    queue behind them and its load behind both.
+    ``SGLANG_TPU_PREFILL_DEFER_BUSY_COPY_TOKENS`` sets the threshold (0: off).
   * Off, or on a cache without copy-ahead: no ``HostLoadDeferral`` exists and
     every hook is skipped.
 
 Limits: the load's own host-to-device copy is still issued at admission and the
-forward of that batch still waits for it; a load that is short only of draft
+forward of that batch still waits for it; the host prefix of a queued request
+that was never passed over is not pinned (the room's copies spare it, other host
+evictions take it as before); a load that is short only of draft
 sidecar pages, a request without a host load whose allocation must evict (unless
 the switch below is on), and a load on a budget this cannot read (see ``_room``)
 are admitted as before.
@@ -69,7 +113,7 @@ pages evicts there, and a victim without a host copy is waited for. So:
     unmodified, and its own eviction then finds its victims unlocked, in order).
   * A request that would start a chunked prefill is not admitted ahead of a
     request passed over in the same pass: it would hold the one chunk slot for
-    its whole prompt. It is passed over too, and counts its own passes.
+    its whole prompt. It is passed over too, under its own bound.
   * Chunks ahead (``SGLANG_TPU_PREFILL_DEFER_EXTEND_AHEAD_CHUNKS``, default 4,
     0: off): a batch that leaves a request mid-prompt is followed by that
     request's next chunks, which ``add_chunked_req`` admits unconditionally, so
@@ -114,16 +158,39 @@ _STATS_LOG_INTERVAL_S = 60.0
 class _Deferred:
     """A queued request that has been passed over and is not yet admitted."""
 
-    __slots__ = ("passes", "batches", "expired", "extend")
+    __slots__ = (
+        "passes",
+        "batches",
+        "expired",
+        "extend",
+        "matched_tokens",
+        "lost",
+        "pin_node",
+        "pins",
+        "pin_dropped",
+    )
 
-    def __init__(self, *, extend: bool = False) -> None:
+    def __init__(self, *, extend: bool = False, matched_tokens: int = 0) -> None:
         # Passed over for its extend's eviction, not for a host load.
         self.extend = extend
-        # Formation passes that passed it over; the starvation bound counts these.
+        # Formation passes that passed it over.
         self.passes = 0
-        # Batches formed (and so launched) since it was first passed over.
+        # Batches formed (and so launched) since it was first passed over; the
+        # starvation bound counts these.
         self.batches = 0
         self.expired = False
+        # Cached tokens (device prefix and host hit) its match found when it was
+        # first passed over for its host load, and whether a later match found
+        # fewer.
+        self.matched_tokens = matched_tokens
+        self.lost = False
+        # The matched node whose path is host-locked, and the locks
+        # (``unlock_host_path`` takes them); None: nothing is pinned.
+        self.pin_node: Optional[int] = None
+        self.pins: Optional[list] = None
+        # Its pin was let go while it was still queued (host tier stuck, cache
+        # reset): from then on it is a queued request like any other.
+        self.pin_dropped = False
 
 
 class _Stats:
@@ -164,6 +231,23 @@ class _Stats:
         # Passes that asked the window for the next chunks' room, and the tokens.
         self.ahead_passes = 0
         self.ahead_tokens = 0
+        # Host prefixes pinned and unpinned (a request whose match moved is
+        # pinned again), and passes that dropped every pin with the host stuck.
+        self.pins_taken = 0
+        self.pins_released = 0
+        self.pins_dropped_stuck = 0
+        # Not passed over: the host tier could not take the room's copies
+        # without evicting; the window had an earlier demand's copies in flight.
+        self.refused_host = 0
+        self.refused_busy = 0
+        # Requests whose later match found fewer cached tokens than the match
+        # they were first passed over with: under their pin (must stay 0), and
+        # after their pin was dropped with the host tier stuck or the cache reset.
+        self.lost_prefix = 0
+        self.lost_unpinned = 0
+        # Host loads passed over so as not to start a chunked prefill ahead of
+        # an older passed-over request.
+        self.held_back = 0
         self.since = time.monotonic()
 
 
@@ -175,14 +259,27 @@ class HostLoadDeferral:
         *,
         cache: UnifiedRadixCache,
         copy_ahead: WriteBackCopyAhead,
-        max_passes: int,
+        max_batches: int,
         defer_loads: bool = True,
         defer_extends: bool = False,
         ahead_chunks: int = 0,
+        room_evicts_host: bool = False,
+        busy_copy_tokens: Optional[int] = None,
     ) -> None:
         self._cache = cache
         self._copy_ahead = copy_ahead
-        self.max_passes = max(0, int(max_passes))
+        # Batches launched while a request is passed over, at most.
+        self.max_batches = max(0, int(max_batches))
+        # Whether the room's copies may evict from the host tier
+        # (SGLANG_TPU_PREFILL_DEFER_ROOM_EVICTS_HOST); the window is told.
+        self.room_evicts_host = room_evicts_host
+        copy_ahead.demand_spares_host = not room_evicts_host
+        # Window copies in flight above which no new room is asked for; None:
+        # the window's standing size; 0: never refused.
+        self.busy_copy_tokens = busy_copy_tokens
+        self._copies_busy = False
+        # ``WriteBackCopyAhead.num_host_full`` as of the last pass.
+        self._seen_host_full = copy_ahead.num_host_full
         # SGLANG_TPU_PREFILL_DEFER_HOST_LOADS / _DEFER_EXTEND_EVICTIONS.
         self.defer_loads = defer_loads
         self.defer_extends = defer_extends
@@ -198,21 +295,30 @@ class HostLoadDeferral:
         self._pass_deferred: list[Req] = []
         # The request add_one_req just passed over, until the scheduler takes it.
         self._last_deferred: Optional[Req] = None
-        # True in the tail of a pass that admitted nothing: no more passing over.
-        self._retrying = False
+        # True when this pass passes nobody over (any more): the tail of a pass
+        # that admitted nothing, the pass after one that formed no batch and
+        # could not try its passed-over requests again, a pass that found the
+        # host tier stuck.
+        self._no_pass_over = False
+        self._no_pass_over_next = False
         self._warned_unsupported = False
         self.stats = _Stats()
 
     # ----- the formation pass ---------------------------------------------------
 
-    def begin_pass(self) -> None:
-        """Start of ``_get_new_batch_prefill_raw``. The room asked for in the last
-        pass has served the HiCache poll that ran since; a request passed over
-        again in this pass asks again, so a request that left the queue, or that
-        the pass no longer reaches, keeps no reserve."""
+    def begin_pass(self, waiting_queue: Optional[Iterable[Req]] = None) -> None:
+        """Start of ``_get_new_batch_prefill_raw``, which runs it on every pass,
+        also one that returns before the admission loop; ``waiting_queue`` is the
+        queue as the pass finds it. The room asked for in the last pass has
+        served the HiCache poll that ran since; a request passed over again in
+        this pass asks again, so a request that left the queue, or that the pass
+        no longer reaches, keeps no reserve; one that left the queue keeps no
+        pin either."""
         self._pass_deferred.clear()
         self._last_deferred = None
-        self._retrying = False
+        # Kept until a pass reaches ``end_pass``: a pass that returns before the
+        # admission loop does not use it up.
+        self._no_pass_over = self._no_pass_over_next
         self._room_req = None
         self._room_tokens = 0
         copy_ahead = self._copy_ahead
@@ -220,6 +326,20 @@ class HostLoadDeferral:
         copy_ahead.extend_room_demand_tokens = 0
         copy_ahead.extend_copy_demand_tokens = 0
         self.stats.passes += 1
+        if waiting_queue is not None:
+            self._forget_departed(waiting_queue)
+        if self._host_tier_stuck():
+            # Pins must not be what keeps the host tier from making room: let
+            # go of all of them and take the unmodified path in this pass.
+            self._no_pass_over = True
+            if self.release_all_pins():
+                self.stats.pins_dropped_stuck += 1
+        threshold = self.busy_copy_tokens
+        if threshold is None:
+            threshold = copy_ahead.standing_window_tokens()
+        self._copies_busy = (
+            threshold > 0 and copy_ahead.inflight_copy_tokens() > threshold
+        )
 
     def should_defer_load(
         self,
@@ -228,13 +348,50 @@ class HostLoadDeferral:
         *,
         load_budget: dict,
         host_load_tokens: int,
+        is_chunked: bool = False,
     ) -> bool:
         """Whether ``req``, about to prepare its host load-back with
         ``load_budget``, is passed over in this pass. Called with the request's
-        device prefix and its host match locked, as ``prepare_load_back`` is."""
-        if not self.defer_loads or not self._may_pass_over(adder, req):
+        device prefix and its host match locked, as ``prepare_load_back`` is;
+        ``is_chunked``: its admission would start a chunked prefill."""
+        if not self.defer_loads:
             return False
         entry = self._pending.get(req.rid)
+        self._note_match(req, entry)
+        if not self._may_pass_over(adder, req):
+            return False
+        if not self._load_waits_for_room(
+            adder, req, entry, load_budget, host_load_tokens
+        ):
+            if not (is_chunked and self._pass_deferred):
+                return False
+            # It would hold the chunk slot, for its whole prompt, ahead of an
+            # older request passed over in this pass.
+            self.stats.held_back += 1
+        if entry is None:
+            entry = self._pending[req.rid] = _Deferred(
+                matched_tokens=_matched_tokens(req)
+            )
+            self.stats.requests += 1
+        # Before anything else can run: the host prefix it waits for stays.
+        self._pin(req, entry)
+        entry.passes += 1
+        self.stats.deferrals += 1
+        self._pass_deferred.append(req)
+        self._last_deferred = req
+        return True
+
+    def _load_waits_for_room(
+        self,
+        adder: PrefillAdder,
+        req: Req,
+        entry: Optional[_Deferred],
+        load_budget: dict,
+        host_load_tokens: int,
+    ) -> bool:
+        """Whether the load must first make room and that room is to be made off
+        the admission path; asks for the room when ``req`` is the oldest such
+        request of the pass. False: the load takes the unmodified path now."""
         room = self._room(adder, load_budget, host_load_tokens)
         if room is None:
             self.stats.unsupported += 1
@@ -245,25 +402,29 @@ class HostLoadDeferral:
                 self.stats.ready += 1
             return False
         copy_ahead = self._copy_ahead
-        if copy_ahead.room_demand_tokens == 0 and self._room_req is None:
-            # The oldest request passed over in this pass: start its room now.
-            # Victims already copied and acknowledged leave at once; the rest are
-            # copied without waiting and leave at a later HiCache poll.
-            copy_ahead.room_demand_tokens = target
-            copy_ahead.free_ahead()
-            copy_ahead.refill()
-            self._cache.flush_pending_backups()
-            _, ready = self._room(adder, load_budget, host_load_tokens)
-            if ready:
-                self.stats.made_ready += 1
-                return False
-        if entry is None:
-            entry = self._pending[req.rid] = _Deferred()
-            self.stats.requests += 1
-        entry.passes += 1
-        self.stats.deferrals += 1
-        self._pass_deferred.append(req)
-        self._last_deferred = req
+        if copy_ahead.room_demand_tokens != 0 or self._room_req is not None:
+            # An older request's room is being made; this one's comes after.
+            return True
+        if entry is None and not self._pass_deferred and self._copies_busy:
+            # It would be the one to ask for room, behind an earlier demand's
+            # copies: see the module docstring.
+            self.stats.refused_busy += 1
+            return False
+        # The oldest request passed over in this pass: start its room now.
+        # Victims already copied and acknowledged leave at once; the rest are
+        # copied without waiting and leave at a later HiCache poll.
+        copy_ahead.room_demand_tokens = target
+        if self._host_cannot_take_room():
+            copy_ahead.room_demand_tokens = 0
+            self.stats.refused_host += 1
+            return False
+        copy_ahead.free_ahead()
+        copy_ahead.refill()
+        self._cache.flush_pending_backups()
+        _, ready = self._room(adder, load_budget, host_load_tokens)
+        if ready:
+            self.stats.made_ready += 1
+            return False
         return True
 
     def should_defer_extend(
@@ -277,10 +438,25 @@ class HostLoadDeferral:
         """Whether ``req``, selected for an extend of ``extend_len`` tokens with no
         host load, is passed over in this pass. Called before the request is
         committed, with its device prefix locked."""
-        if not self.defer_extends or not self._may_pass_over(adder, req):
-            return False
         stats = self.stats
         entry = self._pending.get(req.rid)
+        # A request passed over for its host load that comes here has none left.
+        self._note_match(req, entry)
+        if not self.defer_extends:
+            if not (
+                self.defer_loads
+                and is_chunked
+                and self._pass_deferred
+                and self._may_pass_over(adder, req)
+            ):
+                return False
+            # Host loads only: its extend's eviction is not looked at, but it
+            # would hold the chunk slot, for its whole prompt, ahead of an older
+            # request passed over in this pass.
+            stats.extend_held_back += 1
+            return self._pass_over_extend(req, entry)
+        if not self._may_pass_over(adder, req):
+            return False
         page_size = adder.page_size
         # What prepare_for_extend makes room for: the batch's new tokens and a
         # page for each of its requests (StaticKVStorage.take_extend; sharded
@@ -306,10 +482,19 @@ class HostLoadDeferral:
             return False
         copy_ahead = self._copy_ahead
         if not self._pass_deferred:
+            if entry is None and self._copies_busy:
+                # It would be the one to ask for room, behind an earlier
+                # demand's copies: see the module docstring.
+                stats.refused_busy += 1
+                return False
             # The oldest request passed over in this pass. Victims already copied
             # and acknowledged leave now, as its own eviction would have them;
             # the copies of the rest are issued at the end of the pass.
             copy_ahead.extend_room_demand_tokens = target
+            if self._host_cannot_take_room():
+                copy_ahead.extend_room_demand_tokens = 0
+                stats.refused_host += 1
+                return False
             copy_ahead.free_ahead()
             if self._extend_room(total)[1]:
                 copy_ahead.extend_room_demand_tokens = 0
@@ -322,7 +507,7 @@ class HostLoadDeferral:
     def _may_pass_over(self, adder: PrefillAdder, req: Req) -> bool:
         """Whether ``req`` may still be passed over in this pass at all."""
         if (
-            self._retrying
+            self._no_pass_over
             # Both have already recorded this candidate (sharded scratch pages,
             # the delayer's negotiation): admission must go through.
             or adder.kv_shard_scratch_spec is not None
@@ -330,12 +515,12 @@ class HostLoadDeferral:
         ):
             return False
         entry = self._pending.get(req.rid)
-        if entry is not None and entry.passes >= self.max_passes:
+        if entry is not None and entry.batches >= self.max_batches:
             if not entry.expired:
                 entry.expired = True
                 self.stats.expired += 1
             return False
-        return entry is not None or self.max_passes > 0
+        return entry is not None or self.max_batches > 0
 
     def _pass_over_extend(self, req: Req, entry: Optional[_Deferred]) -> bool:
         if entry is None:
@@ -361,7 +546,7 @@ class HostLoadDeferral:
         yield from candidates
         if adder.can_run_list or not self._pass_deferred:
             return
-        self._retrying = True
+        self._no_pass_over = True
         self.stats.retried += 1
         yield from list(self._pass_deferred)
 
@@ -377,17 +562,19 @@ class HostLoadDeferral:
                 entry = self._pending.pop(req.rid, None)
                 if entry is None:
                     continue
+                # Admitted: the load, if any, holds its own locks by now.
+                self._unpin(entry)
                 stats.admitted += 1
                 stats.extend_admitted += entry.extend
                 stats.admitted_batches += entry.batches
                 stats.admitted_passes += entry.passes
                 stats.max_batches = max(stats.max_batches, entry.batches)
-        if self._pending:
-            queued = {req.rid for req in waiting_queue}
-            for rid in [rid for rid in self._pending if rid not in queued]:
-                # Aborted, or taken out of the queue by something else.
-                del self._pending[rid]
-                stats.left_queue += 1
+        self._forget_departed(waiting_queue)
+        # A pass that formed no batch and ended before it could try its
+        # passed-over requests again: the next one passes nobody over.
+        self._no_pass_over_next = (
+            not formed and bool(self._pass_deferred) and not self._no_pass_over
+        )
         if formed and self._pending:
             stats.batches_while_pending += 1
             for entry in self._pending.values():
@@ -395,6 +582,100 @@ class HostLoadDeferral:
         if self.defer_extends:
             self._ask_extend_room(can_run_list)
         self._maybe_log()
+
+    def _forget_departed(self, waiting_queue: Iterable[Req]) -> None:
+        """Drop, and unpin, the passed-over requests no longer in the queue."""
+        if not self._pending:
+            return
+        queued = {req.rid for req in waiting_queue}
+        for rid in [rid for rid in self._pending if rid not in queued]:
+            # Aborted, or taken out of the queue by something else.
+            self._unpin(self._pending.pop(rid))
+            self.stats.left_queue += 1
+
+    # ----- the host pin of a passed-over request --------------------------------
+
+    def _pin(self, req: Req, entry: _Deferred) -> None:
+        """Host-lock the path of ``req``'s matched node, unless it already is:
+        a host eviction takes no node of it, and no window slice, until
+        ``_unpin``. A match that moved is locked before the old one is let go."""
+        node_id = getattr(req, "best_match_node", None)
+        if node_id is None or node_id == entry.pin_node:
+            return
+        from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
+            lock_host_path,
+        )
+
+        cache = self._cache
+        locks = lock_host_path(cache, cache.tree_core.node_by_id(node_id))
+        self._unpin(entry)
+        entry.pin_node = node_id
+        entry.pins = locks
+        self.stats.pins_taken += 1
+
+    def _unpin(self, entry: _Deferred) -> None:
+        if entry.pin_node is None:
+            return
+        from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
+            unlock_host_path,
+        )
+
+        unlock_host_path(self._cache, entry.pins)
+        entry.pin_node = None
+        entry.pins = None
+        self.stats.pins_released += 1
+
+    def release_all_pins(self) -> int:
+        """Unpin every passed-over request; the pins released. The requests stay
+        known (their bound goes on) and are pinned again if passed over again.
+        Before a cache reset, and when the host tier is stuck."""
+        released = 0
+        for entry in self._pending.values():
+            if entry.pin_node is not None:
+                self._unpin(entry)
+                entry.pin_dropped = True
+                released += 1
+        return released
+
+    @property
+    def num_pinned(self) -> int:
+        return sum(entry.pin_node is not None for entry in self._pending.values())
+
+    def _note_match(self, req: Req, entry: Optional[_Deferred]) -> None:
+        """Count a request passed over for its host load whose match now finds
+        fewer cached tokens than when it was first passed over."""
+        if entry is None or entry.extend or entry.lost:
+            return
+        if _matched_tokens(req) < entry.matched_tokens:
+            entry.lost = True
+            if entry.pin_dropped:
+                self.stats.lost_unpinned += 1
+            else:
+                self.stats.lost_prefix += 1
+
+    def _host_cannot_take_room(self) -> bool:
+        """Whether the copies of the room just asked of the window would have to
+        evict from the host tier, and may not."""
+        if self.room_evicts_host:
+            return False
+        copy_ahead = self._copy_ahead
+        return copy_ahead.demand_host_tokens() > copy_ahead.host_free_tokens()
+
+    def _host_tier_stuck(self) -> bool:
+        """Whether the host tier can make no room: a window copy found none even
+        after evicting all it may since the last pass, or nothing is evictable
+        and no page is free. Only asked while something is pinned."""
+        copy_ahead = self._copy_ahead
+        host_full = copy_ahead.num_host_full
+        moved = host_full != self._seen_host_full
+        self._seen_host_full = host_full
+        if not self.num_pinned:
+            return False
+        cache = self._cache
+        return moved or (
+            not cache.tree_core.evictable_host_leaves
+            and copy_ahead.host_free_tokens() < cache.page_size
+        )
 
     def _ask_extend_room(self, can_run_list: list) -> None:
         """End of a pass: the room of the request passed over for its extend, and
@@ -509,12 +790,17 @@ class HostLoadDeferral:
                 "%d batches / %d passes in all, at most %d batches; batches "
                 "launched with a deferred request pending %d; host loads with "
                 "room free %d, with room freed at once %d; retried with nothing "
-                "else to run %d, reached the bound of %d passes %d, left the "
-                "queue %d, budget not read %d; extends: requests deferred %d in "
-                "%d deferrals, admitted after deferral %d, room free %d, freed "
-                "at once %d, admitted into a batch that evicts anyway %d, held "
-                "behind a deferred request %d, next chunks' room asked on %d "
-                "passes for %d tokens; pending now %d",
+                "else to run %d, reached the bound of %d batches %d, left the "
+                "queue %d, budget not read %d; host pins taken %d, released %d, "
+                "held now %d, dropped with the host tier stuck on %d passes; "
+                "deferrals refused: the host tier could not take the room %d, "
+                "copies in flight %d; lost their prefix while deferred %d (and "
+                "after their pin was dropped %d); host loads held behind a "
+                "deferred request %d; extends: requests "
+                "deferred %d in %d deferrals, admitted after deferral %d, room "
+                "free %d, freed at once %d, admitted into a batch that evicts "
+                "anyway %d, held behind a deferred request %d, next chunks' room "
+                "asked on %d passes for %d tokens; pending now %d",
                 span,
                 stats.passes,
                 stats.batches,
@@ -528,10 +814,19 @@ class HostLoadDeferral:
                 stats.ready,
                 stats.made_ready,
                 stats.retried,
-                self.max_passes,
+                self.max_batches,
                 stats.expired,
                 stats.left_queue,
                 stats.unsupported,
+                stats.pins_taken,
+                stats.pins_released,
+                self.num_pinned,
+                stats.pins_dropped_stuck,
+                stats.refused_host,
+                stats.refused_busy,
+                stats.lost_prefix,
+                stats.lost_unpinned,
+                stats.held_back,
                 stats.extend_requests,
                 stats.extend_deferrals,
                 stats.extend_admitted,
@@ -544,6 +839,25 @@ class HostLoadDeferral:
                 len(self._pending),
             )
         stats.reset()
+
+
+def _matched_tokens(req: Any) -> int:
+    """Cached tokens the request's match found: its device prefix and host hit,
+    as ``add_one_req`` holds them before a load."""
+    return int(getattr(req, "prefix_len", 0) or 0) + int(
+        getattr(req, "host_hit_length", 0) or 0
+    )
+
+
+def _release_pins_before_reset(cache: Any, deferral: HostLoadDeferral) -> None:
+    """Have ``cache.reset`` let go of the deferral's host pins first, while the
+    nodes they lock still exist. On this cache object only."""
+
+    def reset(*args, **kwargs):
+        deferral.release_all_pins()
+        return type(cache).reset(cache, *args, **kwargs)
+
+    cache.reset = reset
 
 
 def deferral_unsupported_reason(scheduler: Any) -> Optional[str]:
@@ -577,29 +891,36 @@ def attach_host_load_deferral(scheduler: Any) -> Optional[HostLoadDeferral]:
         logger.warning("Prefill host-load and extend deferral is off: %s.", reason)
         return None
     cache = scheduler.tree_cache
-    max_passes = tpu_envs.SGLANG_TPU_PREFILL_DEFER_HOST_LOADS_MAX_PASSES.get()
+    max_batches = tpu_envs.SGLANG_TPU_PREFILL_DEFER_HOST_LOADS_MAX_BATCHES.get()
     ahead_chunks = tpu_envs.SGLANG_TPU_PREFILL_DEFER_EXTEND_AHEAD_CHUNKS.get()
     deferral = HostLoadDeferral(
         cache=cache,
         copy_ahead=cache._write_back_copy_ahead,
-        max_passes=4 if max_passes is None else max_passes,
+        max_batches=0 if max_batches is None else max_batches,
         defer_loads=defer_loads,
         defer_extends=defer_extends,
         ahead_chunks=0 if ahead_chunks is None else ahead_chunks,
+        room_evicts_host=bool(tpu_envs.SGLANG_TPU_PREFILL_DEFER_ROOM_EVICTS_HOST.get()),
+        busy_copy_tokens=tpu_envs.SGLANG_TPU_PREFILL_DEFER_BUSY_COPY_TOKENS.get(),
     )
+    _release_pins_before_reset(cache, deferral)
     if defer_loads:
         logger.info(
             "Prefill host-load deferral: a queued request whose host load-back "
-            "must first make room is passed over for at most %d formation passes.",
-            deferral.max_passes,
+            "must first make room is passed over while at most %d batches are "
+            "launched, its host prefix pinned; the room's copies %s.",
+            deferral.max_batches,
+            "may evict from the host tier"
+            if deferral.room_evicts_host
+            else "take free host room only",
         )
     if defer_extends:
         logger.info(
             "Prefill extend deferral: a queued request whose new tokens would "
-            "make the batch evict is passed over for at most %d formation "
-            "passes; the room of the next %d chunks of a request left "
+            "make the batch evict is passed over while at most %d batches are "
+            "launched; the room of the next %d chunks of a request left "
             "mid-prompt is copied ahead.",
-            deferral.max_passes,
+            deferral.max_batches,
             deferral.ahead_chunks,
         )
     return deferral
