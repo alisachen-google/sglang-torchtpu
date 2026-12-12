@@ -2078,7 +2078,8 @@ class TestEarlyHostLoad(CustomTestCase):
             stack.extend(node.children.values())
             value = node.component_data[FULL].value
             if value is not None:
-                indices.update(value.tolist())
+                # The root's value is a plain list; the other nodes hold tensors.
+                indices.update(value.tolist() if hasattr(value, "tolist") else value)
         return indices
 
     def test_the_copy_is_issued_into_free_pages_the_tree_does_not_name(self):
