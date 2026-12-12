@@ -77,6 +77,18 @@ tokens to have available, on top of that room): the victims of the next allocati
 are copied ahead and stay on device until an eviction takes them. Both size the Full
 window and, when the SWA order has one, that window as well.
 
+Host-sparing demands (``demand_spares_host``, set by ``prefill_defer_host_loads``
+unless SGLANG_TPU_PREFILL_DEFER_ROOM_EVICTS_HOST is on; False otherwise). The copies
+a demand adds, those of victims past the standing window of either order, are issued
+only into host room that is free: such a copy never evicts from the host tier, so a
+demand cannot push out a host prefix a queued request is about to load. A victim it
+leaves uncopied is backed up by its own eviction, as before the demand. The standing
+window's copies are unchanged. ``demand_host_tokens`` is the Full host room those
+copies would take now, read only; ``inflight_copy_tokens`` and
+``standing_window_tokens`` say how much the window has in flight (pending marks are
+cleared only by the reduced ack, so every rank reads the same) and how much it may
+have without a demand.
+
 Batched window backups (``SGLANG_TPU_HICACHE_EVICT_BATCH_WINDOW_BACKUPS=1``, off by
 default). The Full device walk of an eviction already queues its victims' copies and
 waits once (``UnifiedRadixCache._evict_device_walk``). The window (SWA) walk does
@@ -197,6 +209,14 @@ class WriteBackCopyAhead:
         # More Full-KV tokens the next prefill extends need available, on top of
         # the extend room: a window size only; 0: none. Set on formation passes.
         self.extend_copy_demand_tokens = 0
+        # Whether the copies a demand adds past the standing window are issued
+        # only into free host room (never evicting from the host tier).
+        self.demand_spares_host = False
+        # Such copies left to the victim's own eviction: the host had no room.
+        self.num_copies_spared = 0
+        # Window copies the host tier had no room for even after evicting all
+        # it may. Counted where the copy is tried, the same on every rank.
+        self.num_host_full = 0
         # Whether a window (SWA) eviction issues its victims' backups together
         # and waits once (SGLANG_TPU_HICACHE_EVICT_BATCH_WINDOW_BACKUPS).
         self.batch_window_backups = batch_window_backups
@@ -295,6 +315,43 @@ class WriteBackCopyAhead:
         held = getattr(pool, "held_pages", None)
         return 0 if held is None else held.num_pages * self._cache.page_size
 
+    def host_free_tokens(self) -> int:
+        """Full-KV tokens the host tier can take without evicting."""
+        return self._cache.cache_controller.mem_pool_host.available_size()
+
+    def inflight_copy_tokens(self) -> int:
+        """Tokens of window copies issued and not yet acknowledged on every rank,
+        both orders. The same on every rank: a copy is counted when issued and
+        forgotten when its reduced ack is finished."""
+        return self._inflight(swa=False) + self._inflight(swa=True)
+
+    def standing_window_tokens(self) -> int:
+        """Tokens the window may have in flight with no demand set: the caps of
+        its two orders."""
+        full_cap, swa_cap, _, _ = self._window_caps()
+        return full_cap + swa_cap
+
+    def demand_host_tokens(self) -> int:
+        """Full-KV tokens of host room the copies the demands add would take now:
+        the victims of the Full order past the standing window, inside the
+        demands' window, that have no host copy and no copy in flight. Reads only.
+        (The SWA order's copies are not counted; ``_keep_copied`` holds each of
+        them to free host room all the same.)"""
+        standing_full, _, full_cap, _ = self._window_caps()
+        inflight = self._inflight(swa=False)
+        beyond = standing_full - inflight
+        needed = 0
+        for node, covered in self._full_window(
+            self._cache.tree_core, full_cap - inflight
+        ):
+            if (
+                covered > beyond
+                and not node.backuped
+                and node.write_through_pending_id is None
+            ):
+                needed += len(node.component_data[BASE_COMPONENT_TYPE].value)
+        return needed
+
     def wants_free_ahead(self) -> bool:
         """Whether ``free_ahead`` has a target: the reserve or a room demand."""
         return self.free_target_tokens() > 0 or self.extend_room_demand_tokens > 0
@@ -381,16 +438,52 @@ class WriteBackCopyAhead:
         # Before the walk, so this step's copies can take the freed host slots.
         self._release_host_locks(window=None)
         core: UnifiedTreeCore = cache.tree_core
+        standing_full, standing_swa, full_cap, swa_cap = self._window_caps()
+        self._prune_acked()
+        window: set[int] = set()
+        # Copies in flight are locked, so neither walk sees them: subtract them.
+        self._caps = {False: full_cap, True: swa_cap}
+        full_inflight = self._inflight(swa=False)
+        full_budget = self._caps[False] - full_inflight
+        if full_budget > 0:
+            self._cover_full(
+                core=core,
+                budget=full_budget,
+                window=window,
+                # Past the standing window a copy is a demand's: see the module
+                # docstring (host-sparing demands).
+                spare_host_beyond=(
+                    standing_full - full_inflight if self.demand_spares_host else None
+                ),
+            )
+        swa_inflight = self._inflight(swa=True)
+        swa_budget = self._caps[True] - swa_inflight
+        if swa_budget > 0:
+            self._cover_swa(
+                core=core,
+                budget=swa_budget,
+                window=window,
+                spare_host_beyond=(
+                    standing_swa - swa_inflight if self.demand_spares_host else None
+                ),
+            )
+        self._release_host_locks(window=window)
+
+    def _window_caps(self) -> tuple[int, int, int, int]:
+        """(Full cap, SWA cap) of the standing window, then of the window the
+        demands size: the tokens each order may have copied ahead."""
+        cache = self._cache
         # The SWA order gets either its own configured share or a reserved
         # fraction of the Full window whenever many leaves are evictable.
         full_cap = self.copy_ahead_tokens
         swa_cap = 0
-        if cache.is_swa_enabled and core.has_swa_host_pool:
+        if cache.is_swa_enabled and cache.tree_core.has_swa_host_pool:
             if self.swa_copy_ahead_tokens is None:
                 swa_cap = self.copy_ahead_tokens // _SWA_WINDOW_DIVISOR
                 full_cap = self.copy_ahead_tokens - swa_cap
             else:
                 swa_cap = self.swa_copy_ahead_tokens
+        standing_full, standing_swa = full_cap, swa_cap
         if self.room_demand_tokens > 0:
             # The victims a deferred host load-back still needs gone are copied
             # now, whatever the window's size: its eviction would copy them at
@@ -407,17 +500,7 @@ class WriteBackCopyAhead:
             full_cap = max(full_cap, extend_window)
             if swa_cap > 0:
                 swa_cap = max(swa_cap, extend_window)
-        self._prune_acked()
-        window: set[int] = set()
-        # Copies in flight are locked, so neither walk sees them: subtract them.
-        self._caps = {False: full_cap, True: swa_cap}
-        full_budget = self._caps[False] - self._inflight(swa=False)
-        if full_budget > 0:
-            self._cover_full(core=core, budget=full_budget, window=window)
-        swa_budget = self._caps[True] - self._inflight(swa=True)
-        if swa_budget > 0:
-            self._cover_swa(core=core, budget=swa_budget, window=window)
-        self._release_host_locks(window=window)
+        return standing_full, standing_swa, full_cap, swa_cap
 
     def copy_before_window_eviction(self, swa_tokens: int) -> set[int]:
         """Issue, without waiting, the host copies of the victims a window (SWA)
@@ -475,8 +558,25 @@ class WriteBackCopyAhead:
         return self._inflight_tokens[swa]
 
     def _cover_full(
-        self, *, core: UnifiedTreeCore, budget: int, window: set[int]
+        self,
+        *,
+        core: UnifiedTreeCore,
+        budget: int,
+        window: set[int],
+        spare_host_beyond: Optional[int] = None,
     ) -> None:
+        for node, covered in self._full_window(core, budget):
+            window.add(node.id)
+            self._keep_copied(
+                node,
+                swa=False,
+                evict_host=spare_host_beyond is None or covered <= spare_host_beyond,
+            )
+
+    def _full_window(self, core: UnifiedTreeCore, budget: int):
+        """The victims of the Full device order inside a window of ``budget``
+        tokens, each with the tokens covered up to and including it. A parent is
+        offered after the caller has handled its last device child."""
         full = self._cache.components[BASE_COMPONENT_TYPE]
         # The device walk's key, which skips session coverage when it is host-only.
         priority = full._device_eviction_key
@@ -496,8 +596,7 @@ class WriteBackCopyAhead:
             if covered > budget:
                 # Crossing the window's end: left to the synchronous backup.
                 break
-            window.add(node.id)
-            self._keep_copied(node, swa=False)
+            yield node, covered
             # The parent is the next victim once its last device child is gone.
             parent = node.parent
             if (
@@ -520,6 +619,7 @@ class WriteBackCopyAhead:
         budget: int,
         window: set[int],
         for_eviction: bool = False,
+        spare_host_beyond: Optional[int] = None,
     ) -> None:
         # Mirrors SWAComponent._evict_device_next_node. Copied or pinned nodes
         # count Full tokens; the rest, and candidates too large to fit, count SWA.
@@ -572,15 +672,24 @@ class WriteBackCopyAhead:
                 if candidate and covered + cost <= budget:
                     covered += cost
                     window.add(node.id)
-                    self._keep_copied(node, swa=True)
+                    self._keep_copied(
+                        node,
+                        swa=True,
+                        evict_host=(
+                            spare_host_beyond is None or covered <= spare_host_beyond
+                        ),
+                    )
                 else:
                     covered += len(cd.value)
             node = lru.get_prev_no_lock(node)
 
-    def _keep_copied(self, node: UnifiedTreeNode, *, swa: bool) -> None:
+    def _keep_copied(
+        self, node: UnifiedTreeNode, *, swa: bool, evict_host: bool = True
+    ) -> None:
         """Pin ``node``'s host copy, copying it first if its Full KV or any auxiliary
         component state is missing from host and the order's copies in flight stay
-        within its cap."""
+        within its cap. ``evict_host`` False: the copy is issued only into free
+        host room."""
         if node.write_through_pending_id is not None:
             return
         cache = self._cache
@@ -608,6 +717,16 @@ class WriteBackCopyAhead:
                 if node.backuped and node.id not in self._host_locks:
                     self._host_locks[node.id] = self._pin_full_host(node)
                 return
+            if not evict_host and not self._host_has_room(
+                node, full_tokens if needs_full else 0
+            ):
+                # A demand's copy the host tier has no free room for: making
+                # the room would evict a host prefix. The victim's own eviction
+                # backs it up, as it would with no demand.
+                self.num_copies_spared += 1
+                if node.backuped and node.id not in self._host_locks:
+                    self._host_locks[node.id] = self._pin_full_host(node)
+                return
             swa_tokens = 0
             if cache.is_swa_enabled and cache.tree_core.has_swa_host_pool:
                 swa_tokens = self._reserve_swa_host(node)
@@ -616,6 +735,8 @@ class WriteBackCopyAhead:
             written = cache._execute_and_commit_kv_backup(
                 BackupKV(node_ids=[node.id]), write_back=False
             )
+            if written is None:
+                self.num_host_full += 1
             if written is None or node.id not in cache.ongoing_write_through:
                 # Nothing queued (no host room, or nothing left to copy): keep the
                 # Full pin so the copy is retried on a later refill.
@@ -657,14 +778,33 @@ class WriteBackCopyAhead:
             node=node, result=result, lock_host=True
         ).to_dec_params()
 
-    def _reserve_swa_host(self, node: UnifiedTreeNode) -> int:
-        """Make host room for the SWA slices ``node``'s backup copies; their tokens."""
+    def _host_has_room(self, node: UnifiedTreeNode, full_tokens: int) -> bool:
+        """Whether the host tier takes a backup of ``node`` that writes
+        ``full_tokens`` of Full KV, and its unbacked window slices, into room
+        that is free now."""
         cache = self._cache
-        swa = cache.components[ComponentType.SWA]
-        needed = sum(
+        if full_tokens > self.host_free_tokens():
+            return False
+        if cache.is_swa_enabled and cache.tree_core.has_swa_host_pool:
+            pool = cache.host_pool_group.get_pool(PoolName.SWA)
+            if pool is not None and pool.available_size() < self._unbacked_swa_tokens(
+                node
+            ):
+                return False
+        return True
+
+    def _unbacked_swa_tokens(self, node: UnifiedTreeNode) -> int:
+        """Window tokens ``node``'s backup copies to host."""
+        swa = self._cache.components[ComponentType.SWA]
+        return sum(
             len(n.component_data[ComponentType.SWA].value)
             for n in swa._collect_unbacked_swa_nodes(node)
         )
+
+    def _reserve_swa_host(self, node: UnifiedTreeNode) -> int:
+        """Make host room for the SWA slices ``node``'s backup copies; their tokens."""
+        cache = self._cache
+        needed = self._unbacked_swa_tokens(node)
         pool = cache.host_pool_group.get_pool(PoolName.SWA)
         if needed and pool is not None and pool.available_size() < needed:
             cache.evict_host(num_tokens=needed, component_type=ComponentType.SWA)
