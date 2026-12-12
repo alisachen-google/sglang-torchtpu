@@ -336,12 +336,10 @@ class _Stats:
         self.reserve_window_target = 0
         # Continuing chunks that chunk sharing capped for waiting requests;
         # those no waiting request joined, and of them the passes a refusal for
-        # memory ended; the chunks that took the cap back, and the tokens.
+        # memory ended.
         self.chunk_caps = 0
         self.chunk_caps_unused = 0
         self.chunk_caps_memory_refusal = 0
-        self.chunk_caps_returned = 0
-        self.chunk_cap_tokens_returned = 0
         self.since = time.monotonic()
 
 
@@ -824,19 +822,14 @@ class HostLoadDeferral:
             self._ask_extend_room(can_run_list)
         self._maybe_log()
 
-    def note_chunk_cap(
-        self, *, unused: bool, memory_refusal: bool = False, returned_tokens: int = 0
-    ) -> None:
+    def note_chunk_cap(self, *, unused: bool, memory_refusal: bool = False) -> None:
         """The pass ran a continuing chunk that chunk sharing capped. ``unused``:
         no waiting request joined it (``memory_refusal``: a refusal for memory
-        ended admission); ``returned_tokens``: what the chunk then took back.
-        Counters for the log line only."""
+        ended admission). Counters for the log line only."""
         stats = self.stats
         stats.chunk_caps += 1
         stats.chunk_caps_unused += unused
         stats.chunk_caps_memory_refusal += unused and memory_refusal
-        stats.chunk_caps_returned += returned_tokens > 0
-        stats.chunk_cap_tokens_returned += returned_tokens
 
     def _note_batch(self, can_run_list: list) -> None:
         """A batch was formed: its new tokens size the copy-ahead window's
@@ -1129,8 +1122,8 @@ class HostLoadDeferral:
                 "its way %d, the walk covered it %d, the walk stopped at nothing "
                 "evictable %d, a copy in flight %d, a copy not issued %d, nothing "
                 "freed %d; chunk sharing: chunks capped %d, cap "
-                "unused %d (admission ended by a refusal for memory %d), taken "
-                "back %d for %d tokens; pending now %d",
+                "unused %d (admission ended by a refusal for memory %d); "
+                "pending now %d",
                 span,
                 stats.passes,
                 stats.batches,
@@ -1207,8 +1200,6 @@ class HostLoadDeferral:
                 stats.chunk_caps,
                 stats.chunk_caps_unused,
                 stats.chunk_caps_memory_refusal,
-                stats.chunk_caps_returned,
-                stats.chunk_cap_tokens_returned,
                 len(self._pending),
             )
         stats.reset()

@@ -29,7 +29,6 @@ from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Any,
-    Callable,
     Deque,
     Dict,
     List,
@@ -4844,33 +4843,6 @@ class Scheduler(
 
         return res
 
-    def _return_unshared_chunk_cap(
-        self,
-        adder: PrefillAdder,
-        chunked_req: Req,
-        new_adder: Callable[[], PrefillAdder],
-    ) -> PrefillAdder:
-        """The adder of a pass whose only request is the continuing chunk, which
-        chunk sharing capped for waiting requests that then did not join: the
-        chunk is added again, uncapped, to a fresh adder, which is returned when
-        the chunk came out longer. Otherwise (memory, a grid or a step limit cut
-        the chunk, not the cap) the first adder and its chunk stand."""
-        capped_end = chunked_req.extend_end
-        refilled = new_adder()
-        unfinished = refilled.add_chunked_req(chunked_req)
-        grown = (
-            len(refilled.can_run_list) == 1
-            and refilled.can_run_list[0] is chunked_req
-            and chunked_req.extend_end > capped_end
-        )
-        if not grown:
-            chunked_req.extend_end = capped_end
-            return adder
-        if unfinished is None:
-            # Its last chunk is in this batch.
-            move([chunked_req], self.prefill_launched_reqs)
-        return refilled
-
     def _dynamic_first_chunk_cap(self, req: Req) -> Optional[int]:
         # Predicted first-chunk size for a request behind a cached prefix, or None.
         if self.dynamic_chunk_sizer is None:
@@ -5108,38 +5080,34 @@ class Scheduler(
                 "step_limit": pending_step_limit(self),
             }
 
-        def new_adder() -> PrefillAdder:
-            adder = adder_cls(
-                # TPU DCP cuts prefill chunks at whole widened pages.
-                (
-                    self.page_size * get_parallel().attn_dcp_size
-                    if current_platform.dcp_shards_every_kv_pool()
-                    else self.page_size
-                ),
-                self.tree_cache,
-                self.token_to_kv_pool_allocator,
-                running_batch,
-                self.new_token_ratio_tracker.current,
-                self.max_prefill_tokens,
-                chunked_prefill_size,
-                running_bs if self.is_mixed_chunk else 0,
-                self.priority_scheduling_preemption_threshold,
-                max_prefill_bs=int(self.max_prefill_bs),
-                max_running_requests=self.max_running_requests,
-                prefill_max_requests=get_schedule().prefill_max_requests,
-                prefill_delayer_single_pass=prefill_delayer_single_pass,
-                dllm_config=self.dllm_config,
-                waiting_queue_len=len(self.waiting_queue),
-                prefill_tile_block_m=prefill_tile_block_m,
-                request_retirer=self.request_retirer,
-                kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
-                **adder_kwargs,
-            )
-            if host_load_deferral is not None:
-                adder.host_load_deferral = host_load_deferral
-            return adder
-
-        adder = new_adder()
+        adder = adder_cls(
+            # TPU DCP cuts prefill chunks at whole widened pages.
+            (
+                self.page_size * get_parallel().attn_dcp_size
+                if current_platform.dcp_shards_every_kv_pool()
+                else self.page_size
+            ),
+            self.tree_cache,
+            self.token_to_kv_pool_allocator,
+            running_batch,
+            self.new_token_ratio_tracker.current,
+            self.max_prefill_tokens,
+            chunked_prefill_size,
+            running_bs if self.is_mixed_chunk else 0,
+            self.priority_scheduling_preemption_threshold,
+            max_prefill_bs=int(self.max_prefill_bs),
+            max_running_requests=self.max_running_requests,
+            prefill_max_requests=get_schedule().prefill_max_requests,
+            prefill_delayer_single_pass=prefill_delayer_single_pass,
+            dllm_config=self.dllm_config,
+            waiting_queue_len=len(self.waiting_queue),
+            prefill_tile_block_m=prefill_tile_block_m,
+            request_retirer=self.request_retirer,
+            kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
+            **adder_kwargs,
+        )
+        if host_load_deferral is not None:
+            adder.host_load_deferral = host_load_deferral
 
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
@@ -5349,35 +5317,18 @@ class Scheduler(
                     continue
                 break
 
-        # Chunk sharing capped the continuing chunk for waiting requests and none
-        # of them joined: the chunk takes the room back, so the forward does not
-        # run the few tokens of the cap. Decided from the pass's own outcome,
-        # which every rank shares. Not with a prefill delayer, whose negotiation
-        # a second add would repeat, nor after a preemption.
         if (
-            resumed_req is not None
-            and len(adder.can_run_list) == 1
-            and adder.can_run_list[0] is resumed_req
-            and self.chunked_req is resumed_req
-            and adder.chunked_req_limit is not None
-            and prefill_delayer_single_pass is None
-            and not adder.preempt_list
-        ):
-            capped_end = resumed_req.extend_end
-            adder = self._return_unshared_chunk_cap(adder, resumed_req, new_adder)
-            if host_load_deferral is not None:
-                host_load_deferral.note_chunk_cap(
-                    unused=True,
-                    memory_refusal=memory_blocked,
-                    returned_tokens=resumed_req.extend_end - capped_end,
-                )
-        elif (
             host_load_deferral is not None
             and resumed_req is not None
             and adder.chunked_req_limit is not None
             and any(req is resumed_req for req in adder.can_run_list)
         ):
-            host_load_deferral.note_chunk_cap(unused=len(adder.can_run_list) == 1)
+            # Log counters only: the pass ran a chunk that chunk sharing capped;
+            # with the chunk alone in the batch, no waiting request used the cap.
+            unused = len(adder.can_run_list) == 1
+            host_load_deferral.note_chunk_cap(
+                unused=unused, memory_refusal=unused and memory_blocked
+            )
 
         for req in unschedulable:
             if self.disaggregation_mode == DisaggregationMode.PREFILL:

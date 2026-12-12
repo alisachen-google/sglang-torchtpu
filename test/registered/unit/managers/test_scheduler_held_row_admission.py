@@ -87,12 +87,9 @@ class _SharingAdder(_Adder):
 
 class _CappedAdder(_Adder):
     """The continuing chunk runs its cap, or the whole 8192-token pass without
-    one, of a prompt with `REMAINING` tokens left; as in PrefillAdder it is
-    returned while unfinished. A waiting request is refused for memory unless
-    `admits`."""
+    one, and stays unfinished; as in PrefillAdder it is then returned. A waiting
+    request is refused for memory unless `admits`."""
 
-    REMAINING = 100000
-    MEMORY_LIMIT = 8192
     admits = False
     built = []
 
@@ -103,11 +100,11 @@ class _CappedAdder(_Adder):
         type(self).built.append(self)
 
     def add_chunked_req(self, req):
-        new_len = min(self.chunked_req_limit or 8192, self.MEMORY_LIMIT, self.REMAINING)
+        new_len = self.chunked_req_limit or 8192
         req.extend_end = req.prefix_len + new_len
         self.rem_chunk_tokens -= new_len
         self.can_run_list.append(req)
-        return req if new_len < self.REMAINING else None
+        return req
 
     def add_one_req(
         self, req, has_chunked_req, truncation_align_size, chunk_tokens_cap=None
@@ -316,79 +313,45 @@ class TestHeldRowAdmission(CustomTestCase):
             note_chunk_cap=Mock(),
         )
 
-    def test_the_deferral_is_told_what_became_of_the_cap(self):
+    def test_a_capped_chunk_keeps_its_cap_whether_or_not_a_request_joined(self):
+        """Chunk sharing's cap stands for the pass, also when the waiting request
+        it was left for is refused: the chunk is added once, at the cap."""
+
         class Refusing(_CappedAdder):
             pass
 
         class Admitting(_CappedAdder):
             admits = True
 
-        class Cut(_CappedAdder):
-            MEMORY_LIMIT = 512
+        for adder_class, joined in ((Refusing, False), (Admitting, True)):
+            with self.subTest(adder=adder_class.__name__):
+                s, can_run_list, chunk, waiting, adders = self._capped_pass(adder_class)
+                self.assertEqual(can_run_list, [chunk, waiting] if joined else [chunk])
+                self.assertEqual(chunk.extend_end - chunk.prefix_len, 1024)
+                self.assertEqual([a.chunked_req_limit for a in adders], [1024])
+                self.assertIs(s.chunked_req, chunk)
+                self.assertEqual(list(s.waiting_queue), [] if joined else [waiting])
+
+    def test_the_deferral_is_told_whether_the_cap_was_used(self):
+        class Refusing(_CappedAdder):
+            pass
+
+        class Admitting(_CappedAdder):
+            admits = True
 
         for adder_class, told in (
-            (
-                Refusing,
-                dict(unused=True, memory_refusal=True, returned_tokens=7168),
-            ),
-            (Admitting, dict(unused=False)),
-            (Cut, dict(unused=True, memory_refusal=True, returned_tokens=0)),
+            (Refusing, dict(unused=True, memory_refusal=True)),
+            (Admitting, dict(unused=False, memory_refusal=False)),
         ):
             with self.subTest(adder=adder_class.__name__):
                 deferral = self._deferral()
                 self._capped_pass(adder_class, deferral=deferral)
                 deferral.note_chunk_cap.assert_called_once_with(**told)
 
-    def test_chunk_takes_back_a_cap_no_waiting_request_used(self):
-        """Chunk sharing caps the continuing chunk for a waiting request that is
-        then refused: the batch runs the chunk uncapped, not the cap alone."""
-
-        class Adder(_CappedAdder):
-            pass
-
-        s, can_run_list, chunk, waiting, adders = self._capped_pass(Adder)
-        self.assertEqual(can_run_list, [chunk])
-        self.assertEqual(chunk.extend_end - chunk.prefix_len, 8192)
-        # The chunk was added again, to a fresh adder without the cap.
-        self.assertEqual([a.chunked_req_limit for a in adders], [1024, None])
-        self.assertIs(s.chunked_req, chunk)
-        self.assertEqual(list(s.waiting_queue), [waiting])
-
-    def test_chunk_keeps_its_cap_beside_a_request_that_joined(self):
-        class Adder(_CappedAdder):
-            admits = True
-
-        s, can_run_list, chunk, waiting, adders = self._capped_pass(Adder)
-        self.assertEqual(can_run_list, [chunk, waiting])
-        self.assertEqual(chunk.extend_end - chunk.prefix_len, 1024)
-        self.assertEqual(len(adders), 1)
-
-    def test_chunk_cut_by_memory_stays_as_first_added(self):
-        """The cap was not what cut the chunk: adding it again gains nothing and
-        the first chunk stands."""
-
-        class Adder(_CappedAdder):
-            MEMORY_LIMIT = 512
-
-        s, can_run_list, chunk, waiting, adders = self._capped_pass(Adder)
-        self.assertEqual(can_run_list, [chunk])
-        self.assertEqual(chunk.extend_end - chunk.prefix_len, 512)
-        self.assertEqual(len(adders), 2)
-        self.assertIs(s.chunked_req, chunk)
-
-    def test_cap_taken_back_can_finish_the_prompt(self):
-        """Uncapped, the chunk is the prompt's last: the request leaves the
-        chunked list as a last chunk added first would."""
-
-        class Adder(_CappedAdder):
-            REMAINING = 4096
-
-        s, can_run_list, chunk, waiting, adders = self._capped_pass(Adder)
-        self.assertEqual(can_run_list, [chunk])
-        self.assertEqual(chunk.extend_end - chunk.prefix_len, 4096)
-        self.assertIsNone(s.chunked_req)
-        self.assertIn(chunk, s.prefill_launched_reqs)
-        self.assertEqual(list(s.waiting_queue), [waiting])
+    def test_an_uncapped_chunk_tells_the_deferral_nothing(self):
+        deferral = self._deferral()
+        self._capped_pass(_CappedAdder, share_limit=None, deferral=deferral)
+        deferral.note_chunk_cap.assert_not_called()
 
     def test_parked_chunk_admits_no_waiting_request(self):
         running = [_Req(holds_row=True)]
