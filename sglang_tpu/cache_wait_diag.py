@@ -21,6 +21,12 @@ How: the cache's entry points are wrapped once; with SGLANG_CACHE_WAIT_DIAG=1 (r
      not yet acked filled the window), no_copy_ahead, other (the walk reached it and
      queued no copy: no host room, a stale SWA window, or only component state was
      missing). Read from host-side tree and window state only. Nothing else changes.
+     "evictions that waited more than once:" counts the evictions (one _evict call:
+     one set of walks) in which more than one ack wait finished a copy, and those
+     waits: victims backed up one after another, which a single wait could have
+     covered. "batched window backups:" (SGLANG_TPU_HICACHE_EVICT_BATCH_WINDOW_BACKUPS)
+     counts the evictions that issued their window victims' copies together and
+     waited once, the copies, and how many of those evictions had several victims.
      A second line, "Load-back wait diag over ...", on attention rank 0 only, times a
      host load-back directly, per part, as count / ms / Full-KV tokens loaded by the
      calls that paid the part. A load-back runs from the prefill budget's
@@ -40,9 +46,10 @@ How: the cache's entry points are wrapped once; with SGLANG_CACHE_WAIT_DIAG=1 (r
      saw the copy done, an upper bound on the copy), h2d_blocked (time some caller
      was blocked in synchronize() on the copy: the forward's wait before it launches).
      The copy's event is replaced by a timing proxy only while the diag is on.
-     AROUND UnifiedRadixCache.evict / init_load_back / load_back / loading_check /
-     check_hicache_events / writing_check(write_back=True) / backup_node_for_write_back
-     and WriteBackCopyAhead.wait_for_acks / refill / _keep_copied; for the load-back
+     AROUND UnifiedRadixCache.evict / _evict / init_load_back / load_back /
+     loading_check / check_hicache_events / writing_check(write_back=True) /
+     backup_node_for_write_back and WriteBackCopyAhead.wait_for_acks / refill /
+     _keep_copied / copy_before_window_eviction; for the load-back
      line also AROUND PrefillBudget.prepare_load_back (and subclasses), the cache's
      eviction entry points, KVFreeFence.wait_for_in_flight and
      TpuDMAHybridCacheController.start_loading. Installed after the copy-ahead hooks,
@@ -82,6 +89,14 @@ class _Stats:
         self.stages = {}
         # reason -> [victims, Full-KV tokens] of synchronous write_back backups
         self.sync_reasons = {}
+        # Evictions in which more than one ack wait finished a copy; those waits.
+        self.serial_evictions = 0
+        self.serial_waits = 0
+        # Evictions that issued their window victims' copies together and waited
+        # once; the copies; the evictions with more than one copy.
+        self.batched_evictions = 0
+        self.batched_backups = 0
+        self.batched_several = 0
         self.since = time.monotonic()
 
     def add_sync_reason(self, reason: str, tokens: int) -> None:
@@ -106,7 +121,9 @@ class _Stats:
             return
         logger.info(
             "Cache wait diag over %.0fs: %s; tokens: %s; stages ms: %s; "
-            "sync backups: %s",
+            "sync backups: %s; evictions that waited more than once: %d / %d "
+            "waits; batched window backups: %d evictions / %d copies, %d for "
+            "several victims",
             span,
             ", ".join(
                 "%s %d / %.0f ms" % (n, self.count[n], self.seconds[n] * 1e3)
@@ -119,6 +136,11 @@ class _Stats:
                 for reason, (count, tokens) in sorted(self.sync_reasons.items())
             )
             or "-",
+            self.serial_evictions,
+            self.serial_waits,
+            self.batched_evictions,
+            self.batched_backups,
+            self.batched_several,
         )
         self.reset()
 
@@ -315,6 +337,9 @@ def logs_on_this_rank() -> bool:
 
 
 _STATS = _Stats()
+# Ack waits that finished at least one copy, since the process started (never
+# reset: an eviction reads it before and after).
+_ACK_WAITS_FINISHED = [0]
 _LB = _LoadBackParts()
 _LB_SHARED_INSTALLED = False
 _ENABLED = None
@@ -643,9 +668,49 @@ def install(cache_cls=None) -> None:
 
     from sglang_tpu.hicache_write_back_copy_ahead import WriteBackCopyAhead
 
-    WriteBackCopyAhead.wait_for_acks = _timed(
-        "ack_wait", WriteBackCopyAhead.wait_for_acks
-    )
+    orig_wait_for_acks = WriteBackCopyAhead.wait_for_acks
+    timed_wait_for_acks = _timed("ack_wait", orig_wait_for_acks)
+
+    def wait_for_acks(self, *args, **kwargs):
+        if not _enabled():
+            return orig_wait_for_acks(self, *args, **kwargs)
+        ongoing = len(self._cache.ongoing_write_through)
+        try:
+            return timed_wait_for_acks(self, *args, **kwargs)
+        finally:
+            if len(self._cache.ongoing_write_through) < ongoing:
+                _ACK_WAITS_FINISHED[0] += 1
+
+    WriteBackCopyAhead.wait_for_acks = wait_for_acks
+
+    # One eviction (one set of walks): how many of its ack waits finished a copy.
+    orig_inner_evict = cache_cls._evict
+
+    def _evict(self, params, **kwargs):
+        if not _enabled():
+            return orig_inner_evict(self, params, **kwargs)
+        before = _ACK_WAITS_FINISHED[0]
+        try:
+            return orig_inner_evict(self, params, **kwargs)
+        finally:
+            waits = _ACK_WAITS_FINISHED[0] - before
+            if waits > 1:
+                _STATS.serial_evictions += 1
+                _STATS.serial_waits += waits
+
+    cache_cls._evict = _evict
+
+    orig_copy_before = WriteBackCopyAhead.copy_before_window_eviction
+
+    def copy_before_window_eviction(self, swa_tokens):
+        issued = orig_copy_before(self, swa_tokens)
+        if issued and _enabled():
+            _STATS.batched_evictions += 1
+            _STATS.batched_backups += len(issued)
+            _STATS.batched_several += len(issued) > 1
+        return issued
+
+    WriteBackCopyAhead.copy_before_window_eviction = copy_before_window_eviction
 
     # Which victims the window walks reached, for the synchronous backups' reasons.
     orig_refill = WriteBackCopyAhead.refill

@@ -70,12 +70,32 @@ that one request: while it is set the Full window covers at least the tokens sti
 to be freed for it and ``free_ahead`` demotes up to it, under the rules above. The
 victims and their order are those the request's own eviction would have taken; they
 are copied and acknowledged before they leave, where that eviction waits.
+
+Batched window backups (``SGLANG_TPU_HICACHE_EVICT_BATCH_WINDOW_BACKUPS=1``, off by
+default). The Full device walk of an eviction already queues its victims' copies and
+waits once (``UnifiedRadixCache._evict_device_walk``). The window (SWA) walk does
+not: an internal node whose slice is on device only is copied, waited for and
+tombstoned before the walk looks at the next one (``_evict_device_next_node`` ->
+``backup_node_for_write_back``), and a leaf it collapses is demoted behind a wait of
+its own. With the switch on, ``evict_with_copy_ahead`` runs the other components'
+walks first (the order ``_evict_components`` takes), then has
+``copy_before_window_eviction`` issue the copies of the victims the window walk is
+about to take, as window copies (``_keep_copied``: locked until the ack), waits once
+for exactly those acks, and runs the unmodified window walk, which finds every such
+victim backed up and frees it without a copy or a wait. Nothing is freed by the new
+code; a victim whose copy could not be issued is still backed up by the walk itself.
+The walk mirrored is ``_cover_swa``'s; where the eviction's own order differs
+(session-ordered lists, a filtered walk) fewer copies are batched, never a page
+freed early. Skipped when the request exceeds what the component can evict (a
+request of "everything", as the draft sidecar's reclaim makes) and when the walk's
+stop is only observable after each free (``satisfied``).
 """
 
 from __future__ import annotations
 
 import heapq
 import logging
+import math
 import time
 from typing import TYPE_CHECKING, Callable, Optional
 
@@ -153,6 +173,7 @@ class WriteBackCopyAhead:
         copy_ahead_tokens: int,
         swa_copy_ahead_tokens: Optional[int] = None,
         free_ahead_tokens: int = 0,
+        batch_window_backups: bool = False,
     ) -> None:
         self._cache = cache
         self.copy_ahead_tokens = copy_ahead_tokens
@@ -163,6 +184,12 @@ class WriteBackCopyAhead:
         # fence holds do not count); 0: none. Set and cleared on batch-formation
         # passes only, which the ranks make together.
         self.room_demand_tokens = 0
+        # Whether a window (SWA) eviction issues its victims' backups together
+        # and waits once (SGLANG_TPU_HICACHE_EVICT_BATCH_WINDOW_BACKUPS).
+        self.batch_window_backups = batch_window_backups
+        # Evictions that waited once for copies issued together, and those copies.
+        self.num_batched_window_waits = 0
+        self.num_batched_window_backups = 0
         # Window copies whose ack was finished; the result-wait poll walks again
         # only when this moved, which is the same pass on every rank.
         self.num_acks_finished = 0
@@ -337,6 +364,34 @@ class WriteBackCopyAhead:
             self._cover_swa(core=core, budget=swa_budget, window=window)
         self._release_host_locks(window=window)
 
+    def copy_before_window_eviction(self, swa_tokens: int) -> set[int]:
+        """Issue, without waiting, the host copies of the victims a window (SWA)
+        device eviction of ``swa_tokens`` is about to take and would back up one
+        at a time; the ack ids of the copies issued. Each is a window copy: the
+        node is locked until its ack, so nothing frees its pages before then."""
+        cache = self._cache
+        core: UnifiedTreeCore = cache.tree_core
+        if (
+            swa_tokens <= 0
+            or cache.disable
+            or cache.cache_controller is None
+            or not (cache.is_swa_enabled and core.has_swa_host_pool)
+        ):
+            return set()
+        self._prune_acked()
+        before = set(self._pending)
+        caps = self._caps
+        # No cap on these copies in flight: the eviction would make each of them
+        # now, and the walk's own budget bounds them.
+        self._caps = {False: caps[False], True: math.inf}
+        try:
+            self._cover_swa(
+                core=core, budget=swa_tokens, window=set(), for_eviction=True
+            )
+        finally:
+            self._caps = caps
+        return set(self._pending) - before
+
     def _release_host_locks(self, *, window: Optional[set[int]]) -> None:
         """Unpin copies whose node left the device and, given the walked
         ``window``, landed copies whose node is outside it."""
@@ -404,10 +459,19 @@ class WriteBackCopyAhead:
                 heapq.heappush(heap, (priority(parent), parent))
 
     def _cover_swa(
-        self, *, core: UnifiedTreeCore, budget: int, window: set[int]
+        self,
+        *,
+        core: UnifiedTreeCore,
+        budget: int,
+        window: set[int],
+        for_eviction: bool = False,
     ) -> None:
         # Mirrors SWAComponent._evict_device_next_node. Copied or pinned nodes
         # count Full tokens; the rest, and candidates too large to fit, count SWA.
+        # ``for_eviction``: the walk of an eviction of ``budget`` window tokens
+        # that is about to run. It counts what that walk counts (the window
+        # tokens each victim frees), takes the victim that crosses the request,
+        # and copies only what that walk would back up before freeing.
         ct = ComponentType.SWA
         swa = self._cache.components[ct]
         lru = core.lru_lists[ct]
@@ -416,7 +480,19 @@ class WriteBackCopyAhead:
         while node is not None and covered < budget:
             cd = node.component_data[ct]
             full_value = node.component_data[BASE_COMPONENT_TYPE].value
-            if cd.value is not None and full_value is not None:
+            if for_eviction:
+                if cd.value is not None:
+                    # Read before the copy: the copy commits a host value.
+                    covered += swa.reclaimable_value_len(node)
+                    if full_value is not None and (
+                        # A leaf the walk collapses is backed up like any leaf.
+                        node in core.evictable_device_leaves
+                        # An internal node is backed up before its tombstone.
+                        or (cd.host_value is None and swa._walk_backs_up(node))
+                    ):
+                        window.add(node.id)
+                        self._keep_copied(node, swa=True)
+            elif cd.value is not None and full_value is not None:
                 # The eviction backs up an internal node only for a window it would copy.
                 # SGLANG_HICACHE_SWA_BACKUP_BACKED_NODES: a backed-up node with a needed
                 # device-only window slice is a candidate too, and its copy is that
@@ -590,11 +666,15 @@ def attach_copy_ahead(
         else None
     )
     free_ahead_tokens = resolve_free_ahead_tokens(page_size=cache.page_size)
+    batch_window_backups = bool(
+        tpu_envs.SGLANG_TPU_HICACHE_EVICT_BATCH_WINDOW_BACKUPS.get()
+    )
     cache._write_back_copy_ahead = WriteBackCopyAhead(
         cache=cache,
         copy_ahead_tokens=copy_ahead_tokens,
         swa_copy_ahead_tokens=swa_copy_ahead_tokens,
         free_ahead_tokens=free_ahead_tokens,
+        batch_window_backups=batch_window_backups,
     )
     logger.info(
         "HiCache write_back copy-ahead: %d tokens copied to host ahead of eviction.",
@@ -606,6 +686,58 @@ def attach_copy_ahead(
             "than %d device tokens are free.",
             free_ahead_tokens,
         )
+    if batch_window_backups:
+        logger.info(
+            "HiCache write_back: a window eviction issues its victims' backups "
+            "together and waits once."
+        )
+
+
+def _evict_components_batching_window_backups(
+    cache: UnifiedRadixCache,
+    request_by_type: dict[ComponentType, int],
+    tracker: dict[ComponentType, int],
+    demand: Optional[dict[ComponentType, int]],
+) -> None:
+    """``cache._evict_components`` with the window (SWA) walk's backups issued
+    together and waited for once. See the module docstring."""
+    copy_ahead: WriteBackCopyAhead = cache._write_back_copy_ahead
+    ct = ComponentType.SWA
+    components = list(cache.tree_components)
+    request = request_by_type.get(ct, 0)
+    if (
+        request <= 0
+        or ct not in cache.window_slots()
+        # The window walk must be the last one the request runs, so that the
+        # walks before it can run first, in their order, and nothing after it
+        # is reordered.
+        or any(
+            request_by_type.get(c, 0) > 0
+            for c in components[components.index(ct) + 1 :]
+        )
+    ):
+        cache._evict_components(request_by_type, tracker, demand=demand)
+        return
+    others = {c: 0 if c == ct else n for c, n in request_by_type.items()}
+    if any(n > 0 for n in others.values()):
+        # A walk with a zero request is skipped: these are the walks of the one
+        # call, in its order, on the same tracker.
+        cache._evict_components(others, tracker, demand=demand)
+    # What the window walk still has to free: its doneness tests, read now.
+    need = request - tracker[ct]
+    if demand is not None and ct in demand:
+        need = min(need, demand[ct] - cache._pool_available(ct))
+    if 0 < need <= cache.tree_core.component_evictable_size(ct):
+        issued = copy_ahead.copy_before_window_eviction(need)
+        if issued:
+            # One wait for all of them (it submits what is queued first): each
+            # ack is finished, and its node unlocked, before the walk below can
+            # reach the node.
+            copy_ahead.wait_for_acks(window_acks=issued)
+            copy_ahead.num_batched_window_waits += 1
+            copy_ahead.num_batched_window_backups += len(issued)
+    only = {c: n if c == ct else 0 for c, n in request_by_type.items()}
+    cache._evict_components(only, tracker, demand=demand)
 
 
 def evict_with_copy_ahead(
@@ -620,12 +752,17 @@ def evict_with_copy_ahead(
     start_time = time.perf_counter()
     tracker = {ct: 0 for ct in cache.tree_components}
     request_by_type = cache._evict_request_by_type(params)
-    cache._evict_components(
-        request_by_type, tracker, demand=demand, satisfied=satisfied
-    )
+    copy_ahead = cache._write_back_copy_ahead
+    if copy_ahead.batch_window_backups and satisfied is None:
+        _evict_components_batching_window_backups(
+            cache, request_by_type, tracker, demand
+        )
+    else:
+        cache._evict_components(
+            request_by_type, tracker, demand=demand, satisfied=satisfied
+        )
     # Short behind window copies' locks would retract a request: wait for them
     # once and walk again with the same request (the tracker is cumulative).
-    copy_ahead = cache._write_back_copy_ahead
     if copy_ahead.pending_node_ids and _is_short(
         cache, request_by_type, tracker, demand, satisfied
     ):

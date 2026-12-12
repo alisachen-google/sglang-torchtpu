@@ -572,6 +572,13 @@ class TpuEnvs:
     # polls (ack reap, demote, window refill) while it waits for a forward's result.
     # Unset or 0: victims are demoted only when an allocation is short.
     SGLANG_TPU_HICACHE_FREE_AHEAD = EnvInt(None)
+    # A write_back eviction that walks the sliding-window (SWA) order backs its
+    # victims up one at a time: copy, wait for the acknowledgement, free, next
+    # victim. On: before that walk the copies of the victims it is about to take
+    # are issued together, as copy-ahead window copies, and the eviction waits once
+    # for them; the unmodified walk then frees each victim, its copy acknowledged.
+    # Needs write_back copy-ahead. Off: one wait per victim, as before.
+    SGLANG_TPU_HICACHE_EVICT_BATCH_WINDOW_BACKUPS = EnvBool(False)
     # P/D prefill batch formation passes over a queued request whose host load-back
     # would first have to make room on device (evict, which waits for a victim's
     # backup to be acknowledged, or wait for a running forward to release held

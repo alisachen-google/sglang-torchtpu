@@ -1525,6 +1525,248 @@ class TestWindowSliceNeeded(CustomTestCase):
         self.assertTrue(self._needed(node))
 
 
+class TestBatchedWindowBackups(CustomTestCase):
+    """SGLANG_TPU_HICACHE_EVICT_BATCH_WINDOW_BACKUPS: a window (SWA) eviction issues
+    the copies of the victims it is about to take together and waits once; the
+    unmodified walk then frees them. Off, the walk waits once per victim."""
+
+    setUp = TestWriteBackCopyAhead.setUp
+
+    def _chain(self, *, batch: bool, swa_host_capacity: int = 128):
+        """A path of four 8-token nodes, all device-only, and its nodes from the
+        top; the internal ones hold window slices the walk backs up."""
+        cache, allocator = _build_swa_cache(kv_size=128, sliding_window_size=4)
+        controller = _attach_write_back(
+            cache,
+            host_capacity=128,
+            swa_host_capacity=swa_host_capacity,
+            copy_ahead_tokens=4,
+        )
+        cache.tree_core.swa_skip_superseded_backup = False
+        cache._write_back_copy_ahead.batch_window_backups = batch
+        seq: list[int] = []
+        leaf = None
+        for i in range(4):
+            seq = seq + [i + 1] * 8
+            leaf = _node(cache, _insert(cache, allocator, seq))
+        path = []
+        node = leaf
+        while node is not cache.tree_core.root_node:
+            path.append(node)
+            node = node.parent
+        controller.waits.clear()
+        return cache, allocator, controller, path[::-1]
+
+    @staticmethod
+    def _internal_window_tokens(path) -> int:
+        return sum(len(n.component_data[SWA].value) for n in path[:-1])
+
+    @staticmethod
+    def _state(path) -> list:
+        """Per node: window on device, window on host, Full on device, backed up."""
+        return [
+            (
+                n.component_data[SWA].value is not None,
+                n.component_data[SWA].host_value is not None,
+                n.component_data[FULL].value is not None,
+                n.backuped,
+            )
+            for n in path
+        ]
+
+    def _evict_recording_waits(self, cache, controller, path, tokens: int):
+        """Evict ``tokens`` of window KV; at each blocking wait, the nodes of every
+        queued ack and the path's state at that moment."""
+        seen = []
+        original = _FakeFuture.synchronize
+
+        def synchronize(future):
+            if not future.ready:
+                seen.append(
+                    (
+                        [list(ack.node_ids) for ack in controller.ack_write_queue],
+                        self._state(path),
+                    )
+                )
+            original(future)
+
+        with patch.object(_FakeFuture, "synchronize", synchronize):
+            result = _evict_window(cache, tokens)
+        return result, seen
+
+    def test_off_the_window_walk_waits_once_per_victim(self):
+        cache, allocator, controller, path = self._chain(batch=False)
+        copy_ahead = cache._write_back_copy_ahead
+        tokens = self._internal_window_tokens(path)
+
+        with patch.object(
+            copy_ahead,
+            "copy_before_window_eviction",
+            wraps=copy_ahead.copy_before_window_eviction,
+        ) as copy_before:
+            _, seen = self._evict_recording_waits(cache, controller, path, tokens)
+
+        copy_before.assert_not_called()
+        # Several victims, each behind a wait of its own.
+        self.assertGreaterEqual(len(seen), 2)
+        for acks, _ in seen:
+            self.assertEqual(sum(len(node_ids) for node_ids in acks), 1)
+        self.assertEqual(copy_ahead.num_batched_window_waits, 0)
+
+    def test_on_the_copies_are_issued_together_and_waited_for_once(self):
+        cache, allocator, controller, path = self._chain(batch=False)
+        tokens = self._internal_window_tokens(path)
+        result_off, seen_off = self._evict_recording_waits(
+            cache, controller, path, tokens
+        )
+        state_off = self._state(path)
+
+        cache, allocator, controller, path = self._chain(batch=True)
+        copy_ahead = cache._write_back_copy_ahead
+        before = self._state(path)
+        result_on, seen_on = self._evict_recording_waits(
+            cache, controller, path, tokens
+        )
+
+        # One wait, for one submission that carries every victim's copy, taken
+        # while nothing of the path had left the device.
+        self.assertEqual(len(seen_on), 1)
+        acks, state_at_wait = seen_on[0]
+        self.assertEqual(len(acks), 1)
+        self.assertEqual(len(acks[0]), len(seen_off))
+        self.assertEqual(
+            [(swa, full) for swa, _, full, _ in state_at_wait],
+            [(swa, full) for swa, _, full, _ in before],
+        )
+        # The same victims left, with the same host copies, as one at a time.
+        self.assertEqual(self._state(path), state_off)
+        self.assertEqual(
+            result_on.window_num_tokens_evicted, result_off.window_num_tokens_evicted
+        )
+        self.assertEqual(copy_ahead.num_batched_window_waits, 1)
+        self.assertEqual(copy_ahead.num_batched_window_backups, len(seen_off))
+        # Every copy was acknowledged before the walk ran: nothing is pending.
+        self.assertEqual(copy_ahead.pending_node_ids, set())
+        self.assertEqual(cache.ongoing_write_through, {})
+        for node in path:
+            self.assertIsNone(node.write_through_pending_id)
+        cache.sanity_check()
+
+    def test_no_window_page_is_freed_while_a_copy_of_the_path_is_pending(self):
+        cache, allocator, controller, path = self._chain(batch=True)
+        tokens = self._internal_window_tokens(path)
+        free_swa = allocator.free_swa
+
+        def checked_free_swa(free_index):
+            for node in path:
+                self.assertIsNone(node.write_through_pending_id)
+            self.assertEqual(cache.ongoing_write_through, {})
+            return free_swa(free_index)
+
+        with patch.object(allocator, "free_swa", checked_free_swa):
+            _evict_window(cache, tokens)
+
+        self.assertEqual(len(controller.waits), 1)
+
+    def test_victims_already_copied_and_acknowledged_need_no_wait(self):
+        cache, allocator, controller, path = self._chain(batch=True)
+        copy_ahead = cache._write_back_copy_ahead
+        tokens = self._internal_window_tokens(path)
+        issued = copy_ahead.copy_before_window_eviction(tokens)
+        self.assertGreaterEqual(len(issued), 2)
+        copy_ahead.wait_for_acks(window_acks=issued)
+        controller.waits.clear()
+
+        _evict_window(cache, tokens)
+
+        self.assertEqual(controller.waits, [])
+        self.assertEqual(copy_ahead.num_batched_window_waits, 0)
+
+    def test_a_request_for_more_than_is_evictable_is_not_batched(self):
+        cache, allocator, controller, path = self._chain(batch=True)
+        copy_ahead = cache._write_back_copy_ahead
+        evictable = cache.tree_core.component_evictable_size(SWA)
+
+        with patch.object(
+            copy_ahead,
+            "copy_before_window_eviction",
+            wraps=copy_ahead.copy_before_window_eviction,
+        ) as copy_before:
+            _evict_window(cache, evictable + 1)
+
+        copy_before.assert_not_called()
+        self.assertEqual(copy_ahead.num_batched_window_waits, 0)
+
+    def test_a_walk_stopped_by_a_condition_is_not_batched(self):
+        cache, allocator, controller, path = self._chain(batch=True)
+        copy_ahead = cache._write_back_copy_ahead
+        _, windows, _ = allocator.sub_pool_roles()
+        tokens = self._internal_window_tokens(path)
+
+        with patch.object(
+            copy_ahead,
+            "copy_before_window_eviction",
+            wraps=copy_ahead.copy_before_window_eviction,
+        ) as copy_before:
+            cache.evict_until(
+                EvictParams(window_num_tokens={name: tokens for name in windows}),
+                satisfied=lambda: False,
+            )
+
+        copy_before.assert_not_called()
+
+    def test_the_full_walk_runs_first_and_the_window_walk_after_the_one_wait(self):
+        cache, allocator, controller, path = self._chain(batch=False)
+        _, windows, _ = allocator.sub_pool_roles()
+        tokens = self._internal_window_tokens(path)
+        params = EvictParams(
+            num_tokens=8, window_num_tokens={name: tokens for name in windows}
+        )
+        result_off = cache.evict(params)
+        state_off = self._state(path)
+        waits_off = len(controller.waits)
+
+        cache, allocator, controller, path = self._chain(batch=True)
+        result_on = cache.evict(params)
+
+        self.assertEqual(self._state(path), state_off)
+        self.assertEqual(result_on.num_tokens_evicted, result_off.num_tokens_evicted)
+        self.assertEqual(
+            result_on.window_num_tokens_evicted, result_off.window_num_tokens_evicted
+        )
+        self.assertLessEqual(len(controller.waits), waits_off)
+        cache.sanity_check()
+
+    def test_a_victim_with_no_host_room_is_left_to_the_walk(self):
+        # No window host room at all: no copy can be issued ahead, and the walk
+        # does what it does without the switch.
+        cache, allocator, controller, path = self._chain(batch=False)
+        controller.swa_host.used = controller.swa_host.capacity
+        tokens = self._internal_window_tokens(path)
+        _evict_window(cache, tokens)
+        state_off = self._state(path)
+
+        cache, allocator, controller, path = self._chain(batch=True)
+        controller.swa_host.used = controller.swa_host.capacity
+        _evict_window(cache, tokens)
+
+        self.assertEqual(self._state(path), state_off)
+        self.assertEqual(cache._write_back_copy_ahead.num_batched_window_waits, 0)
+
+    def test_the_switch_is_read_when_the_window_is_attached(self):
+        def attached() -> WriteBackCopyAhead:
+            cache, _ = _build_cache()
+            cache.cache_controller = _FakeRaidenController(host_capacity=8)
+            cache.pp_size = 1
+            attach_copy_ahead(cache=cache, chunked_prefill_size=2048)
+            return cache._write_back_copy_ahead
+
+        with tpu_envs.SGLANG_TPU_HICACHE_WRITE_BACK_COPY_AHEAD_TOKENS.override(None):
+            self.assertFalse(attached().batch_window_backups)
+            with tpu_envs.SGLANG_TPU_HICACHE_EVICT_BATCH_WINDOW_BACKUPS.override(True):
+                self.assertTrue(attached().batch_window_backups)
+
+
 class TestCopyAheadSelection(CustomTestCase):
     def test_copy_ahead_tokens_follow_the_env_var_then_four_chunks(self):
         with tpu_envs.SGLANG_TPU_HICACHE_WRITE_BACK_COPY_AHEAD_TOKENS.override(None):
