@@ -572,26 +572,22 @@ class TpuEnvs:
     # polls (ack reap, demote, window refill) while it waits for a forward's result.
     # Unset or 0: victims are demoted only when an allocation is short.
     SGLANG_TPU_HICACHE_FREE_AHEAD = EnvInt(None)
-    # A write_back eviction that walks the sliding-window (SWA) order backs its
-    # victims up one at a time: copy, wait for the acknowledgement, free, next
-    # victim. On: before that walk the copies of the victims it is about to take
-    # are issued together, as copy-ahead window copies, and the eviction waits once
-    # for them; the unmodified walk then frees each victim, its copy acknowledged.
-    # Needs write_back copy-ahead. Off: one wait per victim, as before.
-    SGLANG_TPU_HICACHE_EVICT_BATCH_WINDOW_BACKUPS = EnvBool(False)
-    # P/D prefill batch formation passes over a queued request whose host load-back
-    # would first have to make room on device (evict, which waits for a victim's
-    # backup to be acknowledged, or wait for a running forward to release held
-    # pages), admits the requests behind it, and has the copy-ahead window and the
-    # free-ahead walk make that room without waiting; the request is admitted by the
-    # unmodified path in a later pass, once the room is free. While it is passed
-    # over its matched prefix is pinned in the host tier. Needs write_back
-    # copy-ahead. See ``prefill_defer_host_loads``. Off: admission is unchanged.
-    SGLANG_TPU_PREFILL_DEFER_HOST_LOADS = EnvBool(False)
-    # Batches that may be launched while one request is passed over; after that
-    # every pass that reaches it gives it the unmodified (waiting) path. Counted
-    # whether or not the pass that formed a batch reached the request. (Replaces
-    # ..._MAX_PASSES, which counted only the passes that passed the request over.)
+    # P/D prefill under --hicache-write-policy write_back (TPU DMA cache with the
+    # copy-ahead window, overlap loop). The behaviours below have no switch: they
+    # are how such an engine forms batches and evicts; an engine that lacks one of
+    # their preconditions logs it once at startup and keeps the unmodified path.
+    # Other engines and other write policies are untouched. What follows are their
+    # tuning values. See ``prefill_defer_host_loads``, ``prefill_defer_load_early``
+    # and ``hicache_write_back_copy_ahead`` (batched window backups).
+    #
+    # Batch formation passes over a queued request whose host load-back would
+    # first have to make room on device, or whose new tokens would make the batch
+    # evict, and admits the requests behind it. This is the number of batches that
+    # may be launched while one request is passed over; after that every pass that
+    # reaches it gives it the unmodified (waiting) path. Counted whether or not
+    # the pass that formed a batch reached the request. 0: nobody is ever passed
+    # over, so admission is the unmodified one (a bound of zero batches, not a
+    # separate switch).
     SGLANG_TPU_PREFILL_DEFER_HOST_LOADS_MAX_BATCHES = EnvInt(4)
     # Off: the copies made for a passed-over request's room take free host room
     # only, so they evict no host prefix a queued request may be about to load,
@@ -604,28 +600,11 @@ class TpuEnvs:
     # acknowledged on every rank. Unset: the window's standing size, so only an
     # earlier demand's copies count. 0: never refused.
     SGLANG_TPU_PREFILL_DEFER_BUSY_COPY_TOKENS = EnvInt(None)
-    # With SGLANG_TPU_PREFILL_DEFER_HOST_LOADS: once the room of a passed-over
-    # request is free, its host-to-device copy is issued at once, into pages no
-    # tree node and no request names, and the request stays passed over; the
-    # pages become its device prefix at the pass that finds the copy
-    # acknowledged on every rank, and it is then admitted with nothing to load,
-    # so no forward waits for that copy. See ``prefill_defer_load_early``.
-    # Off: the copy is issued when the request is admitted, as before.
-    SGLANG_TPU_PREFILL_DEFER_LOAD_EARLY = EnvBool(False)
-    # The same for a queued request without a host load-back whose new tokens would
-    # make the batch being formed evict (its allocation in prepare_for_extend waits
-    # for a victim's backup): it is passed over while the batch so far fits in free
-    # pages, its room is asked of free-ahead and the copy-ahead window, and it is
-    # admitted by the unmodified path once the room is free or after the bound
-    # above, which it shares, as it does the two switches after it. A batch that
-    # has to evict anyway takes it as before.
-    # See ``prefill_defer_host_loads``. Off: admission is unchanged.
-    SGLANG_TPU_PREFILL_DEFER_EXTEND_EVICTIONS = EnvBool(False)
-    # With SGLANG_TPU_PREFILL_DEFER_EXTEND_EVICTIONS: when a batch leaves a request
-    # mid-prompt (chunked prefill), the copy-ahead window is sized to the room of
-    # this many of its next chunks, so their victims are copied to host, unwaited,
-    # while the forwards before them run. Copies only: nothing leaves the device
-    # before the chunk's own eviction. 0: the window keeps its configured size.
+    # When a batch leaves a request mid-prompt (chunked prefill), the copy-ahead
+    # window is sized to the room of this many of its next chunks, so their
+    # victims are copied to host, unwaited, while the forwards before them run.
+    # Copies only: nothing leaves the device before the chunk's own eviction.
+    # 0: the window keeps its configured size.
     SGLANG_TPU_PREFILL_DEFER_EXTEND_AHEAD_CHUNKS = EnvInt(4)
 
     # TPU PD KV transfer (disaggregation/tpu/conn.py)

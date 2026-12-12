@@ -1,5 +1,5 @@
 """Unit tests for the P/D prefill host-load deferral
-(sglang_tpu/prefill_defer_host_loads.py, SGLANG_TPU_PREFILL_DEFER_HOST_LOADS).
+(sglang_tpu/prefill_defer_host_loads.py; on for a write_back P/D prefill, no switch).
 
 A real ``UnifiedRadixCache`` on CPU with the write_back copy-ahead window and a fake
 raiden controller whose D2H futures complete only when the test says so (the harness
@@ -8,7 +8,8 @@ admission hook a real ``PrefillAdder`` and ``Req``. Covers: a load that must mak
 room is passed over and its room is made with no blocking wait and nothing leaving
 the device before the reduced ack; a load whose room is free is not touched; the
 bound on batches; the retry of a pass that admitted nothing; queue order of the room;
-the counters; that nothing exists with the switch off; and the unified pool's
+the counters; that nothing exists unless the engine is a write_back P/D prefill
+(TestAttach); and the unified pool's
 read-only room test against what its ``prepare_load_back`` then does.
 
 What a passed-over request waits for (TestDeferredHostPrefix and below): its matched
@@ -19,7 +20,7 @@ room the host tier cannot take that way is not passed over; no new room is asked
 for behind an earlier demand's copies; a chunked prefill does not start ahead of a
 passed-over host load.
 
-SGLANG_TPU_PREFILL_DEFER_EXTEND_EVICTIONS (TestExtendDeferral and below): a request
+Extend deferral (TestExtendDeferral and below): a request
 without a host load whose new tokens would make the batch evict is passed over while
 the batch so far fits; its room is freed from acknowledged victims only and copied
 for without a wait; a pass that admits nothing issues no copy and retries at once; a
@@ -28,7 +29,7 @@ of a passed-over request; the next chunks' room is copied ahead and nothing is
 freed for it; the bound; the counters; the admission hook; the unified pool's
 ``extend_room`` against what ``evict_to_free_tokens`` then does.
 
-SGLANG_TPU_PREFILL_DEFER_LOAD_EARLY (TestEarlyHostLoad and below, with the
+Early host loads (TestEarlyHostLoad and below, with the
 controller's real ``load`` / ``load_detached`` over an engine whose host-to-device
 copies land when the test says so): the copy of a passed-over request is issued
 once its room is free, into free pages no tree node names; the request is not
@@ -552,6 +553,23 @@ class TestHostLoadDeferral(CustomTestCase):
         )
         self.assertEqual(cache._write_back_copy_ahead.pending_node_ids, set())
 
+    def test_a_cache_no_longer_write_back_passes_nobody_over(self):
+        # The policy changed while the engine runs (a storage backend attached
+        # with another one): the unmodified path, and nothing is asked.
+        cache, allocator, controller, nodes, deferral = self._full_device(free=4)
+        copy_ahead = cache._write_back_copy_ahead
+        adder = _stub_adder(cache, allocator)
+        cache.is_write_back = False
+        deferral.begin_pass()
+        self.assertFalse(self._defer(deferral, adder, _req("x")))
+        self.assertEqual(copy_ahead.room_demand_tokens, 0)
+        self.assertEqual(copy_ahead.pending_node_ids, set())
+        self.assertEqual(deferral.num_pending, 0)
+
+        cache.is_write_back = True
+        deferral.begin_pass()
+        self.assertTrue(self._defer(deferral, adder, _req("x")))
+
     def test_a_pass_that_admits_nothing_takes_the_passed_over_requests_again(self):
         cache, allocator, controller, nodes, deferral = self._full_device(free=4)
         adder = _stub_adder(cache, allocator)
@@ -778,7 +796,7 @@ class TestExtendDeferral(CustomTestCase):
         self.assertEqual(deferral.num_pending, 0)
         self.assertEqual(deferral.stats.extend_ready, 1)
 
-    def test_with_the_switch_off_an_extend_is_never_passed_over(self):
+    def test_a_deferral_of_host_loads_only_never_passes_an_extend_over(self):
         cache, allocator, controller, nodes, deferral = self._full_device(free=4)
         deferral.defer_extends = False
         copy_ahead = cache._write_back_copy_ahead
@@ -1913,95 +1931,121 @@ class TestBusyCopyChannel(CustomTestCase):
 
 
 class TestAttach(CustomTestCase):
-    def _scheduler(self, *, copy_ahead=True, mode=DisaggregationMode.PREFILL):
+    """No switch: a write_back P/D prefill gets all of it, nobody else anything."""
+
+    def _scheduler(
+        self, *, copy_ahead=True, mode=DisaggregationMode.PREFILL, write_back=True
+    ):
         cache, allocator = _build_cache()
         _attach_write_back(cache)
         if not copy_ahead:
             cache._write_back_copy_ahead = None
+        if not write_back:
+            # The window is kept, to show that the policy alone decides.
+            cache.cache_controller.write_policy = "write_through"
+            cache.is_write_back = False
         allocator.kv_free_fence = _FakeFence()
         return SimpleNamespace(disaggregation_mode=mode, tree_cache=cache)
 
-    def test_switch_off_attaches_nothing_and_reads_nothing(self):
-        with tpu_envs.SGLANG_TPU_PREFILL_DEFER_HOST_LOADS.override(False):
-            # An object with no attribute at all: off never looks at the scheduler.
-            self.assertIsNone(attach_host_load_deferral(object()))
-        self.assertFalse(tpu_envs.SGLANG_TPU_PREFILL_DEFER_HOST_LOADS.get())
+    def test_a_write_back_prefill_gets_every_behaviour_by_default(self):
+        scheduler = self._scheduler()
+        cache = scheduler.tree_cache
+        self.assertNotIn("reset", vars(cache))
+        self.assertFalse(cache._write_back_copy_ahead.batch_window_backups)
+        deferral = attach_host_load_deferral(scheduler)
+        self.assertIsInstance(deferral, HostLoadDeferral)
+        self.assertEqual((deferral.defer_loads, deferral.defer_extends), (True, True))
+        self.assertTrue(deferral.loads_early)
+        self.assertTrue(cache._write_back_copy_ahead.batch_window_backups)
+        # The tunables' defaults. The room's copies spare the host tier, the
+        # window's standing size is the busy threshold, and a cache reset lets
+        # go of the pins first.
+        self.assertEqual((deferral.max_batches, deferral.ahead_chunks), (4, 4))
+        self.assertFalse(deferral.room_evicts_host)
+        self.assertTrue(cache._write_back_copy_ahead.demand_spares_host)
+        self.assertIsNone(deferral.busy_copy_tokens)
+        self.assertIn("reset", vars(cache))
 
-    def test_switch_on_attaches_with_the_bound_of_the_env_var(self):
-        with tpu_envs.SGLANG_TPU_PREFILL_DEFER_HOST_LOADS.override(True):
+    def test_the_tunables_follow_their_env_vars(self):
+        with tpu_envs.SGLANG_TPU_PREFILL_DEFER_ROOM_EVICTS_HOST.override(True):
+            with tpu_envs.SGLANG_TPU_PREFILL_DEFER_BUSY_COPY_TOKENS.override(0):
+                other = attach_host_load_deferral(self._scheduler())
+        self.assertTrue(other.room_evicts_host)
+        self.assertEqual(other.busy_copy_tokens, 0)
+        with tpu_envs.SGLANG_TPU_PREFILL_DEFER_HOST_LOADS_MAX_BATCHES.override(2):
+            self.assertEqual(
+                attach_host_load_deferral(self._scheduler()).max_batches, 2
+            )
+        with tpu_envs.SGLANG_TPU_PREFILL_DEFER_EXTEND_AHEAD_CHUNKS.override(0):
+            self.assertEqual(
+                attach_host_load_deferral(self._scheduler()).ahead_chunks, 0
+            )
+
+    def test_a_bound_of_zero_batches_attaches_a_deferral_that_passes_nobody_over(
+        self,
+    ):
+        # A tuning value, not a switch: the deferral exists and never defers
+        # (TestHostLoadDeferral.test_max_batches_zero_never_passes_over).
+        with tpu_envs.SGLANG_TPU_PREFILL_DEFER_HOST_LOADS_MAX_BATCHES.override(0):
             scheduler = self._scheduler()
-            self.assertNotIn("reset", vars(scheduler.tree_cache))
             deferral = attach_host_load_deferral(scheduler)
-            self.assertIsInstance(deferral, HostLoadDeferral)
-            self.assertEqual(deferral.max_batches, 4)
-            # The room's copies spare the host tier, the window's standing size
-            # is the busy threshold, and a cache reset lets go of the pins first.
-            self.assertFalse(deferral.room_evicts_host)
-            self.assertTrue(
-                scheduler.tree_cache._write_back_copy_ahead.demand_spares_host
+        self.assertIsInstance(deferral, HostLoadDeferral)
+        self.assertEqual(deferral.max_batches, 0)
+        cache = scheduler.tree_cache
+        adder = _stub_adder(cache, cache.token_to_kv_pool_allocator)
+        deferral.begin_pass()
+        self.assertFalse(
+            deferral.should_defer_load(
+                adder, _req("x"), load_budget=dict(_BUDGET), host_load_tokens=64
             )
-            self.assertIsNone(deferral.busy_copy_tokens)
-            self.assertIn("reset", vars(scheduler.tree_cache))
-            with tpu_envs.SGLANG_TPU_PREFILL_DEFER_ROOM_EVICTS_HOST.override(True):
-                with tpu_envs.SGLANG_TPU_PREFILL_DEFER_BUSY_COPY_TOKENS.override(0):
-                    other = attach_host_load_deferral(self._scheduler())
-            self.assertTrue(other.room_evicts_host)
-            self.assertEqual(other.busy_copy_tokens, 0)
-            with tpu_envs.SGLANG_TPU_PREFILL_DEFER_HOST_LOADS_MAX_BATCHES.override(2):
-                self.assertEqual(
-                    attach_host_load_deferral(self._scheduler()).max_batches, 2
-                )
-
-    def test_the_extend_switch_alone_attaches_a_deferral_that_defers_no_load(self):
-        with tpu_envs.SGLANG_TPU_PREFILL_DEFER_HOST_LOADS.override(False):
-            with tpu_envs.SGLANG_TPU_PREFILL_DEFER_EXTEND_EVICTIONS.override(False):
-                self.assertIsNone(attach_host_load_deferral(object()))
-            with tpu_envs.SGLANG_TPU_PREFILL_DEFER_EXTEND_EVICTIONS.override(True):
-                scheduler = self._scheduler()
-                deferral = attach_host_load_deferral(scheduler)
-                self.assertIsInstance(deferral, HostLoadDeferral)
-                self.assertEqual(
-                    (deferral.defer_loads, deferral.defer_extends), (False, True)
-                )
-                self.assertEqual((deferral.max_batches, deferral.ahead_chunks), (4, 4))
-                with tpu_envs.SGLANG_TPU_PREFILL_DEFER_EXTEND_AHEAD_CHUNKS.override(0):
-                    self.assertEqual(
-                        attach_host_load_deferral(self._scheduler()).ahead_chunks, 0
-                    )
-                # A host load is admitted as before: nothing is read or asked.
-                cache = scheduler.tree_cache
-                deferral.begin_pass()
-                self.assertFalse(
-                    deferral.should_defer_load(
-                        _stub_adder(cache, cache.token_to_kv_pool_allocator),
-                        _req("x"),
-                        load_budget=dict(_BUDGET),
-                        host_load_tokens=64,
-                    )
-                )
-                self.assertEqual(cache._write_back_copy_ahead.room_demand_tokens, 0)
-
-    def test_the_load_switch_alone_defers_no_extend(self):
-        with tpu_envs.SGLANG_TPU_PREFILL_DEFER_HOST_LOADS.override(True):
-            with tpu_envs.SGLANG_TPU_PREFILL_DEFER_EXTEND_EVICTIONS.override(False):
-                deferral = attach_host_load_deferral(self._scheduler())
-        self.assertEqual((deferral.defer_loads, deferral.defer_extends), (True, False))
-        self.assertEqual(deferral.ahead_chunks, 0)
-
-    def test_engines_it_does_not_support_get_none(self):
-        with tpu_envs.SGLANG_TPU_PREFILL_DEFER_HOST_LOADS.override(True):
-            self.assertIsNone(
-                attach_host_load_deferral(self._scheduler(copy_ahead=False))
+        )
+        self.assertFalse(
+            deferral.should_defer_extend(
+                adder, _req("y"), extend_len=64, is_chunked=False
             )
-            self.assertIsNone(
-                attach_host_load_deferral(
-                    self._scheduler(mode=DisaggregationMode.DECODE)
-                )
-            )
-            scheduler = self._scheduler()
-            scheduler.tree_cache.token_to_kv_pool_allocator.kv_free_fence = None
-            self.assertIn("KV free fence", deferral_unsupported_reason(scheduler))
+        )
+        self.assertEqual(cache._write_back_copy_ahead.room_demand_tokens, 0)
+        self.assertEqual(cache._write_back_copy_ahead.extend_room_demand_tokens, 0)
+
+    def test_a_policy_other_than_write_back_gets_nothing(self):
+        scheduler = self._scheduler(write_back=False)
+        cache = scheduler.tree_cache
+        with self.assertNoLogs(defer_module.logger, level="INFO"):
             self.assertIsNone(attach_host_load_deferral(scheduler))
+        self.assertIn("write_back policy", deferral_unsupported_reason(scheduler))
+        self.assertFalse(cache._write_back_copy_ahead.batch_window_backups)
+        self.assertNotIn("reset", vars(cache))
+
+    def test_an_engine_that_is_not_a_prefill_gets_nothing(self):
+        for mode in (DisaggregationMode.DECODE, DisaggregationMode.NULL):
+            scheduler = self._scheduler(mode=mode)
+            cache = scheduler.tree_cache
+            with self.assertNoLogs(defer_module.logger, level="INFO"):
+                self.assertIsNone(attach_host_load_deferral(scheduler))
+            self.assertIn("P/D prefill", deferral_unsupported_reason(scheduler))
+            self.assertFalse(cache._write_back_copy_ahead.batch_window_backups)
+            self.assertNotIn("reset", vars(cache))
+
+    def test_a_write_back_prefill_without_a_precondition_gets_none_and_says_why(
+        self,
+    ):
+        scheduler = self._scheduler(copy_ahead=False)
+        with self.assertLogs(defer_module.logger, level="WARNING") as logs:
+            self.assertIsNone(attach_host_load_deferral(scheduler))
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("copy-ahead", logs.output[0])
+
+        # Without the KV free fence: no deferral, but the window still batches
+        # its backups, which need the window only.
+        scheduler = self._scheduler()
+        cache = scheduler.tree_cache
+        cache.token_to_kv_pool_allocator.kv_free_fence = None
+        self.assertIn("KV free fence", deferral_unsupported_reason(scheduler))
+        with self.assertLogs(defer_module.logger, level="WARNING") as logs:
+            self.assertIsNone(attach_host_load_deferral(scheduler))
+        self.assertEqual(len(logs.records), 1)
+        self.assertTrue(cache._write_back_copy_ahead.batch_window_backups)
+        self.assertNotIn("reset", vars(cache))
 
 
 def _enable_loads(controller, allocator) -> None:
@@ -2022,7 +2066,7 @@ def _enable_loads(controller, allocator) -> None:
 
 
 class TestEarlyHostLoad(CustomTestCase):
-    """SGLANG_TPU_PREFILL_DEFER_LOAD_EARLY: once the room of a passed-over request
+    """Early host loads: once the room of a passed-over request
     is free its host-to-device copy is issued into pages the tree does not name,
     and the pages become its device prefix only at the pass that finds the copy
     acknowledged."""
@@ -2446,7 +2490,7 @@ class TestEarlyHostLoad(CustomTestCase):
         self.assertEqual(controller.load_dmas, [])
         self.assertEqual(deferral.stats.early_issued, 0)
 
-    def test_with_the_switch_off_the_room_free_pass_admits_as_before(self):
+    def test_without_early_loads_the_room_free_pass_admits_as_before(self):
         (cache, allocator, controller, prefix, req, adder, deferral) = (
             TestDeferredHostPrefix._host_prefix_and_full_device(self)
         )
@@ -2500,31 +2544,18 @@ class TestEarlyLoadAttach(CustomTestCase):
             disaggregation_mode=DisaggregationMode.PREFILL, tree_cache=cache
         )
 
-    def test_early_loads_need_their_switch_and_the_host_load_deferral(self):
-        with tpu_envs.SGLANG_TPU_PREFILL_DEFER_HOST_LOADS.override(True):
-            self.assertFalse(tpu_envs.SGLANG_TPU_PREFILL_DEFER_LOAD_EARLY.get())
-            self.assertFalse(attach_host_load_deferral(self._scheduler()).loads_early)
-            with tpu_envs.SGLANG_TPU_PREFILL_DEFER_LOAD_EARLY.override(True):
-                self.assertTrue(
-                    attach_host_load_deferral(self._scheduler()).loads_early
-                )
-        with tpu_envs.SGLANG_TPU_PREFILL_DEFER_HOST_LOADS.override(False):
-            with tpu_envs.SGLANG_TPU_PREFILL_DEFER_LOAD_EARLY.override(True):
-                # Alone it attaches nothing.
-                with tpu_envs.SGLANG_TPU_PREFILL_DEFER_EXTEND_EVICTIONS.override(False):
-                    self.assertIsNone(attach_host_load_deferral(object()))
-                with tpu_envs.SGLANG_TPU_PREFILL_DEFER_EXTEND_EVICTIONS.override(True):
-                    self.assertFalse(
-                        attach_host_load_deferral(self._scheduler()).loads_early
-                    )
+    def test_early_loads_come_with_the_deferral(self):
+        self.assertTrue(attach_host_load_deferral(self._scheduler()).loads_early)
 
     def test_a_cache_that_cannot_issue_them_keeps_the_deferral_without_them(self):
-        with tpu_envs.SGLANG_TPU_PREFILL_DEFER_HOST_LOADS.override(True):
-            with tpu_envs.SGLANG_TPU_PREFILL_DEFER_LOAD_EARLY.override(True):
-                scheduler = self._scheduler()
-                scheduler.tree_cache.cache_controller.kv_storage = object()
-                deferral = attach_host_load_deferral(scheduler)
+        scheduler = self._scheduler()
+        scheduler.tree_cache.cache_controller.kv_storage = object()
+        with self.assertLogs(defer_module.logger, level="WARNING") as logs:
+            deferral = attach_host_load_deferral(scheduler)
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("early host loads are off", logs.output[0])
         self.assertIsInstance(deferral, HostLoadDeferral)
+        self.assertEqual((deferral.defer_loads, deferral.defer_extends), (True, True))
         self.assertFalse(deferral.loads_early)
 
 

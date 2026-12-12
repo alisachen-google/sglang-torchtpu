@@ -9,8 +9,10 @@ Why: under ``--hicache-write-policy write_back`` a queued request whose matched
      holds and the allocation waits for the running forward. Every request behind
      it in the queue waits too, and once the running forward ends the chips have
      nothing to run although most queued requests needed no host load at all.
-How: ``SGLANG_TPU_PREFILL_DEFER_HOST_LOADS=1`` (off by default) on a P/D prefill
-     with the TPU write_back copy-ahead cache. In ``PrefillAdder.add_one_req``,
+How: always on a P/D prefill (overlap loop) whose cache's write policy is
+     write_back and has the TPU copy-ahead window; there is no switch, and under
+     write_through or any other policy, and on every other engine, no
+     ``HostLoadDeferral`` exists. In ``PrefillAdder.add_one_req``,
      just before the budget's ``prepare_load_back``, ``HostLoadDeferral
      .should_defer_load`` asks, from counts only, whether the load would run now
      without evicting and without waiting for a forward. If not, the request is
@@ -45,7 +47,8 @@ Rules (the reasons are next to each check):
     formed them reached it (a pass that only continues a chunked prefill, or
     that ends before its place in the queue, launches a batch all the same).
     After that every pass that reaches it gives it the unmodified path at its
-    place in the queue. A pass that forms no batch does not leave it passed
+    place in the queue. A bound of 0 passes nobody over at all: admission is the
+    unmodified one. A pass that forms no batch does not leave it passed
     over either: one that reaches the end of the queue with nothing admitted
     tries the passed-over requests again at once, unmodified, in queue order
     (with nothing else to run, waiting for the room is what the engine should
@@ -85,10 +88,17 @@ Rules (the reasons are next to each check):
     earlier demand's copies have not been acknowledged: its room's copies would
     queue behind them and its load behind both.
     ``SGLANG_TPU_PREFILL_DEFER_BUSY_COPY_TOKENS`` sets the threshold (0: off).
-  * Off, or on a cache without copy-ahead: no ``HostLoadDeferral`` exists and
-    every hook is skipped.
+  * Write_back only. Not a P/D prefill, or a write policy other than
+    write_back: no ``HostLoadDeferral`` exists, every hook is skipped and
+    nothing is logged. A write_back prefill without a precondition
+    (``deferral_unsupported_reason``: the copy-ahead window, no buffer-mode
+    pipeline or linker, the KV free fence) says so once at startup and gets none
+    either. A policy changed while the engine runs (a storage backend attached
+    with another one) stops it: a pass that finds the cache no longer
+    write_back passes nobody over.
 
-Early loads (``SGLANG_TPU_PREFILL_DEFER_LOAD_EARLY=1``, off by default; see
+Early loads (on with the deferral wherever ``early_load_unsupported_reason``
+finds nothing, else off with one startup line; see
 ``prefill_defer_load_early``). The pass that finds the room of a passed-over
 request free does not admit it: it issues the load's host-to-device copy at once,
 into pages no tree node and no request names, and passes the request over again
@@ -107,14 +117,13 @@ only for a request that was passed over, not for a load whose room is free at
 first sight; the host prefix of a queued request
 that was never passed over is not pinned (the room's copies spare it, other host
 evictions take it as before); a load that is short only of draft
-sidecar pages, a request without a host load whose allocation must evict (unless
-the switch below is on), and a load on a budget this cannot read (see ``_room``)
-are admitted as before.
+sidecar pages and a load on a budget this cannot read (see ``_room``) are
+admitted as before.
 
-Extend evictions (``SGLANG_TPU_PREFILL_DEFER_EXTEND_EVICTIONS=1``, off by default;
-the same object, bound and counters). A request without a host load takes its
-pages in ``prepare_for_extend``, once for the whole batch; a batch short of free
-pages evicts there, and a victim without a host copy is waited for. So:
+Extend evictions (on with the deferral; the same object, bound and counters). A
+request without a host load takes its pages in ``prepare_for_extend``, once for
+the whole batch; a batch short of free pages evicts there, and a victim without a
+host copy is waited for. So:
   * ``should_defer_extend`` (in ``add_one_req``, before the request is committed)
     passes a request over when the batch formed so far fits in free pages and
     would not with it. Pages the fence holds count: a forward's own allocation
@@ -271,7 +280,7 @@ class _Stats:
         # Host loads passed over so as not to start a chunked prefill ahead of
         # an older passed-over request.
         self.held_back = 0
-        # Early loads (SGLANG_TPU_PREFILL_DEFER_LOAD_EARLY). Issued, and the
+        # Early loads. Issued, and the
         # Full-KV tokens; issued with more window copies in flight than the busy
         # threshold; not issued: the copy targets were not free, or the load is
         # one this does not issue (below the load threshold, a pool it does not
@@ -333,7 +342,8 @@ class HostLoadDeferral:
         self._copies_busy = False
         # ``WriteBackCopyAhead.num_host_full`` as of the last pass.
         self._seen_host_full = copy_ahead.num_host_full
-        # SGLANG_TPU_PREFILL_DEFER_HOST_LOADS / _DEFER_EXTEND_EVICTIONS.
+        # Which of the two deferrals this object makes. An engine's deferral
+        # (``attach_host_load_deferral``) makes both.
         self.defer_loads = defer_loads
         self.defer_extends = defer_extends
         # Chunks of a request left mid-prompt whose room is copied ahead.
@@ -355,8 +365,8 @@ class HostLoadDeferral:
         self._no_pass_over = False
         self._no_pass_over_next = False
         self._warned_unsupported = False
-        # SGLANG_TPU_PREFILL_DEFER_LOAD_EARLY: the loads of passed-over requests
-        # issued before their admission; None: off.
+        # Early loads: the loads of passed-over requests issued before their
+        # admission; None: off.
         self._early: Optional[EarlyHostLoads] = None
         if load_early and defer_loads:
             from sglang_tpu.prefill_defer_load_early import EarlyHostLoads
@@ -386,7 +396,10 @@ class HostLoadDeferral:
         self._last_deferred = None
         # Kept until a pass reaches ``end_pass``: a pass that returns before the
         # admission loop does not use it up.
-        self._no_pass_over = self._no_pass_over_next
+        # Write_back only: a policy changed while the engine runs (a storage
+        # backend attached with another one, on every rank alike) leaves the
+        # unmodified path.
+        self._no_pass_over = self._no_pass_over_next or not self._cache.is_write_back
         self._room_req = None
         self._room_tokens = 0
         copy_ahead = self._copy_ahead
@@ -1068,6 +1081,8 @@ def deferral_unsupported_reason(scheduler: Any) -> Optional[str]:
     if scheduler.disaggregation_mode != DisaggregationMode.PREFILL:
         return "it is for P/D prefill engines"
     cache = scheduler.tree_cache
+    if not getattr(cache, "is_write_back", False):
+        return "it is for the write_back policy"
     if getattr(cache, "_write_back_copy_ahead", None) is None:
         return "it needs the TPU DMA write_back copy-ahead cache"
     if cache.buffer_pipeline is not None or cache.linker is not None:
@@ -1079,17 +1094,19 @@ def deferral_unsupported_reason(scheduler: Any) -> Optional[str]:
     return None
 
 
-def _load_early(cache: Any, defer_loads: bool) -> bool:
-    """Whether early loads are on: the switch, the host-load deferral it extends,
-    and a cache that can issue them. The switch is read first."""
-    if not tpu_envs.SGLANG_TPU_PREFILL_DEFER_LOAD_EARLY.get():
-        return False
-    if not defer_loads:
-        logger.warning(
-            "Prefill early host loads are off: they need "
-            "SGLANG_TPU_PREFILL_DEFER_HOST_LOADS."
-        )
-        return False
+def _is_write_back_prefill(scheduler: Any) -> bool:
+    """Whether ``scheduler`` is a P/D prefill whose cache writes back. Everything
+    here is for those engines only; any other engine is left as it is, silently."""
+    from sglang.srt.disaggregation.mode import DisaggregationMode
+
+    return scheduler.disaggregation_mode == DisaggregationMode.PREFILL and bool(
+        getattr(scheduler.tree_cache, "is_write_back", False)
+    )
+
+
+def _load_early(cache: Any) -> bool:
+    """Whether early loads are on: wherever host loads are deferred and the cache
+    can issue them."""
     from sglang_tpu.prefill_defer_load_early import early_load_unsupported_reason
 
     reason = early_load_unsupported_reason(cache)
@@ -1100,55 +1117,65 @@ def _load_early(cache: Any, defer_loads: bool) -> bool:
 
 
 def attach_host_load_deferral(scheduler: Any) -> Optional[HostLoadDeferral]:
-    """The deferral of ``scheduler``'s P/D prefill loop when the switch is on and
-    the engine supports it, else None. The switches (host loads, extend evictions)
-    are read first: with both off the scheduler is not touched."""
-    defer_loads = bool(tpu_envs.SGLANG_TPU_PREFILL_DEFER_HOST_LOADS.get())
-    defer_extends = bool(tpu_envs.SGLANG_TPU_PREFILL_DEFER_EXTEND_EVICTIONS.get())
-    if not (defer_loads or defer_extends):
+    """The deferral of ``scheduler``'s P/D prefill loop, else None.
+
+    There is no switch: a P/D prefill engine whose cache's write policy is
+    write_back gets host-load deferral, extend deferral, early host loads and,
+    in its copy-ahead window, batched window backups. An engine that is not such
+    a prefill is not touched and nothing is logged; one that is, and lacks a
+    precondition, logs which and keeps the unmodified path for that behaviour.
+    Mode, policy and cache are the same on every rank, so is what is attached."""
+    if not _is_write_back_prefill(scheduler):
         return None
+    cache = scheduler.tree_cache
+    copy_ahead = getattr(cache, "_write_back_copy_ahead", None)
+    if copy_ahead is not None:
+        # Needs the window only, not the deferral's other preconditions. Before
+        # the loop's first pass, so before any eviction a request causes.
+        copy_ahead.batch_window_backups = True
+        logger.info(
+            "HiCache write_back: a window eviction issues its victims' backups "
+            "together and waits once."
+        )
     reason = deferral_unsupported_reason(scheduler)
     if reason is not None:
         logger.warning("Prefill host-load and extend deferral is off: %s.", reason)
         return None
-    cache = scheduler.tree_cache
     max_batches = tpu_envs.SGLANG_TPU_PREFILL_DEFER_HOST_LOADS_MAX_BATCHES.get()
     ahead_chunks = tpu_envs.SGLANG_TPU_PREFILL_DEFER_EXTEND_AHEAD_CHUNKS.get()
     deferral = HostLoadDeferral(
         cache=cache,
-        copy_ahead=cache._write_back_copy_ahead,
+        copy_ahead=copy_ahead,
         max_batches=0 if max_batches is None else max_batches,
-        defer_loads=defer_loads,
-        defer_extends=defer_extends,
+        defer_loads=True,
+        defer_extends=True,
         ahead_chunks=0 if ahead_chunks is None else ahead_chunks,
         room_evicts_host=bool(tpu_envs.SGLANG_TPU_PREFILL_DEFER_ROOM_EVICTS_HOST.get()),
         busy_copy_tokens=tpu_envs.SGLANG_TPU_PREFILL_DEFER_BUSY_COPY_TOKENS.get(),
-        load_early=_load_early(cache, defer_loads),
+        load_early=_load_early(cache),
     )
     _release_pins_before_reset(cache, deferral)
-    if defer_loads:
+    logger.info(
+        "Prefill host-load deferral: a queued request whose host load-back "
+        "must first make room is passed over while at most %d batches are "
+        "launched, its host prefix pinned; the room's copies %s.",
+        deferral.max_batches,
+        "may evict from the host tier"
+        if deferral.room_evicts_host
+        else "take free host room only",
+    )
+    if deferral.loads_early:
         logger.info(
-            "Prefill host-load deferral: a queued request whose host load-back "
-            "must first make room is passed over while at most %d batches are "
-            "launched, its host prefix pinned; the room's copies %s.",
-            deferral.max_batches,
-            "may evict from the host tier"
-            if deferral.room_evicts_host
-            else "take free host room only",
+            "Prefill early host loads: the host-to-device copy of a "
+            "passed-over request is issued when its room is free, into pages "
+            "kept out of the tree until every rank acknowledged it."
         )
-        if deferral.loads_early:
-            logger.info(
-                "Prefill early host loads: the host-to-device copy of a "
-                "passed-over request is issued when its room is free, into pages "
-                "kept out of the tree until every rank acknowledged it."
-            )
-    if defer_extends:
-        logger.info(
-            "Prefill extend deferral: a queued request whose new tokens would "
-            "make the batch evict is passed over while at most %d batches are "
-            "launched; the room of the next %d chunks of a request left "
-            "mid-prompt is copied ahead.",
-            deferral.max_batches,
-            deferral.ahead_chunks,
-        )
+    logger.info(
+        "Prefill extend deferral: a queued request whose new tokens would "
+        "make the batch evict is passed over while at most %d batches are "
+        "launched; the room of the next %d chunks of a request left "
+        "mid-prompt is copied ahead.",
+        deferral.max_batches,
+        deferral.ahead_chunks,
+    )
     return deferral

@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Issue a passed-over request's host load-back while other forwards run.
 
-Why: with ``SGLANG_TPU_PREFILL_DEFER_HOST_LOADS`` a queued request whose host
-     load-back must first make room is passed over until the room is free, and
+Why: a queued request whose host load-back must first make room is passed over
+     (``prefill_defer_host_loads``) until the room is free, and
      is then admitted by the unmodified path, which issues the host-to-device
      copy at admission. The forward of that batch waits for the copy (measured:
      the wait rose from 75 ms to 189 ms a batch, because the copy starts late
      and behind the backups issued for the room).
-How: ``SGLANG_TPU_PREFILL_DEFER_LOAD_EARLY=1`` (off by default; needs the
-     switch above). At the pass that finds the room of a passed-over request
+How: on wherever host loads are deferred (a write_back P/D prefill engine) and
+     ``early_load_unsupported_reason`` finds nothing; no switch. At the pass that finds the room of a passed-over request
      free, ``EarlyHostLoads.issue`` takes the load's device pages and issues the
      copy at once; the request stays passed over. The pages are in no tree node
      and in no request's rows: the tree still says the prefix is on host only.

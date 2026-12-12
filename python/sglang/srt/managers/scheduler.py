@@ -4966,9 +4966,9 @@ class Scheduler(
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
         running_batch: ScheduleBatch,
     ) -> Tuple[Optional[ScheduleBatch], ScheduleBatch]:
-        # TPU P/D prefill, SGLANG_TPU_PREFILL_DEFER_HOST_LOADS and
-        # SGLANG_TPU_PREFILL_DEFER_EXTEND_EVICTIONS: set by the prefill overlap
-        # loop, absent everywhere else (read from the instance, so a scheduler
+        # TPU P/D prefill under the write_back policy (host-load and extend
+        # deferral, ``sglang_tpu.prefill_defer_host_loads``): set by the prefill
+        # overlap loop, absent everywhere else (read from the instance, so a scheduler
         # that never set it has none).
         host_load_deferral = vars(self).get("host_load_deferral")
         if host_load_deferral is not None:

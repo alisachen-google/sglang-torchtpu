@@ -89,13 +89,15 @@ copies would take now, read only; ``inflight_copy_tokens`` and
 cleared only by the reduced ack, so every rank reads the same) and how much it may
 have without a demand.
 
-Batched window backups (``SGLANG_TPU_HICACHE_EVICT_BATCH_WINDOW_BACKUPS=1``, off by
-default). The Full device walk of an eviction already queues its victims' copies and
+Batched window backups (``batch_window_backups``; turned on for a P/D prefill
+engine by ``prefill_defer_host_loads.attach_host_load_deferral``, off on every
+other engine, and never run once the write policy is no longer write_back). The
+Full device walk of an eviction already queues its victims' copies and
 waits once (``UnifiedRadixCache._evict_device_walk``). The window (SWA) walk does
 not: an internal node whose slice is on device only is copied, waited for and
 tombstoned before the walk looks at the next one (``_evict_device_next_node`` ->
 ``backup_node_for_write_back``), and a leaf it collapses is demoted behind a wait of
-its own. With the switch on, ``evict_with_copy_ahead`` runs the other components'
+its own. With it on, ``evict_with_copy_ahead`` runs the other components'
 walks first (the order ``_evict_components`` takes), then has
 ``copy_before_window_eviction`` issue the copies of the victims the window walk is
 about to take, as window copies (``_keep_copied``: locked until the ack), waits once
@@ -218,7 +220,7 @@ class WriteBackCopyAhead:
         # it may. Counted where the copy is tried, the same on every rank.
         self.num_host_full = 0
         # Whether a window (SWA) eviction issues its victims' backups together
-        # and waits once (SGLANG_TPU_HICACHE_EVICT_BATCH_WINDOW_BACKUPS).
+        # and waits once. Set for a P/D prefill engine when its loop starts.
         self.batch_window_backups = batch_window_backups
         # Evictions that waited once for copies issued together, and those copies.
         self.num_batched_window_waits = 0
@@ -861,15 +863,11 @@ def attach_copy_ahead(
         else None
     )
     free_ahead_tokens = resolve_free_ahead_tokens(page_size=cache.page_size)
-    batch_window_backups = bool(
-        tpu_envs.SGLANG_TPU_HICACHE_EVICT_BATCH_WINDOW_BACKUPS.get()
-    )
     cache._write_back_copy_ahead = WriteBackCopyAhead(
         cache=cache,
         copy_ahead_tokens=copy_ahead_tokens,
         swa_copy_ahead_tokens=swa_copy_ahead_tokens,
         free_ahead_tokens=free_ahead_tokens,
-        batch_window_backups=batch_window_backups,
     )
     logger.info(
         "HiCache write_back copy-ahead: %d tokens copied to host ahead of eviction.",
@@ -880,11 +878,6 @@ def attach_copy_ahead(
             "HiCache write_back free-ahead: acked victims are demoted while fewer "
             "than %d device tokens are free.",
             free_ahead_tokens,
-        )
-    if batch_window_backups:
-        logger.info(
-            "HiCache write_back: a window eviction issues its victims' backups "
-            "together and waits once."
         )
 
 
@@ -948,7 +941,9 @@ def evict_with_copy_ahead(
     tracker = {ct: 0 for ct in cache.tree_components}
     request_by_type = cache._evict_request_by_type(params)
     copy_ahead = cache._write_back_copy_ahead
-    if copy_ahead.batch_window_backups and satisfied is None:
+    # Batched only while the policy is still write_back (a storage backend
+    # attached at runtime may change it): the walk's own backups otherwise.
+    if copy_ahead.batch_window_backups and satisfied is None and cache.is_write_back:
         _evict_components_batching_window_backups(
             cache, request_by_type, tracker, demand
         )

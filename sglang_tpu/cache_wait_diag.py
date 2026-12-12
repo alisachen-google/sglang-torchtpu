@@ -24,7 +24,7 @@ How: the cache's entry points are wrapped once; with SGLANG_CACHE_WAIT_DIAG=1 (r
      "evictions that waited more than once:" counts the evictions (one _evict call:
      one set of walks) in which more than one ack wait finished a copy, and those
      waits: victims backed up one after another, which a single wait could have
-     covered. "batched window backups:" (SGLANG_TPU_HICACHE_EVICT_BATCH_WINDOW_BACKUPS)
+     covered. "batched window backups:" (write_back P/D prefill engines)
      counts the evictions that issued their window victims' copies together and
      waited once, the copies, and how many of those evictions had several victims.
      A second line, "Load-back wait diag over ...", on attention rank 0 only, times a

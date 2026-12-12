@@ -1526,8 +1526,9 @@ class TestWindowSliceNeeded(CustomTestCase):
 
 
 class TestBatchedWindowBackups(CustomTestCase):
-    """SGLANG_TPU_HICACHE_EVICT_BATCH_WINDOW_BACKUPS: a window (SWA) eviction issues
-    the copies of the victims it is about to take together and waits once; the
+    """Batched window backups (``WriteBackCopyAhead.batch_window_backups``, which a
+    write_back P/D prefill engine turns on): a window (SWA) eviction issues the
+    copies of the victims it is about to take together and waits once; the
     unmodified walk then frees them. Off, the walk waits once per victim."""
 
     setUp = TestWriteBackCopyAhead.setUp
@@ -1739,7 +1740,7 @@ class TestBatchedWindowBackups(CustomTestCase):
 
     def test_a_victim_with_no_host_room_is_left_to_the_walk(self):
         # No window host room at all: no copy can be issued ahead, and the walk
-        # does what it does without the switch.
+        # does what it does without batching.
         cache, allocator, controller, path = self._chain(batch=False)
         controller.swa_host.used = controller.swa_host.capacity
         tokens = self._internal_window_tokens(path)
@@ -1753,18 +1754,31 @@ class TestBatchedWindowBackups(CustomTestCase):
         self.assertEqual(self._state(path), state_off)
         self.assertEqual(cache._write_back_copy_ahead.num_batched_window_waits, 0)
 
-    def test_the_switch_is_read_when_the_window_is_attached(self):
-        def attached() -> WriteBackCopyAhead:
-            cache, _ = _build_cache()
-            cache.cache_controller = _FakeRaidenController(host_capacity=8)
-            cache.pp_size = 1
-            attach_copy_ahead(cache=cache, chunked_prefill_size=2048)
-            return cache._write_back_copy_ahead
+    def test_a_cache_no_longer_write_back_walks_as_without_batching(self):
+        # The policy changed while the engine runs: the walk's own backups.
+        cache, allocator, controller, path = self._chain(batch=False)
+        cache.is_write_back = False
+        tokens = self._internal_window_tokens(path)
+        _evict_window(cache, tokens)
+        state_off = self._state(path)
 
+        cache, allocator, controller, path = self._chain(batch=True)
+        cache.is_write_back = False
+        _evict_window(cache, tokens)
+
+        self.assertEqual(self._state(path), state_off)
+        self.assertEqual(cache._write_back_copy_ahead.num_batched_window_waits, 0)
+
+    def test_attaching_the_window_leaves_batching_off(self):
+        # Any engine attaches the window; only a P/D prefill's loop turns the
+        # batching on (test_prefill_defer_host_loads.py, TestAttach).
+        cache, _ = _build_cache()
+        cache.cache_controller = _FakeRaidenController(host_capacity=8)
+        cache.pp_size = 1
         with tpu_envs.SGLANG_TPU_HICACHE_WRITE_BACK_COPY_AHEAD_TOKENS.override(None):
-            self.assertFalse(attached().batch_window_backups)
-            with tpu_envs.SGLANG_TPU_HICACHE_EVICT_BATCH_WINDOW_BACKUPS.override(True):
-                self.assertTrue(attached().batch_window_backups)
+            attach_copy_ahead(cache=cache, chunked_prefill_size=2048)
+        self.assertIsInstance(cache._write_back_copy_ahead, WriteBackCopyAhead)
+        self.assertFalse(cache._write_back_copy_ahead.batch_window_backups)
 
 
 class TestCopyAheadSelection(CustomTestCase):
