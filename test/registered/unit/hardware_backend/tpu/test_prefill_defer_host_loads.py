@@ -2048,6 +2048,59 @@ class TestAttach(CustomTestCase):
         self.assertNotIn("reset", vars(cache))
 
 
+class TestAllocationReserveAccounting(CustomTestCase):
+    """What the deferral tells the copy-ahead window's allocation reserve."""
+
+    def setUp(self):
+        _install_copy_ahead(self)
+
+    _full_device = TestExtendDeferral._full_device
+
+    def test_a_write_back_prefill_keeps_the_reserve_and_nobody_else(self):
+        attach = TestAttach._scheduler
+        scheduler = attach(self)
+        self.assertEqual(
+            scheduler.tree_cache._write_back_copy_ahead.reserve_ahead_batches, 0
+        )
+        attach_host_load_deferral(scheduler)
+        self.assertEqual(
+            scheduler.tree_cache._write_back_copy_ahead.reserve_ahead_batches, 4
+        )
+
+        with tpu_envs.SGLANG_TPU_HICACHE_RESERVE_AHEAD_BATCHES.override(0):
+            scheduler = attach(self)
+            attach_host_load_deferral(scheduler)
+        self.assertEqual(
+            scheduler.tree_cache._write_back_copy_ahead.reserve_ahead_batches, 0
+        )
+
+        for kwargs in (dict(mode=DisaggregationMode.DECODE), dict(write_back=False)):
+            scheduler = attach(self, **kwargs)
+            self.assertIsNone(attach_host_load_deferral(scheduler))
+            self.assertEqual(
+                scheduler.tree_cache._write_back_copy_ahead.reserve_ahead_batches, 0
+            )
+
+    def test_each_batch_sizes_the_reserve(self):
+        cache, allocator, controller, nodes, deferral = self._full_device(free=8)
+        copy_ahead = cache._write_back_copy_ahead
+        copy_ahead.reserve_ahead_batches = 3
+        deferral.begin_pass()
+        # Page size 1: a request of n new tokens makes room for n + 1.
+        deferral.end_pass([_extend_req("a", extend=3), _extend_req("b", extend=2)], [])
+        deferral.begin_pass()
+        deferral.end_pass([_extend_req("c", extend=1)], [])
+        # A pass that forms no batch tells nothing.
+        deferral.begin_pass()
+        deferral.end_pass([], [])
+
+        self.assertEqual(list(copy_ahead._batch_tokens), [7, 2])
+        # No eviction was asked for yet: nothing is kept free.
+        self.assertEqual(copy_ahead.reserve_target_tokens(FULL), 0)
+        copy_ahead.note_eviction({FULL: 4})
+        self.assertEqual(copy_ahead.reserve_target_tokens(FULL), 21)
+
+
 def _enable_loads(controller, allocator) -> None:
     """What the controller's real ``load`` and ``load_detached`` read, and an
     engine whose host-to-device copies complete only when the test says so."""

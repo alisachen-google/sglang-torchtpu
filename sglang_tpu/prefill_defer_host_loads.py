@@ -153,6 +153,16 @@ host copy is waited for. So:
     sized as one allocation of the tokens asked for, in each eviction order (Full
     leaves, and the SWA order when it has a window): an upper bound on what the
     evictions take, and copies only beyond the passed-over request's own room.
+Allocation reserve (``SGLANG_TPU_HICACHE_RESERVE_AHEAD_BATCHES``, default 4 batches,
+0: none; on with the deferral). Deferral cannot help the batch every pass must
+form: the next chunk of a prompt in prefill, or the only request there is. Its
+allocation evicted on the spot, and a victim backed up there is read behind the
+running forward, so the batch was launched only after that forward. ``end_pass``
+tells the copy-ahead window each batch's new tokens (``note_batch``) and the
+window keeps the pools an eviction was asked for that many batches free: the
+victims are copied without a wait and leave at the HiCache poll once every rank
+acknowledged the copy (``WriteBackCopyAhead``, allocation reserve), so the
+allocation takes free pages. A reserve that runs dry leaves the eviction as it was.
 AROUND nothing: ``PrefillAdder.add_one_req``, ``Scheduler._get_new_batch_prefill_raw``
 and the P/D prefill overlap loop call this directly, behind ``is not None``.
 Upstream PR or issue: sgl-project/sglang-torchtpu#2843.
@@ -769,8 +779,20 @@ class HostLoadDeferral:
             for entry in self._pending.values():
                 entry.batches += 1
         if self.defer_extends:
+            if formed:
+                self._note_batch(can_run_list)
             self._ask_extend_room(can_run_list)
         self._maybe_log()
+
+    def _note_batch(self, can_run_list: list) -> None:
+        """A batch was formed: its new tokens size the copy-ahead window's
+        allocation reserve."""
+        page_size = self._cache.page_size
+        # What the batch's own allocation makes room for: a page per request on
+        # top of its tokens (``_ask_extend_room`` counts the same).
+        self._copy_ahead.note_batch(
+            sum(req.extend_end - req.prefix_len + page_size for req in can_run_list)
+        )
 
     def _forget_departed(self, waiting_queue: Iterable[Req]) -> None:
         """Drop, and unpin, the passed-over requests no longer in the queue."""
@@ -1155,6 +1177,16 @@ def attach_host_load_deferral(scheduler: Any) -> Optional[HostLoadDeferral]:
         load_early=_load_early(cache),
     )
     _release_pins_before_reset(cache, deferral)
+    reserve_batches = tpu_envs.SGLANG_TPU_HICACHE_RESERVE_AHEAD_BATCHES.get()
+    # With the deferral: its passes tell the window the size of each batch.
+    copy_ahead.reserve_ahead_batches = max(0, int(reserve_batches or 0))
+    if copy_ahead.reserve_ahead_batches > 0:
+        logger.info(
+            "HiCache write_back allocation reserve: a pool an allocation came up "
+            "short in is kept %d batches of new tokens ahead; the victims are "
+            "copied without a wait and leave once every rank acknowledged the copy.",
+            copy_ahead.reserve_ahead_batches,
+        )
     logger.info(
         "Prefill host-load deferral: a queued request whose host load-back "
         "must first make room is passed over while at most %d batches are "
