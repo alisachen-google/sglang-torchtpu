@@ -85,6 +85,39 @@ class _SharingAdder(_Adder):
         return AddReqResult.CONTINUE
 
 
+class _CappedAdder(_Adder):
+    """The continuing chunk runs its cap, or the whole 8192-token pass without
+    one, of a prompt with `REMAINING` tokens left; as in PrefillAdder it is
+    returned while unfinished. A waiting request is refused for memory unless
+    `admits`."""
+
+    REMAINING = 100000
+    MEMORY_LIMIT = 8192
+    admits = False
+    built = []
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.rem_chunk_tokens = 8192
+        self.chunked_req_limit = None
+        type(self).built.append(self)
+
+    def add_chunked_req(self, req):
+        new_len = min(self.chunked_req_limit or 8192, self.MEMORY_LIMIT, self.REMAINING)
+        req.extend_end = req.prefix_len + new_len
+        self.rem_chunk_tokens -= new_len
+        self.can_run_list.append(req)
+        return req if new_len < self.REMAINING else None
+
+    def add_one_req(
+        self, req, has_chunked_req, truncation_align_size, chunk_tokens_cap=None
+    ):
+        if not self.admits:
+            return AddReqResult.NO_TOKEN
+        self.can_run_list.append(req)
+        return AddReqResult.CONTINUE
+
+
 class _ParkingAdder(_Adder):
     """The chunked request finds no budget and stays out of the batch."""
 
@@ -237,6 +270,88 @@ class TestHeldRowAdmission(CustomTestCase):
                 )
         self.assertEqual(built.exception.args[0], [chunk, turn])
         self.assertEqual(list(s.waiting_queue), [cold])
+
+    def _capped_pass(self, adder_class, share_limit=1024):
+        """One pass over a continuing chunk that chunk sharing caps at
+        `share_limit` tokens for one waiting request."""
+        running = [_Req(holds_row=True)]
+        chunk = _Req(holds_row=True)
+        chunk.prefix_len = 16384
+        chunk.extend_end = None
+        waiting = _Req(holds_row=False)
+        waiting.kv.holds_mamba = False
+        waiting.session = None
+        adder_class.built = []
+        s = self._scheduler(
+            DisaggregationMode.PREFILL, running, chunk, [waiting], adder_class
+        )
+        s.policy.continuing_chunk_limit = Mock(return_value=share_limit)
+
+        def capture(can_run_list, *args, **kwargs):
+            raise _BatchBuilt(list(can_run_list))
+
+        with (
+            get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            with self.assertRaises(_BatchBuilt) as built:
+                s._get_new_batch_prefill_raw(
+                    prefill_delayer_single_pass=None,
+                    running_batch=ScheduleBatch(reqs=running),
+                )
+        return s, built.exception.args[0], chunk, waiting, adder_class.built
+
+    def test_chunk_takes_back_a_cap_no_waiting_request_used(self):
+        """Chunk sharing caps the continuing chunk for a waiting request that is
+        then refused: the batch runs the chunk uncapped, not the cap alone."""
+
+        class Adder(_CappedAdder):
+            pass
+
+        s, can_run_list, chunk, waiting, adders = self._capped_pass(Adder)
+        self.assertEqual(can_run_list, [chunk])
+        self.assertEqual(chunk.extend_end - chunk.prefix_len, 8192)
+        # The chunk was added again, to a fresh adder without the cap.
+        self.assertEqual([a.chunked_req_limit for a in adders], [1024, None])
+        self.assertIs(s.chunked_req, chunk)
+        self.assertEqual(list(s.waiting_queue), [waiting])
+
+    def test_chunk_keeps_its_cap_beside_a_request_that_joined(self):
+        class Adder(_CappedAdder):
+            admits = True
+
+        s, can_run_list, chunk, waiting, adders = self._capped_pass(Adder)
+        self.assertEqual(can_run_list, [chunk, waiting])
+        self.assertEqual(chunk.extend_end - chunk.prefix_len, 1024)
+        self.assertEqual(len(adders), 1)
+
+    def test_chunk_cut_by_memory_stays_as_first_added(self):
+        """The cap was not what cut the chunk: adding it again gains nothing and
+        the first chunk stands."""
+
+        class Adder(_CappedAdder):
+            MEMORY_LIMIT = 512
+
+        s, can_run_list, chunk, waiting, adders = self._capped_pass(Adder)
+        self.assertEqual(can_run_list, [chunk])
+        self.assertEqual(chunk.extend_end - chunk.prefix_len, 512)
+        self.assertEqual(len(adders), 2)
+        self.assertIs(s.chunked_req, chunk)
+
+    def test_cap_taken_back_can_finish_the_prompt(self):
+        """Uncapped, the chunk is the prompt's last: the request leaves the
+        chunked list as a last chunk added first would."""
+
+        class Adder(_CappedAdder):
+            REMAINING = 4096
+
+        s, can_run_list, chunk, waiting, adders = self._capped_pass(Adder)
+        self.assertEqual(can_run_list, [chunk])
+        self.assertEqual(chunk.extend_end - chunk.prefix_len, 4096)
+        self.assertIsNone(s.chunked_req)
+        self.assertIn(chunk, s.prefill_launched_reqs)
+        self.assertEqual(list(s.waiting_queue), [waiting])
 
     def test_parked_chunk_admits_no_waiting_request(self):
         running = [_Req(holds_row=True)]
