@@ -722,8 +722,9 @@ def install(cache_cls=None) -> None:
             _WINDOW_SKIPPED.clear()
         return orig_refill(self)
 
-    def _keep_copied(self, node, *, swa):
-        orig_keep_copied(self, node, swa=swa)
+    def _keep_copied(self, node, *, swa, **kwargs):
+        # Later keyword arguments of the wrapped method pass through unchanged.
+        orig_keep_copied(self, node, swa=swa, **kwargs)
         if _enabled():
             try:
                 _note_window_victim(self, node, swa)
