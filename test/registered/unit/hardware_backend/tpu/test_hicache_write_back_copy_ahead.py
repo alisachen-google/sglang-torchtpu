@@ -1979,6 +1979,37 @@ class TestAllocationReserve(CustomTestCase):
         self.assertEqual(copy_ahead.reserve_target_tokens(SWA), 0)
         self.assertEqual(controller.waits, [])
 
+    def test_a_poll_below_the_window_reserve_is_counted_by_how_it_ended(self):
+        cache, allocator, controller, path, tokens, free = self._window_reserve()
+        copy_ahead = cache._write_back_copy_ahead
+        ends = copy_ahead.reserve_poll_ends
+        self.assertEqual(set(ends), set(copy_ahead_module.RESERVE_POLL_ENDS))
+        self.assertEqual(sum(ends.values()), 0)
+
+        # A pool at its target is not a poll below it.
+        with patch.object(cache, "_pool_available", return_value=free + tokens):
+            self.assertEqual(copy_ahead.free_window_ahead(), 0)
+        self.assertEqual(sum(ends.values()), 0)
+
+        # Below it with no unlocked node to take: the walk stops there.
+        lru = cache.tree_core.lru_lists[SWA]
+        with patch.object(lru, "get_lru_no_lock", return_value=None):
+            self.assertEqual(copy_ahead.free_window_ahead(), 0)
+        self.assertEqual(ends["no_victim"], 1)
+        self.assertEqual(sum(ends.values()), 1)
+        self.assertEqual(copy_ahead.num_reserve_copies, 0)
+
+        # Every later poll below the target ends in exactly one way, and a
+        # reserve that is met counts none.
+        polls = 1
+        for land in (False, True, False):
+            if land:
+                controller.land_all()
+            short = cache._pool_available(SWA) < copy_ahead.reserve_target_tokens(SWA)
+            copy_ahead.free_window_ahead()
+            polls += short
+            self.assertEqual(sum(ends.values()), polls)
+
     def test_the_full_pool_reserve_is_kept_by_the_free_ahead_walk(self):
         cache, allocator = _build_cache()
         controller = _attach_write_back(cache, host_capacity=64, copy_ahead_tokens=16)

@@ -419,6 +419,7 @@ class HostLoadDeferral:
         self._batch_formed = False
         # The copy-ahead counters as of the last log line.
         self._seen_reserve = (0, 0, 0, 0, 0, 0)
+        self._seen_reserve_poll_ends = dict(copy_ahead.reserve_poll_ends)
 
     # ----- the formation pass ---------------------------------------------------
 
@@ -1087,6 +1088,12 @@ class HostLoadDeferral:
             waits_behind_forward,
         ) = (now_ - seen for now_, seen in zip(reserve, self._seen_reserve))
         self._seen_reserve = reserve
+        poll_ends = dict(copy_ahead.reserve_poll_ends)
+        ended = {
+            end: count - self._seen_reserve_poll_ends.get(end, 0)
+            for end, count in poll_ends.items()
+        }
+        self._seen_reserve_poll_ends = poll_ends
         samples = max(stats.reserve_samples, 1)
         if cache_wait_diag.logs_on_this_rank():
             logger.info(
@@ -1118,7 +1125,10 @@ class HostLoadDeferral:
                 "of %d batches: target full %d / window %d tokens, free at batch "
                 "time mean full %d / window %d, lowest full %d / window %d, freed "
                 "ahead full %d / window %d tokens, copies issued ahead %d, "
-                "window reserve dropped %d; chunk sharing: chunks capped %d, cap "
+                "window reserve dropped %d, below target at %d polls: the rest on "
+                "its way %d, the walk covered it %d, the walk stopped at nothing "
+                "evictable %d, a copy in flight %d, a copy not issued %d, nothing "
+                "freed %d; chunk sharing: chunks capped %d, cap "
                 "unused %d (admission ended by a refusal for memory %d), taken "
                 "back %d for %d tokens; pending now %d",
                 span,
@@ -1187,6 +1197,13 @@ class HostLoadDeferral:
                 freed_window,
                 reserve_copies,
                 reserve_stuck,
+                sum(ended.values()),
+                ended["on_its_way"],
+                ended["covered"],
+                ended["no_victim"],
+                ended["copy_in_flight"],
+                ended["copy_not_issued"],
+                ended["nothing_freed"],
                 stats.chunk_caps,
                 stats.chunk_caps_unused,
                 stats.chunk_caps_memory_refusal,

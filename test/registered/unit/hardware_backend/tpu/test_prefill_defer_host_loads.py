@@ -2145,11 +2145,38 @@ class TestAllocationReserveAccounting(CustomTestCase):
             "tokens",
             line,
         )
-        self.assertIn("window reserve dropped 0; chunk sharing: chunks capped 0", line)
+        self.assertIn("window reserve dropped 0, below target at 0 polls:", line)
+        self.assertIn("nothing freed 0; chunk sharing: chunks capped 0", line)
         self.assertIn("; pending now 0", line)
         # The window restarts: the next line counts from here.
         self.assertEqual(deferral.stats.room_batches, 0)
         self.assertEqual(deferral._seen_reserve[4:], (1, 1))
+
+    def test_the_diag_line_says_how_the_polls_below_the_window_reserve_ended(self):
+        cache, allocator, controller, nodes, deferral = self._full_device(free=8)
+        copy_ahead = cache._write_back_copy_ahead
+        from sglang_tpu import cache_wait_diag
+
+        copy_ahead.reserve_poll_ends["on_its_way"] += 3
+        copy_ahead.reserve_poll_ends["no_victim"] += 2
+        copy_ahead.reserve_poll_ends["copy_not_issued"] += 1
+        lines = []
+        for _ in range(2):
+            deferral.stats.since -= 2 * defer_module._STATS_LOG_INTERVAL_S
+            with (
+                patch.object(cache_wait_diag, "logs_on_this_rank", return_value=True),
+                patch.object(defer_module.logger, "info") as info,
+            ):
+                deferral.end_pass([], [])
+            lines.append(info.call_args.args[0] % info.call_args.args[1:])
+        self.assertIn(
+            "below target at 6 polls: the rest on its way 3, the walk covered it "
+            "0, the walk stopped at nothing evictable 2, a copy in flight 0, a "
+            "copy not issued 1, nothing freed 0; chunk sharing:",
+            lines[0],
+        )
+        # Each line counts from the one before.
+        self.assertIn("below target at 0 polls: the rest on its way 0,", lines[1])
 
     def test_the_diag_line_says_what_chunk_sharing_capped_and_gave_back(self):
         cache, allocator, controller, nodes, deferral = self._full_device(free=8)

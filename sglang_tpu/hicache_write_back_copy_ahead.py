@@ -189,6 +189,23 @@ _DEFAULT_UNIFIED_SWA_COPY_AHEAD_TOKENS = 131072
 # enough to span the chunks of one long prompt between two short batches, short
 # enough to follow a change of the batch size within seconds.
 _DEMAND_HISTORY_BATCHES = 16
+# How a poll that found the window pool below its allocation reserve ended
+# (``WriteBackCopyAhead.free_window_ahead``), for the log line:
+#   on_its_way: the copies awaiting their ack cover the rest, nothing to walk
+#   covered: the walk freed victims or issued copies for all of the rest
+#   no_victim: no unlocked node is left in the window pool's LRU list
+#   copy_in_flight: the walk's next victim has a copy in flight it does not pass
+#   copy_not_issued: the next victim's copy could not be issued (no host room,
+#     a stale window, a lock); its own eviction backs it up
+#   nothing_freed: the walk's step freed no window token
+RESERVE_POLL_ENDS = (
+    "on_its_way",
+    "covered",
+    "no_victim",
+    "copy_in_flight",
+    "copy_not_issued",
+    "nothing_freed",
+)
 
 
 def resolve_copy_ahead_tokens(
@@ -280,6 +297,9 @@ class WriteBackCopyAhead:
         self.num_reserve_window_tokens = 0
         self.num_reserve_copies = 0
         self.num_reserve_stuck = 0
+        # Polls that found the window pool below its reserve, by how each ended
+        # (``RESERVE_POLL_ENDS``): what keeps the reserve short.
+        self.reserve_poll_ends = dict.fromkeys(RESERVE_POLL_ENDS, 0)
         # Ack waits that found the copy not done, and of those the ones whose
         # read was not issued yet (the wait is then for the forwards in flight).
         self.num_waits_blocked = 0
@@ -544,7 +564,10 @@ class WriteBackCopyAhead:
         available = cache._pool_available(ct)
         shortfall = target - available - sum(self._reserve_pending.values())
         if shortfall <= 0:
+            if available < target:
+                self.reserve_poll_ends["on_its_way"] += 1
             return 0
+        end = "covered"
         core: UnifiedTreeCore = cache.tree_core
         swa = cache.components[ct]
         lru = core.lru_lists[ct]
@@ -561,6 +584,7 @@ class WriteBackCopyAhead:
                 if node is None or node.write_through_pending_id is not None:
                     # Nothing evictable; or a copy in flight the walk does not
                     # pass (its lock does not cover the window): left alone.
+                    end = "no_victim" if node is None else "copy_in_flight"
                     break
                 # Read before a copy commits a host value.
                 tokens = swa.reclaimable_value_len(node)
@@ -569,6 +593,7 @@ class WriteBackCopyAhead:
                     if node.id not in self._pending:
                         # No copy could be issued (no host room, a stale window,
                         # a lock): the victim's own eviction deals with it.
+                        end = "copy_not_issued"
                         break
                     # Locked until its ack: the walk passes it from now on.
                     self._reserve_pending[node.id] = tokens
@@ -589,11 +614,13 @@ class WriteBackCopyAhead:
                     core.evict_device_end(ct)
                 took = tracker[ct] - before
                 if took <= 0:
+                    end = "nothing_freed"
                     break
                 freed_victims += 1
                 shortfall -= took
         finally:
             self._caps = caps
+        self.reserve_poll_ends[end] += 1
         freed = tracker[ct]
         self.num_reserve_window_frees += freed_victims
         self.num_reserve_window_tokens += freed
