@@ -88,8 +88,23 @@ Rules (the reasons are next to each check):
   * Off, or on a cache without copy-ahead: no ``HostLoadDeferral`` exists and
     every hook is skipped.
 
-Limits: the load's own host-to-device copy is still issued at admission and the
-forward of that batch still waits for it; the host prefix of a queued request
+Early loads (``SGLANG_TPU_PREFILL_DEFER_LOAD_EARLY=1``, off by default; see
+``prefill_defer_load_early``). The pass that finds the room of a passed-over
+request free does not admit it: it issues the load's host-to-device copy at once,
+into pages no tree node and no request names, and passes the request over again
+(it asks for no room now, so the next request's room is made). ``begin_pass``
+polls the copies; one that is done on every rank is committed as the request's
+device prefix, and the pass admits the request by the unmodified path with
+nothing to load. The bound is unchanged: a request whose bound is reached, or
+that a pass may not pass over, is admitted in that pass, the copy waited for at
+its start (where the unmodified path would have waited for the same copy in the
+forward). A request that leaves the queue leaves the load to be released at its
+ack.
+
+Limits: without early loads the load's own host-to-device copy is issued at
+admission and the forward of that batch waits for it; an early load is issued
+only for a request that was passed over, not for a load whose room is free at
+first sight; the host prefix of a queued request
 that was never passed over is not pinned (the room's copies spare it, other host
 evictions take it as before); a load that is short only of draft
 sidecar pages, a request without a host load whose allocation must evict (unless
@@ -142,12 +157,14 @@ import time
 from typing import TYPE_CHECKING, Any, Iterable, Iterator, Optional
 
 from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.prefill_defer_load_early import PENDING as EARLY_PENDING
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.managers.schedule_policy import PrefillAdder
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
     from sglang_tpu.hicache_write_back_copy_ahead import WriteBackCopyAhead
+    from sglang_tpu.prefill_defer_load_early import EarlyHostLoads, EarlyLoad
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +185,8 @@ class _Deferred:
         "pin_node",
         "pins",
         "pin_dropped",
+        "early",
+        "early_tried",
     )
 
     def __init__(self, *, extend: bool = False, matched_tokens: int = 0) -> None:
@@ -191,6 +210,10 @@ class _Deferred:
         # Its pin was let go while it was still queued (host tier stuck, cache
         # reset): from then on it is a queued request like any other.
         self.pin_dropped = False
+        # Its early load (``prefill_defer_load_early.EarlyLoad``), and whether
+        # one was ever issued for it: at most one a request.
+        self.early: Optional[EarlyLoad] = None
+        self.early_tried = False
 
 
 class _Stats:
@@ -248,6 +271,34 @@ class _Stats:
         # Host loads passed over so as not to start a chunked prefill ahead of
         # an older passed-over request.
         self.held_back = 0
+        # Early loads (SGLANG_TPU_PREFILL_DEFER_LOAD_EARLY). Issued, and the
+        # Full-KV tokens; issued with more window copies in flight than the busy
+        # threshold; not issued: the copy targets were not free, or the load is
+        # one this does not issue (below the load threshold, a pool it does not
+        # size, a foreign load's pin).
+        self.early_issued = 0
+        self.early_issued_tokens = 0
+        self.early_issued_busy = 0
+        self.early_no_room = 0
+        self.early_declined = 0
+        # Passes-over of a request whose copy was in flight.
+        self.early_deferrals = 0
+        # Acknowledged on every rank and committed while the request was still
+        # passed over, and the tokens; of the copies finished, those waited for
+        # (bound reached, a pass that passes nobody over, nothing else to run,
+        # a cache reset).
+        self.early_acked = 0
+        self.early_acked_tokens = 0
+        self.early_waits = 0
+        # Requests admitted with their early prefix on device; admitted while
+        # their copy was still in flight (by a path that could not pass them
+        # over: they loaded again, unmodified; expected 0).
+        self.early_admitted = 0
+        self.early_admitted_pending = 0
+        # Loads whose pages went back to the allocator uncommitted (after the
+        # ack), and committed prefixes whose request left the queue.
+        self.early_released = 0
+        self.early_left_cached = 0
         self.since = time.monotonic()
 
 
@@ -265,7 +316,9 @@ class HostLoadDeferral:
         ahead_chunks: int = 0,
         room_evicts_host: bool = False,
         busy_copy_tokens: Optional[int] = None,
+        load_early: bool = False,
     ) -> None:
+        self.stats = _Stats()
         self._cache = cache
         self._copy_ahead = copy_ahead
         # Batches launched while a request is passed over, at most.
@@ -302,7 +355,22 @@ class HostLoadDeferral:
         self._no_pass_over = False
         self._no_pass_over_next = False
         self._warned_unsupported = False
-        self.stats = _Stats()
+        # SGLANG_TPU_PREFILL_DEFER_LOAD_EARLY: the loads of passed-over requests
+        # issued before their admission; None: off.
+        self._early: Optional[EarlyHostLoads] = None
+        if load_early and defer_loads:
+            from sglang_tpu.prefill_defer_load_early import EarlyHostLoads
+
+            self._early = EarlyHostLoads(
+                cache=cache, copy_ahead=copy_ahead, stats=self.stats
+            )
+        # Window copies in flight above which the channel counts as busy, as of
+        # this pass, and whether the room test of the load just asked about
+        # found its room free.
+        self._busy_threshold = 0
+        self._room_ready = False
+        # Whether that room test asked the window for the load's room.
+        self._room_asked = False
 
     # ----- the formation pass ---------------------------------------------------
 
@@ -337,9 +405,24 @@ class HostLoadDeferral:
         threshold = self.busy_copy_tokens
         if threshold is None:
             threshold = copy_ahead.standing_window_tokens()
+        self._busy_threshold = threshold
         self._copies_busy = (
             threshold > 0 and copy_ahead.inflight_copy_tokens() > threshold
         )
+        early = self._early
+        if early is not None:
+            # Before any match of this pass: a copy done on every rank becomes
+            # its request's device prefix (or, its request gone, free pages).
+            early.poll()
+            # A request this pass may not pass over is admitted in it: the copy
+            # the unmodified path would wait for in the forward is waited for
+            # here, and the request then has nothing to load.
+            early.settle(
+                entry.early
+                for entry in self._pending.values()
+                if entry.early is not None
+                and (self._no_pass_over or entry.batches >= self.max_batches)
+            )
 
     def should_defer_load(
         self,
@@ -360,14 +443,23 @@ class HostLoadDeferral:
         self._note_match(req, entry)
         if not self._may_pass_over(adder, req):
             return False
-        if not self._load_waits_for_room(
+        if self._early_in_flight(entry):
+            # Its copy is in flight: it waits for the ack and asks for no room,
+            # so the next request's room is the one being made.
+            self.stats.early_deferrals += 1
+        elif not self._load_waits_for_room(
             adder, req, entry, load_budget, host_load_tokens
         ):
-            if not (is_chunked and self._pass_deferred):
+            if self._room_ready and self._issue_early(req, entry):
+                # Its room is free: the copy runs under the forwards of the
+                # requests behind it, and it is admitted once the copy landed.
+                pass
+            elif not (is_chunked and self._pass_deferred):
                 return False
-            # It would hold the chunk slot, for its whole prompt, ahead of an
-            # older request passed over in this pass.
-            self.stats.held_back += 1
+            else:
+                # It would hold the chunk slot, for its whole prompt, ahead of
+                # an older request passed over in this pass.
+                self.stats.held_back += 1
         if entry is None:
             entry = self._pending[req.rid] = _Deferred(
                 matched_tokens=_matched_tokens(req)
@@ -392,12 +484,15 @@ class HostLoadDeferral:
         """Whether the load must first make room and that room is to be made off
         the admission path; asks for the room when ``req`` is the oldest such
         request of the pass. False: the load takes the unmodified path now."""
+        self._room_ready = False
+        self._room_asked = False
         room = self._room(adder, load_budget, host_load_tokens)
         if room is None:
             self.stats.unsupported += 1
             return False
         target, ready = room
         if ready:
+            self._room_ready = True
             if entry is None:
                 self.stats.ready += 1
             return False
@@ -418,14 +513,83 @@ class HostLoadDeferral:
             copy_ahead.room_demand_tokens = 0
             self.stats.refused_host += 1
             return False
+        self._room_asked = True
         copy_ahead.free_ahead()
         copy_ahead.refill()
         self._cache.flush_pending_backups()
         _, ready = self._room(adder, load_budget, host_load_tokens)
         if ready:
+            self._room_ready = True
             self.stats.made_ready += 1
             return False
         return True
+
+    # ----- early loads ----------------------------------------------------------
+
+    @staticmethod
+    def _early_in_flight(entry: Optional[_Deferred]) -> bool:
+        """Whether ``entry`` has an early load whose copy is not yet finished."""
+        return (
+            entry is not None
+            and entry.early is not None
+            and entry.early.state == EARLY_PENDING
+        )
+
+    def _issue_early(self, req: Req, entry: Optional[_Deferred]) -> bool:
+        """Issue the host load of ``req``, whose room is free, now instead of at
+        its admission; True: it is passed over until the copy is acknowledged.
+        Only for a request that was passed over before, once."""
+        early = self._early
+        if early is None or entry is None or entry.early_tried:
+            return False
+        node_id = getattr(req, "best_match_node", None)
+        if node_id is None:
+            return False
+        # Before any copy this pass may add for another request's room: of the
+        # copies this pass issues, the load is the first on the channel.
+        busy = (
+            self._busy_threshold > 0
+            and self._copy_ahead.inflight_copy_tokens() > self._busy_threshold
+        )
+        load = early.issue(node_id)
+        if load is None:
+            return False
+        entry.early = load
+        entry.early_tried = True
+        self.stats.early_issued_busy += busy
+        if self._room_asked:
+            # The room this pass asked for, and found, is taken by the load:
+            # the next request that must make room asks for its own.
+            self._copy_ahead.room_demand_tokens = 0
+        return True
+
+    def _early_admitted(self, entry: _Deferred) -> None:
+        if entry.early is not None:
+            self._early.admitted(entry.early)
+            entry.early = None
+
+    def _early_departed(self, entry: _Deferred) -> None:
+        if entry.early is not None:
+            self._early.departed(entry.early)
+            entry.early = None
+
+    def release_early_loads(self) -> None:
+        """Before a cache reset: wait for the early copies in flight, give their
+        pages back and let go of the locks of the committed ones. The requests
+        stay known and are not issued for again."""
+        if self._early is None:
+            return
+        self._early.release_all()
+        for entry in self._pending.values():
+            entry.early = None
+
+    @property
+    def loads_early(self) -> bool:
+        return self._early is not None
+
+    @property
+    def num_early_in_flight(self) -> int:
+        return 0 if self._early is None else self._early.num_inflight
 
     def should_defer_extend(
         self,
@@ -548,6 +712,17 @@ class HostLoadDeferral:
             return
         self._no_pass_over = True
         self.stats.retried += 1
+        if self._early is not None:
+            # Nothing else runs in this pass: the copy the retry would issue and
+            # wait for is already in flight. Wait for it here; the retry then
+            # finds the prefix on device.
+            self._early.settle(
+                entry.early
+                for entry in map(
+                    self._pending.get, (req.rid for req in self._pass_deferred)
+                )
+                if entry is not None
+            )
         yield from list(self._pass_deferred)
 
     def end_pass(self, can_run_list: list, waiting_queue: Iterable[Req]) -> None:
@@ -564,6 +739,7 @@ class HostLoadDeferral:
                     continue
                 # Admitted: the load, if any, holds its own locks by now.
                 self._unpin(entry)
+                self._early_admitted(entry)
                 stats.admitted += 1
                 stats.extend_admitted += entry.extend
                 stats.admitted_batches += entry.batches
@@ -590,7 +766,9 @@ class HostLoadDeferral:
         queued = {req.rid for req in waiting_queue}
         for rid in [rid for rid in self._pending if rid not in queued]:
             # Aborted, or taken out of the queue by something else.
-            self._unpin(self._pending.pop(rid))
+            entry = self._pending.pop(rid)
+            self._unpin(entry)
+            self._early_departed(entry)
             self.stats.left_queue += 1
 
     # ----- the host pin of a passed-over request --------------------------------
@@ -800,7 +978,14 @@ class HostLoadDeferral:
                 "deferred %d in %d deferrals, admitted after deferral %d, room "
                 "free %d, freed at once %d, admitted into a batch that evicts "
                 "anyway %d, held behind a deferred request %d, next chunks' room "
-                "asked on %d passes for %d tokens; pending now %d",
+                "asked on %d passes for %d tokens; early loads: issued %d for %d "
+                "tokens (with window copies in flight above the threshold %d), "
+                "acknowledged before admission %d for %d tokens, admitted with "
+                "the prefix on device %d, admitted while still pending %d, "
+                "released without admission %d (and left in the cache %d), "
+                "copies waited for %d, passes-over with the copy in flight %d, "
+                "not issued: targets not free %d, not a load it issues %d, in "
+                "flight now %d; pending now %d",
                 span,
                 stats.passes,
                 stats.batches,
@@ -836,6 +1021,20 @@ class HostLoadDeferral:
                 stats.extend_held_back,
                 stats.ahead_passes,
                 stats.ahead_tokens,
+                stats.early_issued,
+                stats.early_issued_tokens,
+                stats.early_issued_busy,
+                stats.early_acked,
+                stats.early_acked_tokens,
+                stats.early_admitted,
+                stats.early_admitted_pending,
+                stats.early_released,
+                stats.early_left_cached,
+                stats.early_waits,
+                stats.early_deferrals,
+                stats.early_no_room,
+                stats.early_declined,
+                self.num_early_in_flight,
                 len(self._pending),
             )
         stats.reset()
@@ -851,9 +1050,11 @@ def _matched_tokens(req: Any) -> int:
 
 def _release_pins_before_reset(cache: Any, deferral: HostLoadDeferral) -> None:
     """Have ``cache.reset`` let go of the deferral's host pins first, while the
-    nodes they lock still exist. On this cache object only."""
+    nodes they lock still exist, and of its early loads (their copies waited
+    for, their pages given back). On this cache object only."""
 
     def reset(*args, **kwargs):
+        deferral.release_early_loads()
         deferral.release_all_pins()
         return type(cache).reset(cache, *args, **kwargs)
 
@@ -876,6 +1077,26 @@ def deferral_unsupported_reason(scheduler: Any) -> Optional[str]:
         # free ones; the room test reads its held pages.
         return "it needs the KV free fence"
     return None
+
+
+def _load_early(cache: Any, defer_loads: bool) -> bool:
+    """Whether early loads are on: the switch, the host-load deferral it extends,
+    and a cache that can issue them. The switch is read first."""
+    if not tpu_envs.SGLANG_TPU_PREFILL_DEFER_LOAD_EARLY.get():
+        return False
+    if not defer_loads:
+        logger.warning(
+            "Prefill early host loads are off: they need "
+            "SGLANG_TPU_PREFILL_DEFER_HOST_LOADS."
+        )
+        return False
+    from sglang_tpu.prefill_defer_load_early import early_load_unsupported_reason
+
+    reason = early_load_unsupported_reason(cache)
+    if reason is not None:
+        logger.warning("Prefill early host loads are off: %s.", reason)
+        return False
+    return True
 
 
 def attach_host_load_deferral(scheduler: Any) -> Optional[HostLoadDeferral]:
@@ -902,6 +1123,7 @@ def attach_host_load_deferral(scheduler: Any) -> Optional[HostLoadDeferral]:
         ahead_chunks=0 if ahead_chunks is None else ahead_chunks,
         room_evicts_host=bool(tpu_envs.SGLANG_TPU_PREFILL_DEFER_ROOM_EVICTS_HOST.get()),
         busy_copy_tokens=tpu_envs.SGLANG_TPU_PREFILL_DEFER_BUSY_COPY_TOKENS.get(),
+        load_early=_load_early(cache, defer_loads),
     )
     _release_pins_before_reset(cache, deferral)
     if defer_loads:
@@ -914,6 +1136,12 @@ def attach_host_load_deferral(scheduler: Any) -> Optional[HostLoadDeferral]:
             if deferral.room_evicts_host
             else "take free host room only",
         )
+        if deferral.loads_early:
+            logger.info(
+                "Prefill early host loads: the host-to-device copy of a "
+                "passed-over request is issued when its room is free, into pages "
+                "kept out of the tree until every rank acknowledged it."
+            )
     if defer_extends:
         logger.info(
             "Prefill extend deferral: a queued request whose new tokens would "

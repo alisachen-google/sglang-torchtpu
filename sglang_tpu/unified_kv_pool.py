@@ -793,6 +793,16 @@ class TpuUnifiedSWAKVPool(BaseSWAKVPool):
             )
 
 
+def _waitless_free_pages(allocator: TpuPagedTokenToKVPoolAllocator) -> int:
+    """Pages ``allocator`` can hand out now without waiting: free ones, and
+    staged ones unless a reuse guard event covers them. Never a page the KV
+    free fence holds."""
+    pages = len(allocator.free_pages)
+    if allocator._staged_guard_event is None:
+        pages += allocator.num_staged_pages
+    return pages
+
+
 class _SharedPageStore:
     """Shared CPU physical page pool (1 .. num_pages) drawn from by Full and SWA."""
 
@@ -1440,6 +1450,31 @@ class TpuUnifiedSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
             and load <= self._page_store.unheld_free_pages()
         )
         return need * ps, ready
+
+    def load_targets_free(self, load_full_tokens: int, load_swa_tokens: int) -> bool:
+        """Whether a host load-back that copies into ``load_full_tokens`` and
+        ``load_swa_tokens`` can take its copy targets now and wait for nothing:
+        from shared pages that are free, not held by the KV free fence (a
+        running forward may still write those) and not staged behind a reuse
+        guard event (merging those waits for it), and with the draft sidecar
+        pages their window pages bind. Reads counts only. As ``load_back_room``
+        for the copy targets alone, the guard and the sidecar added."""
+        ps = self.page_size
+        full_pages = _cdiv(max(0, int(load_full_tokens)), ps)
+        swa_pages = _cdiv(max(0, int(load_swa_tokens)), ps)
+        sides = (self.full_attn_allocator, self.swa_attn_allocator)
+        store = self._page_store
+        free = 0 if store.free_pages is None else len(store.free_pages)
+        if all(side._staged_guard_event is None for side in sides):
+            free += store.num_staged_pages
+        if self._page_ids_needed(full_pages, swa_pages) > free:
+            return False
+        for side, pages in zip(sides, (full_pages, swa_pages)):
+            if side._sidecar is not None and pages > _waitless_free_pages(
+                side._sidecar.allocator
+            ):
+                return False
+        return True
 
     def extend_room(self, num_tokens: int) -> Tuple[int, bool]:
         """For a prefill extend whose allocation makes room for ``num_tokens``

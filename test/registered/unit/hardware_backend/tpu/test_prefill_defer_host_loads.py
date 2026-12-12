@@ -27,6 +27,19 @@ batch that evicts anyway takes the request; a chunked prefill does not start ahe
 of a passed-over request; the next chunks' room is copied ahead and nothing is
 freed for it; the bound; the counters; the admission hook; the unified pool's
 ``extend_room`` against what ``evict_to_free_tokens`` then does.
+
+SGLANG_TPU_PREFILL_DEFER_LOAD_EARLY (TestEarlyHostLoad and below, with the
+controller's real ``load`` / ``load_detached`` over an engine whose host-to-device
+copies land when the test says so): the copy of a passed-over request is issued
+once its room is free, into free pages no tree node names; the request is not
+admitted, and its prefix stays host-only for every match, until the pass that
+finds the copy acknowledged; a second request that loads the same prefix
+meanwhile keeps its own pages and the early ones go back; the pages are released,
+after the ack, when the request leaves the queue or is admitted by another path,
+and at a cache reset once the copy was waited for; at the bound, in a pass that
+passes nobody over and in the retry of a pass that admitted nothing the copy is
+waited for and the request admitted; the counters; the unified pool's
+``load_targets_free`` with held and staged pages and a draft sidecar.
 """
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -81,6 +94,7 @@ from sglang_tpu.unified_kv_pool import (
     AttnLayerSpec,
     TpuUnifiedSWAKVPool,
     TpuUnifiedSWATokenToKVPoolAllocator,
+    _DraftSwaSidecar,
 )
 
 FULL = ComponentType.FULL
@@ -1990,6 +2004,529 @@ class TestAttach(CustomTestCase):
             self.assertIsNone(attach_host_load_deferral(scheduler))
 
 
+def _enable_loads(controller, allocator) -> None:
+    """What the controller's real ``load`` and ``load_detached`` read, and an
+    engine whose host-to-device copies complete only when the test says so."""
+    controller.load_queue = []
+    controller.kv_storage = None
+    controller.mem_pool_device_allocator = allocator
+    controller.load_dmas = []
+
+    def issue_pool_dmas(op, load):
+        assert load
+        future = _FakeFuture(controller.waits)
+        controller.load_dmas.append((op, future))
+        return [future]
+
+    controller._issue_pool_dmas = issue_pool_dmas
+
+
+class TestEarlyHostLoad(CustomTestCase):
+    """SGLANG_TPU_PREFILL_DEFER_LOAD_EARLY: once the room of a passed-over request
+    is free its host-to-device copy is issued into pages the tree does not name,
+    and the pages become its device prefix only at the pass that finds the copy
+    acknowledged."""
+
+    _host_locks = staticmethod(TestDeferredHostPrefix._host_locks)
+    _pass_over = TestDeferredHostPrefix._pass_over
+
+    def setUp(self):
+        _install_copy_ahead(self)
+
+    def _room_made(self, **deferral_kwargs):
+        """The fixture of TestDeferredHostPrefix with early loads on: the request
+        was passed over in a pass that formed a batch, its room's copies were
+        acknowledged and its room is free. The next pass has not begun."""
+        (cache, allocator, controller, prefix, req, adder, deferral) = (
+            TestDeferredHostPrefix._host_prefix_and_full_device(
+                self, load_early=True, **deferral_kwargs
+            )
+        )
+        _enable_loads(controller, allocator)
+        # The load of the fixture's 8 tokens is one the cache makes.
+        cache.load_back_threshold = 1
+        other = _req("other")
+        self._pass_over(adder, deferral, req)
+        deferral.end_pass([other], [req, other])
+        self.assertEqual(deferral.stats.early_issued, 0)
+        controller.land_all()
+        cache.check_hicache_events()
+        self.assertGreaterEqual(allocator.available_size(), 8)
+        self.assertEqual(controller.waits, [])
+        return cache, allocator, controller, prefix, req, other, adder, deferral
+
+    def _issue(self, fixture):
+        """The pass that finds the room free: the copy is issued and the request
+        passed over again. Returns the load and the copy's future."""
+        cache, allocator, controller, prefix, req, other, adder, deferral = fixture
+        deferral.begin_pass([req, other])
+        self._pass_over(adder, deferral, req)
+        deferral.end_pass([other], [req, other])
+        load = deferral._pending[req.rid].early
+        self.assertIsNotNone(load)
+        (op, future) = controller.load_dmas[-1]
+        self.assertIs(load.op, op)
+        return load, future
+
+    @staticmethod
+    def _tree_device_indices(cache) -> set:
+        """Every Full-KV device index a tree node names."""
+        indices = set()
+        stack = [cache.tree_core.root_node]
+        while stack:
+            node = stack.pop()
+            stack.extend(node.children.values())
+            value = node.component_data[FULL].value
+            if value is not None:
+                indices.update(value.tolist())
+        return indices
+
+    def test_the_copy_is_issued_into_free_pages_the_tree_does_not_name(self):
+        fixture = self._room_made()
+        cache, allocator, controller, prefix, req, other, adder, deferral = fixture
+        free_before = allocator.available_size()
+        named_before = self._tree_device_indices(cache)
+
+        load, future = self._issue(fixture)
+
+        # One copy of the 8 host tokens, into 8 pages that were free and that no
+        # node names; the prefix is still host-only in the tree.
+        self.assertEqual(len(controller.load_dmas), 1)
+        targets = set(load.op.device_indices.tolist())
+        self.assertEqual(len(targets), 8)
+        self.assertEqual(allocator.available_size(), free_before - 8)
+        self.assertFalse(targets & named_before)
+        self.assertFalse(targets & self._tree_device_indices(cache))
+        self.assertTrue(_node(cache, prefix).evicted)
+        self.assertTrue(
+            torch.equal(
+                load.op.host_indices,
+                _node(cache, prefix).component_data[FULL].host_value,
+            )
+        )
+        # Outside the forward gate and the tree's load receipts.
+        self.assertEqual(controller.load_queue, [])
+        self.assertEqual(controller.ack_load_queue, [])
+        self.assertEqual(cache.ongoing_load_back, {})
+        # The request's pin and the load's own host lock; no device lock yet.
+        self.assertEqual(self._host_locks(cache, prefix), 2)
+        self.assertEqual(_node(cache, prefix).component_data[FULL].lock_ref, 0)
+        # It asked for no room: the next request's room is the one to make.
+        self.assertEqual(cache._write_back_copy_ahead.room_demand_tokens, 0)
+        self.assertEqual(controller.waits, [])
+        stats = deferral.stats
+        self.assertEqual((stats.early_issued, stats.early_issued_tokens), (1, 8))
+        self.assertEqual(deferral.num_early_in_flight, 1)
+        self.assertEqual(deferral.num_pending, 1)
+
+    def test_the_request_is_not_admitted_before_the_reduced_ack(self):
+        fixture = self._room_made()
+        cache, allocator, controller, prefix, req, other, adder, deferral = fixture
+        load, future = self._issue(fixture)
+
+        # A pass with the copy in flight: the poll finds it unfinished, the
+        # request is passed over again, a batch is formed without it, and no
+        # second copy and no room is asked for.
+        deferral.begin_pass([req, other])
+        self.assertTrue(_node(cache, prefix).evicted)
+        self._pass_over(adder, deferral, req)
+        deferral.end_pass([other], [req, other])
+        self.assertEqual(len(controller.load_dmas), 1)
+        self.assertEqual(deferral.stats.early_deferrals, 1)
+        self.assertEqual(cache._write_back_copy_ahead.room_demand_tokens, 0)
+        self.assertEqual((req.prefix_len, req.host_hit_length), (0, 8))
+        # The batch formed meanwhile names none of the copy's pages.
+        self.assertFalse(
+            set(load.op.device_indices.tolist()) & self._tree_device_indices(cache)
+        )
+        self.assertEqual(deferral.stats.early_acked, 0)
+
+        # The copy lands; the next pass commits it before any match.
+        future.ready = True
+        deferral.begin_pass([req, other])
+        node = _node(cache, prefix)
+        self.assertFalse(node.evicted)
+        self.assertTrue(
+            torch.equal(node.component_data[FULL].value, load.op.device_indices)
+        )
+        self.assertIsNone(node.load_back_pending_id)
+        # The load's host lock is gone, the pin stays until the admission, and
+        # the prefix is device-locked until then.
+        self.assertEqual(self._host_locks(cache, prefix), 1)
+        self.assertEqual(node.component_data[FULL].lock_ref, 1)
+        req.init_next_round_input(cache)
+        self.assertEqual((req.prefix_len, req.host_hit_length), (8, 0))
+        deferral.end_pass([req], [req, other])
+
+        self.assertEqual(node.component_data[FULL].lock_ref, 0)
+        self.assertEqual(self._host_locks(cache, prefix), 0)
+        self.assertEqual(deferral.num_pending, 0)
+        self.assertEqual(deferral.num_early_in_flight, 0)
+        self.assertEqual(controller.waits, [])
+        stats = deferral.stats
+        self.assertEqual((stats.early_acked, stats.early_acked_tokens), (1, 8))
+        self.assertEqual((stats.early_admitted, stats.early_admitted_pending), (1, 0))
+        self.assertEqual((stats.early_released, stats.early_waits), (0, 0))
+        self.assertEqual(stats.admitted, 1)
+
+    def test_a_second_request_sees_the_prefix_on_host_while_the_copy_is_pending(
+        self,
+    ):
+        fixture = self._room_made()
+        cache, allocator, controller, prefix, req, other, adder, deferral = fixture
+        load, future = self._issue(fixture)
+        early_pages = load.op.device_indices.clone()
+
+        second = Req(
+            rid="second",
+            origin_input_text="",
+            origin_input_ids=array("q", [1] * 8 + [5] * 4),
+            sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
+        )
+        second.init_next_round_input(cache)
+        self.assertEqual((second.prefix_len, second.host_hit_length), (0, 8))
+
+        # It takes the unmodified path: its own load commits pages of its own.
+        cache.evict(EvictParams(num_tokens=8))
+        own_pages = allocator.alloc(8)
+        self.assertIsNotNone(own_pages)
+        self.assertFalse(set(own_pages.tolist()) & set(early_pages.tolist()))
+        kv_xfer, comp_xfers = cache.tree_core.build_load_back_spec(prefix)
+        cache._commit_load_back(prefix, own_pages, kv_xfer, comp_xfers)
+        cache.tree_core.finish_load_back(prefix)
+        free_before = allocator.available_size()
+
+        # At the ack the tree no longer asks for what was copied: the early
+        # pages go back, and the node keeps the other load's pages.
+        future.ready = True
+        deferral.begin_pass([req, other])
+        node = _node(cache, prefix)
+        self.assertTrue(torch.equal(node.component_data[FULL].value, own_pages))
+        self.assertEqual(allocator.available_size(), free_before + 8)
+        self.assertEqual(self._host_locks(cache, prefix), 1)
+        self.assertEqual(node.component_data[FULL].lock_ref, 0)
+        stats = deferral.stats
+        self.assertEqual((stats.early_acked, stats.early_released), (0, 1))
+        # The first request finds the prefix on device and is admitted as any.
+        req.init_next_round_input(cache)
+        self.assertEqual((req.prefix_len, req.host_hit_length), (8, 0))
+        deferral.end_pass([req], [req, other])
+        self.assertEqual((stats.early_admitted, stats.early_admitted_pending), (0, 0))
+        self.assertEqual(deferral.num_early_in_flight, 0)
+
+    def test_a_request_that_leaves_the_queue_releases_the_pages_after_the_ack(self):
+        fixture = self._room_made()
+        cache, allocator, controller, prefix, req, other, adder, deferral = fixture
+        free_before = allocator.available_size()
+        load, future = self._issue(fixture)
+
+        # Aborted while its copy is in flight: the request and its pin go, the
+        # pages and the host pages the copy reads stay until the ack.
+        deferral.begin_pass([other])
+        self.assertEqual(deferral.num_pending, 0)
+        self.assertEqual(deferral.num_early_in_flight, 1)
+        self.assertEqual(allocator.available_size(), free_before - 8)
+        self.assertEqual(self._host_locks(cache, prefix), 1)
+        cache.evict_host(KV_SIZE)
+        self.assertTrue(
+            torch.equal(
+                _node(cache, prefix).component_data[FULL].host_value,
+                load.op.host_indices,
+            )
+        )
+        deferral.end_pass([other], [other])
+
+        future.ready = True
+        deferral.begin_pass([other])
+        self.assertEqual(deferral.num_early_in_flight, 0)
+        self.assertEqual(allocator.available_size(), free_before)
+        self.assertEqual(self._host_locks(cache, prefix), 0)
+        self.assertTrue(_node(cache, prefix).evicted)
+        self.assertEqual(controller.waits, [])
+        stats = deferral.stats
+        self.assertEqual((stats.early_released, stats.early_acked), (1, 0))
+        self.assertEqual(stats.left_queue, 1)
+
+    def test_a_committed_prefix_whose_request_leaves_stays_in_the_cache_unlocked(
+        self,
+    ):
+        fixture = self._room_made()
+        cache, allocator, controller, prefix, req, other, adder, deferral = fixture
+        load, future = self._issue(fixture)
+        future.ready = True
+        deferral.begin_pass([req, other])
+        self.assertEqual(_node(cache, prefix).component_data[FULL].lock_ref, 1)
+        deferral.end_pass([other], [req, other])
+
+        deferral.begin_pass([other])
+        node = _node(cache, prefix)
+        self.assertFalse(node.evicted)
+        self.assertEqual(node.component_data[FULL].lock_ref, 0)
+        self.assertEqual(self._host_locks(cache, prefix), 0)
+        self.assertEqual(deferral.stats.early_left_cached, 1)
+        self.assertEqual(deferral.stats.early_released, 0)
+
+    def test_an_admission_by_another_path_leaves_the_pages_to_the_ack(self):
+        fixture = self._room_made()
+        cache, allocator, controller, prefix, req, other, adder, deferral = fixture
+        free_before = allocator.available_size()
+        load, future = self._issue(fixture)
+
+        # A path that could not pass it over admitted it with its copy pending.
+        deferral.begin_pass([req, other])
+        deferral.end_pass([req], [req, other])
+        self.assertEqual(deferral.stats.early_admitted_pending, 1)
+        self.assertEqual(deferral.stats.early_admitted, 0)
+        self.assertEqual(allocator.available_size(), free_before - 8)
+        self.assertTrue(_node(cache, prefix).evicted)
+
+        future.ready = True
+        deferral.begin_pass([other])
+        self.assertTrue(_node(cache, prefix).evicted)
+        self.assertEqual(allocator.available_size(), free_before)
+        self.assertEqual(deferral.stats.early_released, 1)
+        self.assertEqual(self._host_locks(cache, prefix), 0)
+
+    def test_a_cache_reset_waits_for_the_copy_and_gives_the_pages_back(self):
+        fixture = self._room_made()
+        cache, allocator, controller, prefix, req, other, adder, deferral = fixture
+        defer_module._release_pins_before_reset(cache, deferral)
+        free_before = allocator.available_size()
+        load, future = self._issue(fixture)
+        seen = []
+
+        def upstream(reset_cache):
+            # The nodes still exist here; nothing of the deferral holds them,
+            # and the copy was waited for before its pages went back.
+            seen.append(
+                (
+                    future.ready,
+                    allocator.available_size(),
+                    self._host_locks(cache, prefix),
+                    deferral.num_early_in_flight,
+                )
+            )
+
+        with patch.object(UnifiedRadixCache, "reset", side_effect=upstream):
+            cache.reset()
+
+        self.assertEqual(seen, [(True, free_before, 0, 0)])
+        self.assertEqual(controller.waits, [future])
+        self.assertEqual(deferral.stats.early_released, 1)
+        self.assertIsNone(deferral._pending[req.rid].early)
+
+    def test_a_reset_unlocks_a_committed_prefix(self):
+        fixture = self._room_made()
+        cache, allocator, controller, prefix, req, other, adder, deferral = fixture
+        load, future = self._issue(fixture)
+        future.ready = True
+        deferral.begin_pass([req, other])
+        self.assertEqual(_node(cache, prefix).component_data[FULL].lock_ref, 1)
+
+        deferral.release_early_loads()
+
+        self.assertEqual(_node(cache, prefix).component_data[FULL].lock_ref, 0)
+        self.assertEqual(controller.waits, [])
+
+    def test_at_the_bound_the_copy_is_waited_for_and_the_request_admitted(self):
+        fixture = self._room_made()
+        cache, allocator, controller, prefix, req, other, adder, deferral = fixture
+        # One batch was launched since it was first passed over; the pass that
+        # issues the copy launches the second, which is the bound.
+        deferral.max_batches = 2
+        load, future = self._issue(fixture)
+        self.assertEqual(controller.waits, [])
+
+        # The pass that must admit it: the copy the unmodified path would wait
+        # for in the forward is waited for at its start, and the request has
+        # its prefix on device.
+        deferral.begin_pass([req, other])
+        self.assertEqual(controller.waits, [future])
+        self.assertFalse(_node(cache, prefix).evicted)
+        req.init_next_round_input(cache)
+        self.assertEqual((req.prefix_len, req.host_hit_length), (8, 0))
+        deferral.end_pass([req], [req, other])
+        stats = deferral.stats
+        self.assertEqual((stats.early_waits, stats.early_acked), (1, 1))
+        self.assertEqual((stats.early_admitted, stats.early_admitted_pending), (1, 0))
+
+    def test_a_pass_that_admits_nothing_waits_for_the_copy_before_its_retry(self):
+        fixture = self._room_made()
+        cache, allocator, controller, prefix, req, other, adder, deferral = fixture
+        deferral.begin_pass([req])
+        self._pass_over(adder, deferral, req)
+        future = controller.load_dmas[-1][1]
+        self.assertEqual(controller.waits, [])
+
+        # Nothing else was admitted: the request is tried again in this pass,
+        # with the copy it would have issued and waited for already landed.
+        self.assertEqual(list(deferral.with_retry(iter(()), adder)), [req])
+
+        self.assertEqual(controller.waits, [future])
+        self.assertFalse(_node(cache, prefix).evicted)
+        req.init_next_round_input(cache)
+        self.assertEqual((req.prefix_len, req.host_hit_length), (8, 0))
+        self.assertEqual(deferral.stats.early_waits, 1)
+
+    def test_a_pass_that_passes_nobody_over_waits_for_the_copy_at_its_start(self):
+        fixture = self._room_made()
+        cache, allocator, controller, prefix, req, other, adder, deferral = fixture
+        load, future = self._issue(fixture)
+
+        # The host tier is stuck (a window copy found no host room): every pin
+        # goes and this pass passes nobody over. The load's own host lock held
+        # until its copy was waited for.
+        cache._write_back_copy_ahead.num_host_full += 1
+        deferral.begin_pass([req, other])
+
+        self.assertEqual(deferral.stats.pins_dropped_stuck, 1)
+        self.assertEqual(controller.waits, [future])
+        self.assertFalse(_node(cache, prefix).evicted)
+        self.assertEqual(self._host_locks(cache, prefix), 0)
+        self.assertEqual(_node(cache, prefix).component_data[FULL].lock_ref, 1)
+
+    def test_targets_that_are_not_free_leave_the_request_to_the_unmodified_path(
+        self,
+    ):
+        fixture = self._room_made()
+        cache, allocator, controller, prefix, req, other, adder, deferral = fixture
+        free_before = allocator.available_size()
+        deferral.begin_pass([req, other])
+        req.init_next_round_input(cache)
+
+        with patch.object(deferral._early, "_targets_free", return_value=False):
+            passed_over = deferral.should_defer_load(
+                adder, req, load_budget=dict(_BUDGET), host_load_tokens=8
+            )
+
+        self.assertFalse(passed_over)
+        self.assertEqual(controller.load_dmas, [])
+        self.assertEqual(allocator.available_size(), free_before)
+        self.assertEqual(self._host_locks(cache, prefix), 1)
+        self.assertEqual(deferral.stats.early_no_room, 1)
+        self.assertEqual(deferral.stats.early_issued, 0)
+
+    def test_a_load_below_the_cache_threshold_is_not_issued(self):
+        fixture = self._room_made()
+        cache, allocator, controller, prefix, req, other, adder, deferral = fixture
+        cache.load_back_threshold = 10
+        deferral.begin_pass([req, other])
+        req.init_next_round_input(cache)
+
+        self.assertFalse(
+            deferral.should_defer_load(
+                adder, req, load_budget=dict(_BUDGET), host_load_tokens=8
+            )
+        )
+        self.assertEqual(controller.load_dmas, [])
+        self.assertEqual(deferral.stats.early_declined, 1)
+
+    def test_a_request_never_passed_over_gets_no_early_load(self):
+        (cache, allocator, controller, prefix, req, adder, deferral) = (
+            TestDeferredHostPrefix._host_prefix_and_full_device(self, load_early=True)
+        )
+        _enable_loads(controller, allocator)
+        cache.load_back_threshold = 1
+        # The window's copies are acknowledged, and a victim leaves unwaited.
+        cache.check_hicache_events()
+        controller.land_all()
+        cache.check_hicache_events()
+        cache.evict(EvictParams(num_tokens=8))
+        self.assertGreaterEqual(allocator.available_size(), 8)
+        self.assertEqual(controller.waits, [])
+        deferral.begin_pass([req])
+        req.init_next_round_input(cache)
+
+        self.assertFalse(
+            deferral.should_defer_load(
+                adder, req, load_budget=dict(_BUDGET), host_load_tokens=8
+            )
+        )
+        self.assertEqual(controller.load_dmas, [])
+        self.assertEqual(deferral.stats.early_issued, 0)
+
+    def test_with_the_switch_off_the_room_free_pass_admits_as_before(self):
+        (cache, allocator, controller, prefix, req, adder, deferral) = (
+            TestDeferredHostPrefix._host_prefix_and_full_device(self)
+        )
+        _enable_loads(controller, allocator)
+        cache.load_back_threshold = 1
+        other = _req("other")
+        self._pass_over(adder, deferral, req)
+        deferral.end_pass([other], [req, other])
+        controller.land_all()
+        cache.check_hicache_events()
+        self.assertFalse(deferral.loads_early)
+        deferral.begin_pass([req, other])
+        req.init_next_round_input(cache)
+
+        self.assertFalse(
+            deferral.should_defer_load(
+                adder, req, load_budget=dict(_BUDGET), host_load_tokens=8
+            )
+        )
+        self.assertEqual(controller.load_dmas, [])
+        self.assertEqual(deferral.num_early_in_flight, 0)
+
+    def test_the_diag_line_counts_the_early_loads(self):
+        fixture = self._room_made()
+        cache, allocator, controller, prefix, req, other, adder, deferral = fixture
+        from sglang_tpu import cache_wait_diag
+
+        deferral.stats.reset()
+        load, future = self._issue(fixture)
+        future.ready = True
+        deferral.begin_pass([req, other])
+        deferral.stats.since -= 2 * defer_module._STATS_LOG_INTERVAL_S
+        on_rank = patch.object(cache_wait_diag, "logs_on_this_rank", return_value=True)
+        with on_rank, patch.object(defer_module.logger, "info") as info:
+            deferral.end_pass([req], [req, other])
+        line = info.call_args.args[0] % info.call_args.args[1:]
+        self.assertIn("early loads: issued 1 for 8 tokens", line)
+        self.assertIn("acknowledged before admission 1 for 8 tokens", line)
+        self.assertIn("admitted with the prefix on device 1", line)
+        self.assertIn("admitted while still pending 0", line)
+        self.assertIn("released without admission 0", line)
+        self.assertIn("in flight now 0", line)
+
+
+class TestEarlyLoadAttach(CustomTestCase):
+    def _scheduler(self):
+        cache, allocator = _build_cache()
+        _attach_write_back(cache)
+        allocator.kv_free_fence = _FakeFence()
+        return SimpleNamespace(
+            disaggregation_mode=DisaggregationMode.PREFILL, tree_cache=cache
+        )
+
+    def test_early_loads_need_their_switch_and_the_host_load_deferral(self):
+        with tpu_envs.SGLANG_TPU_PREFILL_DEFER_HOST_LOADS.override(True):
+            self.assertFalse(tpu_envs.SGLANG_TPU_PREFILL_DEFER_LOAD_EARLY.get())
+            self.assertFalse(attach_host_load_deferral(self._scheduler()).loads_early)
+            with tpu_envs.SGLANG_TPU_PREFILL_DEFER_LOAD_EARLY.override(True):
+                self.assertTrue(
+                    attach_host_load_deferral(self._scheduler()).loads_early
+                )
+        with tpu_envs.SGLANG_TPU_PREFILL_DEFER_HOST_LOADS.override(False):
+            with tpu_envs.SGLANG_TPU_PREFILL_DEFER_LOAD_EARLY.override(True):
+                # Alone it attaches nothing.
+                with tpu_envs.SGLANG_TPU_PREFILL_DEFER_EXTEND_EVICTIONS.override(False):
+                    self.assertIsNone(attach_host_load_deferral(object()))
+                with tpu_envs.SGLANG_TPU_PREFILL_DEFER_EXTEND_EVICTIONS.override(True):
+                    self.assertFalse(
+                        attach_host_load_deferral(self._scheduler()).loads_early
+                    )
+
+    def test_a_cache_that_cannot_issue_them_keeps_the_deferral_without_them(self):
+        with tpu_envs.SGLANG_TPU_PREFILL_DEFER_HOST_LOADS.override(True):
+            with tpu_envs.SGLANG_TPU_PREFILL_DEFER_LOAD_EARLY.override(True):
+                scheduler = self._scheduler()
+                scheduler.tree_cache.cache_controller.kv_storage = object()
+                deferral = attach_host_load_deferral(scheduler)
+        self.assertIsInstance(deferral, HostLoadDeferral)
+        self.assertFalse(deferral.loads_early)
+
+
 class _RecordingTree:
     """What the unified pool's reclaim and budget read of a tree cache."""
 
@@ -2073,6 +2610,61 @@ class TestUnifiedPoolLoadBackRoom(unittest.TestCase):
             alloc.load_back_room(16, 8, load_full_tokens=8, load_swa_tokens=0),
             (48, True),
         )
+
+    def test_load_targets_are_free_pages_the_fence_does_not_hold(self):
+        alloc = self._allocator()
+        # 2 Full pages + 1 SWA page: 2 + 4 page ids of the 24.
+        self.assertTrue(alloc.load_targets_free(8, 4))
+        self.assertTrue(alloc.load_targets_free(16, 20))
+        self.assertFalse(alloc.load_targets_free(20, 20))
+
+        # 20 pages freed under a running forward: never copy targets.
+        store = alloc._page_store
+        held, store.free_pages = store.free_pages[:20], store.free_pages[20:]
+        store.held_pages.push(1, held)
+        self.assertEqual(alloc._free_page_count(), 24)
+        self.assertFalse(alloc.load_targets_free(8, 4))
+        self.assertTrue(alloc.load_targets_free(16, 0))
+        self.assertFalse(alloc.load_targets_free(20, 0))
+
+        # Staged pages count unless a reuse guard event covers them (merging
+        # them would wait for it).
+        staged, store.free_pages = store.free_pages[:2], store.free_pages[2:]
+        store.staged_pages.append(staged)
+        store.num_staged_pages += 2
+        self.assertTrue(alloc.load_targets_free(16, 0))
+        alloc.full_attn_allocator._staged_guard_event = object()
+        self.assertFalse(alloc.load_targets_free(16, 0))
+        self.assertTrue(alloc.load_targets_free(8, 0))
+
+    def test_load_targets_need_the_draft_sidecar_pages_their_window_binds(self):
+        alloc = self._allocator()
+        page_size = alloc.page_size
+        sidecar = _DraftSwaSidecar(
+            target_size_full=alloc.size_full,
+            draft_size_swa=2 * page_size,
+            page_size=page_size,
+            dtype=torch.bfloat16,
+            device="cpu",
+        )
+        alloc._draft_swa_sidecar = sidecar
+        alloc.swa_attn_allocator._sidecar = sidecar
+
+        # Shared pages are plenty; the sidecar has two pages.
+        self.assertTrue(alloc.load_targets_free(8, 2 * page_size))
+        self.assertFalse(alloc.load_targets_free(8, 3 * page_size))
+
+        # A window page taken for a load binds a sidecar page, and giving the
+        # load's pages back releases it.
+        taken = alloc.swa_attn_allocator.alloc(page_size, return_host=True)
+        self.assertIsNotNone(taken)
+        target_page = int(taken[0]) // page_size
+        self.assertGreater(int(sidecar.target_to_draft_page[target_page]), 0)
+        self.assertTrue(alloc.load_targets_free(8, page_size))
+        self.assertFalse(alloc.load_targets_free(8, 2 * page_size))
+        alloc.swa_attn_allocator.free(taken)
+        self.assertEqual(int(sidecar.target_to_draft_page[target_page]), 0)
+        self.assertTrue(alloc.load_targets_free(8, 2 * page_size))
 
     def test_extend_room_says_what_the_extend_reclaim_then_does(self):
         alloc = self._allocator()

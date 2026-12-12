@@ -434,6 +434,67 @@ class TpuDMAHybridCacheController(HybridCacheController):
         )
         return producer_id
 
+    # ----- detached loads -------------------------------------------------------
+
+    def load_detached(
+        self,
+        host_indices: torch.Tensor,
+        node_id: int = -1,
+        extra_pools: Optional[list[PoolTransfer]] = None,
+    ) -> Optional[tuple[CacheOperation, TransferEvent]]:
+        """Take device destinations for a host-to-device copy as ``load`` does
+        and issue the copy now, outside the forward gate: it takes no
+        ``BatchDoneCounter`` slot (so no later load waits for it in
+        ``update_producer`` and no forward is gated on it) and leaves no entry
+        in ``ack_load_queue`` (so ``loading_check`` never looks for a tree
+        receipt of it). Returns the operation, which names the destinations,
+        and the copy's event; None when the destinations could not be taken,
+        with nothing left allocated or queued.
+
+        The caller owns both: nothing may read the destinations before the
+        event is done on every rank, and they go back through
+        ``free_detached_load`` only after that. The caller also sees to it that
+        the destinations are free pages the KV free fence does not hold
+        (``load`` would otherwise wait for the forwards in flight)."""
+        queued = len(self.load_queue)
+        device_indices = self.load(
+            host_indices=host_indices, node_id=node_id, extra_pools=extra_pools
+        )
+        if device_indices is None:
+            return None
+        assert len(self.load_queue) == queued + 1, "load() queued no operation"
+        op = self.load_queue.pop()
+        if any(t.name in _STATE_SLOT_POOLS for t in op.pool_transfers or ()):
+            # A freed state slot is not held by the fence: such a load waits for
+            # the forwards in flight in start_loading. Not issued detached.
+            self.free_detached_load(op)
+            return None
+        return op, CombinedFutureEvent(self._issue_pool_dmas(op, load=True))
+
+    def free_detached_load(self, op: CacheOperation) -> None:
+        """Give back the device destinations ``load_detached`` took for ``op``.
+        Only once its copy is done on every rank: a copy still in flight would
+        land in pages that have gone to another owner."""
+        full_allocator = getattr(
+            self.mem_pool_device_allocator,
+            "full_attn_allocator",
+            self.mem_pool_device_allocator,
+        )
+        if op.device_indices is not None and op.device_indices.numel() > 0:
+            full_allocator.free(op.device_indices)
+        for transfer in op.pool_transfers or ():
+            if (
+                # A derived transfer names its source's destinations.
+                transfer.indices_from_pool is not None
+                or transfer.device_indices is None
+                or transfer.device_indices.numel() == 0
+            ):
+                continue
+            entry = self.mem_pool_host.entry_map.get(transfer.name)
+            if entry is None:
+                continue
+            (entry.device_free_fn or entry.device_pool.free)(transfer.device_indices)
+
     def is_load_back_event_done(
         self, consumer_index: int, all_reduce: Callable[[torch.Tensor, Any], None]
     ) -> bool:

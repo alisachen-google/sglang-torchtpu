@@ -604,6 +604,14 @@ class TpuEnvs:
     # acknowledged on every rank. Unset: the window's standing size, so only an
     # earlier demand's copies count. 0: never refused.
     SGLANG_TPU_PREFILL_DEFER_BUSY_COPY_TOKENS = EnvInt(None)
+    # With SGLANG_TPU_PREFILL_DEFER_HOST_LOADS: once the room of a passed-over
+    # request is free, its host-to-device copy is issued at once, into pages no
+    # tree node and no request names, and the request stays passed over; the
+    # pages become its device prefix at the pass that finds the copy
+    # acknowledged on every rank, and it is then admitted with nothing to load,
+    # so no forward waits for that copy. See ``prefill_defer_load_early``.
+    # Off: the copy is issued when the request is admitted, as before.
+    SGLANG_TPU_PREFILL_DEFER_LOAD_EARLY = EnvBool(False)
     # The same for a queued request without a host load-back whose new tokens would
     # make the batch being formed evict (its allocation in prepare_for_extend waits
     # for a victim's backup): it is passed over while the batch so far fits in free
