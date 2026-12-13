@@ -3350,7 +3350,9 @@ def alloc_for_decode_prealloc(
     tree_cache=None,
 ) -> torch.Tensor:
     """``window_tails`` maps each window pool to its live tail, the only part of
-    the new pages it binds with ``uses_swa_tail``; ``tree_cache`` is the step's."""
+    the new pages it binds with ``uses_swa_tail``; ``tree_cache`` is the step's.
+    ``req_to_token_pool`` is the request table the caller writes the returned
+    indices to."""
     req.kv.allocate_prealloc(fill_len)
     if allocator.page_size == 1:
         return storage.take_tokens(
@@ -3358,7 +3360,17 @@ def alloc_for_decode_prealloc(
         )
     # Host-computing allocators (TPU) read only the CPU lengths and last_loc;
     # device copies of them would only be read back.
-    device = "cpu" if allocator.extend_indices_on_host else allocator.device
+    on_host = allocator.extend_indices_on_host
+    device = "cpu" if on_host else allocator.device
+    # The same holds for the indices they return when the request table these
+    # go to is on the host too: the write would read a device copy back, and
+    # where a read-back returns only once the device has run everything queued
+    # (TPU), every preallocation sat out the forward in flight.
+    host_indices = (
+        on_host
+        and req_to_token_pool is not None
+        and req_to_token_pool.req_to_token.device.type == "cpu"
+    )
     last_loc = (
         prefix_indices[-1:].to(dtype=torch.int64, device=device)
         if prefix_len > 0
@@ -3393,6 +3405,7 @@ def alloc_for_decode_prealloc(
         tree_cache=tree_cache,
         # The rows a peer's KV lands in: the receive writes them first.
         receive=True,
+        **({"return_host": True} if host_indices else {}),
     )
     if uses_swa_tail and kv_loc is not None:
         for name, tail in window_tails.items():

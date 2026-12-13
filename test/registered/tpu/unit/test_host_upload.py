@@ -6,8 +6,10 @@ queued on the TPU has finished. In GLM-5.3-Flash MTP the track-id upload in
 whole target verify every round, and the TPU then idled while the host caught
 up. Multimodal row placement had the same wait right after the vision encoder
 launch, and a P/D decode's admission of a transferred request waited for the
-forward in flight. Each case below queues ~100 ms of TPU work and times the host
-call: a call that waited for the queue takes ~100 ms instead of well under 5 ms.
+forward in flight. A read-back waits the same way: a P/D decode's preallocation
+read its new page indices back from the TPU for a host table. Each case below
+queues ~100 ms of TPU work and times the host call: a call that waited for the
+queue takes ~100 ms instead of well under 5 ms.
 
 The last case pins the torch_tpu behavior the helpers rely on: a non-blocking
 upload copies the host bytes during the call, so callers may reuse or drop the
@@ -183,6 +185,58 @@ class TestHostUploadDoesNotWait(CustomTestCase):
             out = self._assert_no_wait("process_prebuilt", call)
         self.assertEqual(out.device.type, DEV.type)
         self.assertEqual(out.cpu().tolist(), [11, 22])
+
+    def test_decode_prealloc_request_table_write(self):
+        """Bug regression: a P/D decode uploaded an arriving request's page
+        indices and read them back to write its host request table, so every
+        preallocation waited out the forward in flight."""
+        from sglang.srt.disaggregation.decode import (
+            DecodeReqToTokenPool,
+            alloc_for_decode_prealloc,
+        )
+        from sglang.srt.managers.schedule_batch import ReqKvInfo
+        from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
+        from sglang_tpu.allocator_tpu import TpuPagedTokenToKVPoolAllocator
+
+        page_size, fill_len = 16, 64
+        allocator = TpuPagedTokenToKVPoolAllocator(
+            size=64 * page_size,
+            page_size=page_size,
+            dtype=torch.bfloat16,
+            device=DEV,
+            kvcache=None,
+            need_sort=False,
+        )
+        storage = StaticKVStorage(None, allocator)
+        table = DecodeReqToTokenPool(
+            size=2,
+            max_context_len=fill_len,
+            device=str(DEV),
+            enable_memory_saver=False,
+            pre_alloc_size=2,
+        )
+        self.assertEqual(table.req_to_token.device.type, "cpu")
+
+        def call():
+            kv_loc = alloc_for_decode_prealloc(
+                storage,
+                allocator,
+                req=SimpleNamespace(kv=ReqKvInfo()),
+                fill_len=fill_len,
+                delta_len=fill_len,
+                prefix_len=0,
+                total_prefix_len=0,
+                prefix_indices=None,
+                uses_swa_tail=False,
+                window_tails={},
+                req_to_token_pool=table,
+            )
+            # The write DecodePreallocQueue._pre_alloc does with them.
+            table.write((1, slice(0, fill_len)), kv_loc)
+            return kv_loc
+
+        kv_loc = self._assert_no_wait("decode preallocation", call)
+        self.assertEqual(table.req_to_token[1, :fill_len].tolist(), kv_loc.tolist())
 
     def test_upload_copies_host_bytes_at_call_time(self):
         from sglang_tpu.host_upload import upload
