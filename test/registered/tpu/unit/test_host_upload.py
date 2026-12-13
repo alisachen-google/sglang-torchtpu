@@ -5,8 +5,9 @@ queued on the TPU has finished. In GLM-5.3-Flash MTP the track-id upload in
 ``_pad_mamba_tracking`` and the row-count uploads waited for the draft or the
 whole target verify every round, and the TPU then idled while the host caught
 up. Multimodal row placement had the same wait right after the vision encoder
-launch. Each case below queues ~100 ms of TPU work and times the host call: a call
-that waited for the queue takes ~100 ms instead of well under 5 ms.
+launch, and a P/D decode's admission of a transferred request waited for the
+forward in flight. Each case below queues ~100 ms of TPU work and times the host
+call: a call that waited for the queue takes ~100 ms instead of well under 5 ms.
 
 The last case pins the torch_tpu behavior the helpers rely on: a non-blocking
 upload copies the host bytes during the call, so callers may reuse or drop the
@@ -17,6 +18,7 @@ import math
 import time
 import unittest
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -137,6 +139,50 @@ class TestHostUploadDoesNotWait(CustomTestCase):
         expected = torch.full((8, 4), -1.0, dtype=torch.bfloat16)
         expected[rows] = src.cpu()
         self.assertTrue(torch.equal(dest.cpu(), expected))
+
+    def test_decode_prebuilt_first_token(self):
+        """Bug regression: a P/D decode uploaded an arriving request's first
+        token blocking, so every admission waited out the forward in flight
+        and the next step was issued to an idle TPU."""
+        from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
+            ScheduleBatchDisaggregationDecodeMixin,
+        )
+
+        mixin = "sglang.srt.disaggregation.decode_schedule_batch_mixin"
+        seeded = []
+
+        def seed(batch, last_tokens, future_map):
+            seeded.append(last_tokens)
+            return last_tokens
+
+        class Batch(ScheduleBatchDisaggregationDecodeMixin):
+            def __init__(self):
+                self.device = DEV
+                self.tree_cache = None
+                self.reqs = [
+                    SimpleNamespace(
+                        output_ids=[7, token], swa_branching_seqlen=None, grammar=None
+                    )
+                    for token in (11, 22)
+                ]
+                self.spec_algorithm = SimpleNamespace(build_disagg_draft_input=seed)
+
+        def call():
+            Batch().process_prebuilt(MagicMock())
+            return seeded[-1]
+
+        with (
+            patch(f"{mixin}.checkpoint_kv_cache"),
+            # No host staging: the token goes to the batch's device, as on a
+            # speculative P/D decode.
+            patch(
+                f"{mixin}.current_platform",
+                SimpleNamespace(get_batch_input_device=lambda batch: None),
+            ),
+        ):
+            out = self._assert_no_wait("process_prebuilt", call)
+        self.assertEqual(out.device.type, DEV.type)
+        self.assertEqual(out.cpu().tolist(), [11, 22])
 
     def test_upload_copies_host_bytes_at_call_time(self):
         from sglang_tpu.host_upload import upload

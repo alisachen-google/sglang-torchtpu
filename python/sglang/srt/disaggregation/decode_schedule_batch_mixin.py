@@ -13,7 +13,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.platforms import current_platform
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.utils import is_tpu
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.device import async_h2d, async_h2d_tensor
 
 logger = logging.getLogger(__name__)
 
@@ -178,8 +178,12 @@ class ScheduleBatchDisaggregationDecodeMixin:
         # Same placement as prefill: None uploads now, a backend may keep the
         # host-built first token on CPU until its relay pads it.
         input_device = current_platform.get_batch_input_device(self) or self.device
-        last_tokens_tensor = async_h2d(
-            last_tokens, dtype=torch.int64, device=input_device
+        # Queued, never waited for, with or without pinned memory. Where a
+        # pageable upload blocks until the device has run everything queued
+        # (TPU), a blocking one here held the arriving requests' seed and the
+        # whole next step behind the forward in flight, on every admission.
+        last_tokens_tensor = async_h2d_tensor(
+            torch.tensor(last_tokens, dtype=torch.int64), input_device
         )
 
         spec_info = self.spec_algorithm.build_disagg_draft_input(
