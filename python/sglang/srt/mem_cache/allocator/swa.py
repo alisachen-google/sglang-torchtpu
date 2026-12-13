@@ -414,8 +414,12 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         last_loc: torch.Tensor,  # last_loc for full layers
         extend_num_tokens: int,
         swa_tail_len: int,
+        return_host: bool = False,
     ):
-        """Allocate full KV for the whole extend and SWA KV only for the tail."""
+        """Allocate full KV for the whole extend and SWA KV only for the tail.
+
+        ``return_host``: the full-attention locations as the host computed
+        them, with no upload. Requires ``extend_indices_on_host``."""
         assert self.page_size > 1
         assert len(seq_lens_cpu) == 1, "SWA tail allocation currently supports bs=1"
         assert len(prefix_lens_cpu) == 1
@@ -438,6 +442,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 last_loc,
                 extend_num_tokens,
                 num_new_pages=num_full_pages,
+                **({"return_host": True} if return_host else {}),
             )
 
         # Allocators that compute indices on the host (TPU) also keep the
@@ -445,6 +450,9 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         # ones once, instead of reading device indices back for the mapping
         # (a read-back that waits for the queued forward).
         on_host = self.extend_indices_on_host
+        assert on_host or not return_host, (
+            "host indices come only from allocators that compute them there"
+        )
         host_kwargs = {"return_host": True} if on_host else {}
         alloc_full_indices = self.full_attn_allocator.alloc_extend(
             prefix_lens,
@@ -458,7 +466,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         )
         assert alloc_full_indices is not None
         alloc_full_indices_host = alloc_full_indices if on_host else None
-        if on_host:
+        if on_host and not return_host:
+            # A caller that keeps the indices on the host skips the upload.
             alloc_full_indices = alloc_full_indices_host.to(
                 self.device, non_blocking=True
             )
