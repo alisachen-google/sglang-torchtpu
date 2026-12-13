@@ -64,8 +64,12 @@ _install = functools.partial(
 
 
 class _CopyDone:
-    def __init__(self, log):
+    def __init__(self, log, done=False):
         self.log = log
+        self.done = done
+
+    def query(self):
+        return self.done
 
     def synchronize(self):
         self.log.append("copy_done")
@@ -537,18 +541,29 @@ class TestOverlapLoopWiring(CustomTestCase):
         self.assertEqual(held_at_processing, [0, 0] if disable_overlap else [0, 2])
         self.assertEqual(allocator.held_pages.num_pages, 0)
         self.assertEqual(log, ["copy_done", "copy_done"])
+        return scheduler.kv_free_fence
+
+    _LOOPS = [
+        (Scheduler.event_loop_overlap, False),
+        (Scheduler.event_loop_overlap, True),
+        (Scheduler.event_loop_overlap_disagg_prefill, False),
+        (Scheduler.event_loop_overlap_disagg_decode, False),
+        (Scheduler.event_loop_overlap_disagg_decode, True),
+    ]
 
     def test_pages_freed_by_a_result_wait_for_the_next_forward(self):
-        loops = [
-            (Scheduler.event_loop_overlap, False),
-            (Scheduler.event_loop_overlap, True),
-            (Scheduler.event_loop_overlap_disagg_prefill, False),
-            (Scheduler.event_loop_overlap_disagg_decode, False),
-            (Scheduler.event_loop_overlap_disagg_decode, True),
-        ]
-        for loop, disable_overlap in loops:
+        for loop, disable_overlap in self._LOOPS:
             with self.subTest(loop=loop.__name__, disable_overlap=disable_overlap):
                 self._run(loop, disable_overlap=disable_overlap)
+
+    def test_every_formed_batch_is_counted_and_none_as_formed_late(self):
+        """Batch B forms while forward A still runs, or after A's result was
+        processed: neither is a batch the device had to wait for."""
+        for loop, disable_overlap in self._LOOPS:
+            with self.subTest(loop=loop.__name__, disable_overlap=disable_overlap):
+                stats = self._run(loop, disable_overlap=disable_overlap).stats
+                self.assertEqual(stats.forwards_formed, 2)
+                self.assertEqual(stats.forwards_formed_after_previous_finished, 0)
 
 
 class TestRadixEvictionUnderFence(CustomTestCase):
@@ -818,6 +833,101 @@ class TestRetireCompleted(CustomTestCase):
         first.done = True
         fence.retire_completed()
         self.assertEqual(ran, ["read"])
+
+
+class _UnsubmittedCopy:
+    """The copy event of a result whose sampling, and so its copy, is deferred."""
+
+    def query(self):
+        raise AssertionError("polled a copy before it was submitted")
+
+
+class TestForwardsFormedAfterThePreviousFinished(CustomTestCase):
+    """A batch formed while the forward before it runs is queued behind it and
+    the device runs the two back to back. One formed after that forward
+    finished starts on a device with nothing left to run: the host set the
+    step's start. The fence counts both, by polling only."""
+
+    def _late(self, fence):
+        return fence.stats.forwards_formed_after_previous_finished
+
+    def test_batch_formed_while_the_previous_forward_runs_is_not_late(self):
+        fence = KVFreeFence(synchronize_device=_no_device_sync)
+        _launch_polled(fence)
+        _launch_polled(fence)
+        _launch_polled(fence)
+        self.assertEqual(fence.stats.forwards_formed, 3)
+        self.assertEqual(self._late(fence), 0)
+
+    def test_batch_formed_after_the_previous_forward_finished_is_late(self):
+        fence = KVFreeFence(synchronize_device=_no_device_sync)
+        first = _launch_polled(fence)
+        first.done = True
+        _launch_polled(fence)
+        self.assertEqual(self._late(fence), 1)
+        # The second forward still runs: the third batch is in time, whatever
+        # the first, older forward reports.
+        _launch_polled(fence)
+        self.assertEqual(fence.stats.forwards_formed, 3)
+        self.assertEqual(self._late(fence), 1)
+
+    def test_only_the_latest_forward_decides(self):
+        """With two forwards unprocessed, the device still has the newer one to
+        run when the older has finished."""
+        fence = KVFreeFence(synchronize_device=_no_device_sync)
+        first = _launch_polled(fence)
+        _launch_polled(fence)
+        first.done = True
+        _launch_polled(fence)
+        self.assertEqual(self._late(fence), 0)
+
+    def test_batch_formed_with_no_unprocessed_forward_is_not_late(self):
+        """The first batch of an idle server, and a batch of a loop that
+        processes each result before it forms the next, wait for no forward."""
+        log = []
+        fence = KVFreeFence(synchronize_device=_no_device_sync)
+        for _ in range(3):
+            result = SimpleNamespace(copy_done=_CopyDone(log, done=True))
+            fence.on_batch_formed()
+            fence.on_forward_launched(result)
+            fence.on_forward_done(result)
+        self.assertEqual(fence.stats.forwards_formed, 3)
+        self.assertEqual(self._late(fence), 0)
+
+    def test_forward_a_device_sync_waited_for_has_finished(self):
+        fence = KVFreeFence(synchronize_device=lambda: None)
+        _launch_polled(fence)
+        fence.wait_for_in_flight()
+        _launch_polled(fence)
+        self.assertEqual(self._late(fence), 1)
+
+    def test_result_without_a_submitted_copy_is_not_polled(self):
+        fence = KVFreeFence(synchronize_device=_no_device_sync)
+        fence.on_batch_formed()
+        fence.on_forward_launched(SimpleNamespace(copy_done=None))
+        fence.on_batch_formed()
+        fence.on_forward_launched(
+            SimpleNamespace(copy_done=_UnsubmittedCopy(), delay_sample_func=lambda: 0)
+        )
+        fence.on_batch_formed()
+        self.assertEqual(fence.stats.forwards_formed, 3)
+        self.assertEqual(self._late(fence), 0)
+
+    def test_stats_line_reports_both_counts_and_starts_a_new_window(self):
+        fence = KVFreeFence(synchronize_device=_no_device_sync)
+        with (
+            patch("sglang_tpu.kv_free_fence._STATS_LOG_INTERVAL_S", 0.0),
+            self.assertLogs("sglang_tpu.kv_free_fence", level="INFO") as logs,
+        ):
+            first = _launch_polled(fence)
+            first.done = True
+            _launch_polled(fence)
+            fence.retire_completed()
+        self.assertIn(
+            "forwards formed 2, 1 after the previous one finished", logs.output[-1]
+        )
+        self.assertEqual(fence.stats.forwards_formed, 0)
+        self.assertEqual(self._late(fence), 0)
 
 
 class TestPPLoopWiring(CustomTestCase):

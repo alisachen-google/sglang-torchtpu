@@ -68,8 +68,12 @@ class _AfterInFlight(msgspec.Struct, frozen=True):
 class KVFreeFenceStats(msgspec.Struct):
     """Counts since the last stats line; page counts are summed over page pools.
     Device syncs per non-forward pool allocation rise if eviction frees stop
-    skipping the hold."""
+    skipping the hold. A forward formed after the one before it finished could
+    not be queued behind it: the device had no forward to run in between, so
+    the host, not the device, set that step's start."""
 
+    forwards_formed: int = 0
+    forwards_formed_after_previous_finished: int = 0
     pages_held: int = 0
     pages_freed_idle: int = 0
     pages_freed_past_write_horizon: int = 0
@@ -155,8 +159,31 @@ class KVFreeFence:
         processed ahead of its launch: that processing can finish a request
         the batch still writes."""
         assert not self._in_flight or self._in_flight[-1][2] is not None
+        self.stats.forwards_formed += 1
+        if self._latest_forward_finished():
+            self.stats.forwards_formed_after_previous_finished += 1
         self._formed += 1
         self._in_flight.append((self._formed, self._time_counter(), None))
+
+    def _latest_forward_finished(self) -> bool:
+        """Whether the latest launched forward, its result still unprocessed, has
+        already finished. A batch formed in time is queued behind that forward
+        and runs back to back with it; one formed after it finished starts on
+        a device that ran out of queued work. False with no unprocessed
+        forward: an idle server, or a loop that processes each result before
+        the next launch."""
+        if not self._in_flight:
+            return False
+        seq, _, result = self._in_flight[-1]
+        if seq <= self._device_done:
+            # A device sync waited for it.
+            return True
+        copy_done = result.copy_done
+        if copy_done is None or getattr(result, "delay_sample_func", None) is not None:
+            # No result copy was submitted (yet), so there is nothing to poll.
+            return False
+        # Polled, never waited for: this only counts.
+        return bool(copy_done.query())
 
     def on_forward_launched(self, result) -> None:
         """Call when the formed batch's result is queued for deferred
@@ -264,7 +291,8 @@ class KVFreeFence:
             "write horizon %d, borrowed %d, held now %d; non-forward pool "
             "allocations %d, device syncs %d (%.3f per allocation, %.1f ms), "
             "longest %.1f ms; %d forwards in flight; DMA reads deferred %d, "
-            "immediate %d, past write horizon %d",
+            "immediate %d, past write horizon %d; forwards formed %d, %d after "
+            "the previous one finished",
             window_s,
             stats.pages_held,
             stats.pages_freed_idle,
@@ -280,6 +308,8 @@ class KVFreeFence:
             stats.dma_reads_deferred,
             stats.dma_reads_immediate,
             stats.dma_reads_past_write_horizon,
+            stats.forwards_formed,
+            stats.forwards_formed_after_previous_finished,
         )
 
     @contextmanager
