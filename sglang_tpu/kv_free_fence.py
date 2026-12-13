@@ -98,6 +98,11 @@ class KVFreeFence:
         )
 
         self._time_counter = get_and_increase_time_counter
+        # Set by a loop that never polls a launched forward itself: the fence
+        # then polls the latest one as each batch forms, to count the batches
+        # formed after it finished. Off elsewhere, where a loop schedules its
+        # own polls of the same events (retire_completed).
+        self.count_late_forwards = False
         self._synchronize_device = synchronize_device
         self._formed = 0
         # (seq, formation time on the radix tree's counter, result) of formed
@@ -160,7 +165,7 @@ class KVFreeFence:
         the batch still writes."""
         assert not self._in_flight or self._in_flight[-1][2] is not None
         self.stats.forwards_formed += 1
-        if self._latest_forward_finished():
+        if self.count_late_forwards and self._latest_forward_finished():
             self.stats.forwards_formed_after_previous_finished += 1
         self._formed += 1
         self._in_flight.append((self._formed, self._time_counter(), None))
@@ -291,7 +296,7 @@ class KVFreeFence:
             "write horizon %d, borrowed %d, held now %d; non-forward pool "
             "allocations %d, device syncs %d (%.3f per allocation, %.1f ms), "
             "longest %.1f ms; %d forwards in flight; DMA reads deferred %d, "
-            "immediate %d, past write horizon %d; forwards formed %d, %d after "
+            "immediate %d, past write horizon %d; forwards formed %d, %s after "
             "the previous one finished",
             window_s,
             stats.pages_held,
@@ -309,7 +314,11 @@ class KVFreeFence:
             stats.dma_reads_immediate,
             stats.dma_reads_past_write_horizon,
             stats.forwards_formed,
-            stats.forwards_formed_after_previous_finished,
+            (
+                stats.forwards_formed_after_previous_finished
+                if self.count_late_forwards
+                else "not counted"
+            ),
         )
 
     @contextmanager

@@ -4303,6 +4303,12 @@ class SchedulerDisaggregationDecodeMixin:
     def event_loop_overlap_disagg_decode(self: Scheduler):
         self.result_queue = deque()
         self.last_batch: Optional[ScheduleBatch] = None
+        fence = getattr(self, "kv_free_fence", None)
+        if fence is not None:
+            # This loop reads a forward's copy event only when it processes the
+            # result, so the fence may poll it: it counts the batches formed
+            # after the forward before them had finished.
+            fence.count_late_forwards = True
         defer_prealloc = (
             envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
             and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
