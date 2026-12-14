@@ -29,6 +29,9 @@ import torch.distributed as dist
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang_tpu.disaggregation.decode_dram_offload.prefill_dram_victim_pusher import (
+    diag_logging_on,
+    diag_peer,
+    log_diag,
     log_offload_stats,
 )
 from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
@@ -171,6 +174,10 @@ class PrefillDramPrefixPuller:
             0,
         )
         self._last_log = [0.0]
+        self._diag = diag_logging_on(self._lockstep)
+        # Diagnostics only: (offered tokens, why this rank needs no pull) of
+        # the rooms whose offer goes to agreement.
+        self._diag_offers: Dict[int, Tuple[int, str]] = {}
 
     # ----- bootstrap-queue hooks (scheduler thread) ----------------------------
 
@@ -278,6 +285,10 @@ class PrefillDramPrefixPuller:
         if covered is None or offer is None or len(offer[0]) > covered:
             return False
         del self._offered[room]
+        if self._diag:
+            self._log_recall(
+                room, len(offer[0]) * self._page_size, "filtered", "covered"
+            )
         self._filtered_here += 1
         self.stats["filtered_offers"] += 1
         self._channel.resolve_prefix_pull(room)
@@ -290,11 +301,13 @@ class PrefillDramPrefixPuller:
         self.stats["offers"] += 1
         page = self._page_size
         tokens = len(blocks) * page
+        if self._diag:
+            self._diag_offers[req.bootstrap_room] = (tokens, "-")
         # The prefill computes at least the last prompt token.
         if not 0 < tokens <= offer_limit(req=req, page_size=page):
-            return None
+            return self._diag_needs_none(req, "bad_length")
         if not self._window_fits_offer(blocks, swa_blocks):
-            return None
+            return self._diag_needs_none(req, "window_short")
         key = prefix_radix_key(req=req, num_tokens=tokens)
         match = self._cache.match_prefix(MatchPrefixParams(key=key))
         # Reuse the part of the prefix this engine already holds in host RAM.
@@ -302,7 +315,9 @@ class PrefillDramPrefixPuller:
         covered = match.device_prefix_len + match.host_hit_length >= tokens
         if covered or (have >= tokens and not swa_blocks):
             self.stats["skipped_local_host"] += 1
-            return None
+            return self._diag_needs_none(
+                req, "local_covered" if covered else "local_host"
+            )
         if have >= tokens:
             # The full KV is here and only the window is missing: read the
             # full pages again with it, and the insert frees the duplicates.
@@ -313,6 +328,29 @@ class PrefillDramPrefixPuller:
             node=node,
             have_pages=have // page,
             have_indices=have_indices,
+        )
+
+    def _diag_needs_none(self, req: Any, why: str) -> None:
+        """Note why this rank needs no pull of the room's offer; None."""
+        if self._diag:
+            room = req.bootstrap_room
+            self._diag_offers[room] = (self._diag_offers[room][0], why)
+        return None
+
+    def _log_recall(
+        self, room: int, offered: Any, outcome: str, why: str, **extra: Any
+    ) -> None:
+        """The diagnostic line of one offer this prefill received."""
+        covered = self._covered_pages.get(room)
+        log_diag(
+            "recall",
+            room=room,
+            decode=diag_peer(self._channel.decode_peer(room)),
+            offered=offered,
+            covered="na" if covered is None else covered * self._page_size,
+            outcome=outcome,
+            why=why,
+            **extra,
         )
 
     def _window_fits_offer(self, blocks: List[int], swa_blocks: List[int]) -> bool:
@@ -351,6 +389,13 @@ class PrefillDramPrefixPuller:
             window = min(want, self._window_pages)
             if not ok or want != -neg_want or count > budget or window > swa_budget:
                 self.stats["over_budget"] += int(bool(ok) and want == -neg_want)
+                if self._diag:
+                    offered, why = self._diag_offers.pop(room, ("na", "-"))
+                    if ok:
+                        why = "ranks_disagree" if want != -neg_want else "over_budget"
+                    elif proposal is not None:
+                        why = "other_rank"
+                    self._log_recall(room, offered, "filtered", why)
                 self._channel.resolve_prefix_pull(room)
                 continue
             budget -= count
@@ -384,6 +429,17 @@ class PrefillDramPrefixPuller:
             dist.ReduceOp.MIN,
         )
         for room, (ok,) in zip(asked, sent):
+            if self._diag:
+                offered, _ = self._diag_offers.pop(room, ("na", "-"))
+                plan = self._plans[room]
+                self._log_recall(
+                    room,
+                    offered,
+                    "taken" if ok else "filtered",
+                    "-" if ok else "ask_failed",
+                    first_page=plan.first_page,
+                    pages=plan.num_pages,
+                )
             if not ok:
                 self._abandon_pull(room)
 

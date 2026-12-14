@@ -47,8 +47,10 @@ from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
 )
 from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
     DramOffloadWorkerContext,
+    RankLockstep,
     push_manifest,
 )
+from sglang_tpu.envs import envs as tpu_envs
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +84,29 @@ def log_offload_stats(stats: Dict[str, int], what: str, last: List[float]) -> No
     )
 
 
+def diag_logging_on(lockstep: RankLockstep) -> bool:
+    """Whether this rank writes the per-request diagnostic lines: the switch
+    is set and it is the first rank, since every rank runs the same steps.
+    Read once per component, so a disabled diagnostic costs one bool test."""
+    return bool(tpu_envs.SGLANG_DRAM_OFFLOAD_DIAG.get()) and lockstep.is_first_rank()
+
+
+def log_diag(what: str, **fields: Any) -> None:
+    """One diagnostic line; each starts with "[dram-offload] diag"."""
+    logger.info(
+        "[dram-offload] diag %s %s",
+        what,
+        " ".join(f"{k}={v}" for k, v in fields.items()),
+    )
+
+
+def diag_peer(peer: Any) -> str:
+    """An (ip, port) peer as ip:port; "na" when unknown."""
+    if not isinstance(peer, (tuple, list)) or not peer:
+        return "na"
+    return ":".join(str(part) for part in peer)
+
+
 class _PushInFlight(msgspec.Struct):
     seq: int
     # The pushed leaf; ``locks`` host-lock its whole path until the push
@@ -104,6 +129,8 @@ class _PushInFlight(msgspec.Struct):
     no_reply: bool = False
     # Tokens of the draft's window the push registered; 0 without a draft.
     draft_swa_tokens: int = 0
+    # Tokens of the pushed path.
+    tokens: int = 0
 
 
 def victim_transfer_id(
@@ -164,6 +191,7 @@ class PrefillDramVictimPusher:
             0,
         )
         self._last_log = [0.0]
+        self._diag = diag_logging_on(self._lockstep)
 
     def note_decode_of(self, req: Any, *, recalled: bool) -> None:
         """Carry the actual decode peer to the request's cache checkpoint.
@@ -270,6 +298,21 @@ class PrefillDramVictimPusher:
         for push, (settled, ok, missing, no_reply) in zip(pushes, agreed):
             if settled:
                 self.stats["stored" if ok else "declined"] += 1
+                if self._diag:
+                    log_diag(
+                        "push",
+                        seq=push.seq,
+                        decode=diag_peer(push.decode),
+                        tokens=push.tokens,
+                        skipped_pages=push.first_page,
+                        outcome="stored"
+                        if ok
+                        else "prefix_missing"
+                        if missing
+                        else "no_reply"
+                        if no_reply
+                        else "declined",
+                    )
                 self._finish_push(
                     push,
                     stored=bool(ok),
@@ -384,6 +427,7 @@ class PrefillDramVictimPusher:
             sent_at=time.monotonic(),
             decode=decode,
             first_page=first_page,
+            tokens=len(path),
         )
         self._pushes[seq] = push
         self.stats["started"] += 1

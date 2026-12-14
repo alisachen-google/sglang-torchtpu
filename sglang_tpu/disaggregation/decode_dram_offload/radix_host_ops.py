@@ -468,6 +468,23 @@ def deepest_host_backed_path(
     return core.root_node, None, []
 
 
+def first_host_gap(cache: Any, node_id: Any) -> Tuple[int, int, Any]:
+    """Along the path to ``node_id``, for diagnostics: its length in tokens,
+    the tokens before its first node whose FULL KV has no completed host copy
+    (the whole length if there is none), and that node (None if none). The
+    path up to the gap is the longest one ``host_pages`` serves."""
+    path = list(_path_to_root(cache, cache.tree_core.node_by_id(node_id)))
+    depth, gap_at, gap = 0, None, None
+    for node in reversed(path):
+        if gap is None and (
+            node.component_data[_FULL].host_value is None
+            or node.write_through_pending_id is not None
+        ):
+            gap_at, gap = depth, node
+        depth += len(node.key)
+    return depth, depth if gap is None else gap_at, gap
+
+
 def deletion_orphans_host_only_child(cache: Any, node_id: Any) -> Optional[bool]:
     """Whether a write-through eviction of ``node_id`` would delete an
     unbacked node that still has a host-only child (a host copy reclaimed for

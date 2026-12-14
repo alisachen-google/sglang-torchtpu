@@ -744,6 +744,11 @@ class TpuEnvs:
     # offload does not support are refused at startup
     # (disaggregation/decode_dram_offload/startup_validation.py).
     SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM = EnvBool(False)
+    # The offload to decode DRAM: also log one "[dram-offload] diag" line per
+    # offer on the decode, per push and per received offer on the prefill,
+    # from the attention-TP group's first rank. Log only; no extra cache
+    # match or cross-rank collective.
+    SGLANG_DRAM_OFFLOAD_DIAG = EnvBool(False)
     # Muse expert layout for the megakernel: tp | ep | auto
     # (auto: ep when the server's EP size > 1). muse_megakernel/common/moe_mode.py.
     SGLANG_TPU_MUSE_MOE_MODE = EnvStr("auto")

@@ -34,6 +34,10 @@ class RankLockstep:
             group = None
         return cls(group)
 
+    def is_first_rank(self) -> bool:
+        """Whether this is the group's first rank; local, no collective."""
+        return self._group is None or dist.get_rank(self._group) == 0
+
     def reduce(self, rows: List[List[int]], op: Any) -> List[List[int]]:
         if self._group is None or not rows:
             return [list(row) for row in rows]

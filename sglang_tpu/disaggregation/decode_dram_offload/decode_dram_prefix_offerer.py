@@ -16,8 +16,14 @@ from typing import Any, Dict, List
 import torch.distributed as dist
 
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang_tpu.disaggregation.decode_dram_offload.prefill_dram_victim_pusher import (
+    diag_logging_on,
+    log_diag,
+)
 from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
     deepest_host_backed_path,
+    first_host_gap,
     lock_host_path,
     offer_limit,
     prefix_radix_key,
@@ -42,6 +48,7 @@ class DecodeDramPrefixOfferer:
         self.offers: Dict[int, List[Any]] = {}
         # Rooms whose request left the queue; their pins wait for the read.
         self._released: set = set()
+        self._diag = diag_logging_on(ctx.lockstep)
 
     def offer_host_prefix(self, decode_req: Any) -> None:
         """Pin and offer the host-held prefix of a request whose PULL_REQ is
@@ -66,11 +73,53 @@ class DecodeDramPrefixOfferer:
             window_tokens=ctx.window_tokens,
             page_size=ctx.page_size,
         )
-        if not ctx.lockstep.agree([len(pages or ()), len(swa_pages)]) or not pages:
+        agreed = ctx.lockstep.agree([len(pages or ()), len(swa_pages)])
+        if self._diag:
+            self._log_offer(req, match.best_match_node, pages, agreed)
+        if not agreed or not pages:
             return
         # The prefill reads pages of every node of the path.
         self.offers[req.bootstrap_room] = lock_host_path(ctx.cache, node)
         ctx.channel.offer_resident_prefix(req.bootstrap_room, pages, swa_pages)
+
+    def _log_offer(self, req: Any, node_id: Any, pages: Any, agreed: bool) -> None:
+        """The diagnostic line of one offer, from what ``offer_host_prefix``
+        found; walks the matched path once, matches nothing."""
+        matched, full_host, gap = first_host_gap(self._ctx.cache, node_id)
+        offered = len(pages) * self._ctx.page_size if agreed and pages else 0
+        if offered:
+            reason = "-"
+        elif not matched:
+            reason = "no_match"
+        elif pages:
+            reason = "ranks_disagree"
+        elif full_host:
+            # The path to the gap is whole in host RAM, so no prefix of it
+            # had its window there.
+            reason = "window_missing"
+        else:
+            reason = "full_not_on_host"
+        if gap is None:
+            gap_fields = {"gap_at": "-", "gap_on_device": "-", "gap_pending": "-"}
+        else:
+            gap_fields = {
+                "gap_at": full_host,
+                "gap_on_device": int(
+                    gap.component_data[ComponentType.FULL].value is not None
+                ),
+                "gap_pending": int(gap.write_through_pending_id is not None),
+            }
+        log_diag(
+            "offer",
+            room=req.bootstrap_room,
+            rid=getattr(req, "rid", "na"),
+            prompt=len(req.origin_input_ids),
+            matched=matched,
+            full_host=full_host,
+            offered=offered,
+            reason=reason,
+            **gap_fields,
+        )
 
     def settle_offers(self) -> None:
         """Close the offers of departed requests and unpin those whose read
