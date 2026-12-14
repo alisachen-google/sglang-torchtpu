@@ -787,7 +787,7 @@ class SWAComponent(TreeComponent):
             frame = frame.f_back
         logger.info(
             "SWA drop diag: node=%d key_len=%d children=%d full=%s%s freed_dev=%d "
-            "freed_host=%d backuped=%d lock=%d pass_gt_end=%d via=%s",
+            "freed_host=%d backuped=%d lock=%d pass_gt_end=%d fork=%d via=%s",
             node.id,
             len(node.key),
             len(node.children),
@@ -797,7 +797,16 @@ class SWAComponent(TreeComponent):
             host_freed,
             int(node.backuped),
             full.lock_ref,
-            int(node.match_pass_time > node.match_end_time),
+            # Session-ordering stamps; absent on trees without them.
+            int(
+                getattr(node, "match_pass_time", 0)
+                > getattr(node, "match_end_time", 0)
+            ),
+            int(
+                bool(
+                    node.component_data[self.component_type].metadata.get(_FORK_POINT)
+                )
+            ),
             "<".join(callers),
         )
 

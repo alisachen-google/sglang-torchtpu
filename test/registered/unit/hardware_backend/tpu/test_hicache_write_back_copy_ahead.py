@@ -1628,6 +1628,29 @@ class TestForkPointWindowSlices(CustomTestCase):
         self.assertTrue(fork_point.component_data[SWA].metadata.get("fork_point"))
         self.assertTrue(swa._has_fork_points)
 
+    def test_diag_lines_name_the_fork_point(self):
+        """Log-only: the dropped slice and the tail of a match that could not use the
+        Full KV both say whether the node was a fork point."""
+        cache, controller, fork_point = self._host_cache(forks=2)
+        cache.tree_core.swa_drop_diag = True
+
+        with self.assertLogs(
+            "sglang.srt.mem_cache.unified_cache.components.swa", level="INFO"
+        ) as logs:
+            self.assertEqual(cache.evict_host(16, SWA), 16)
+        drops = [line for line in logs.output if "SWA drop diag: node=" in line]
+        self.assertEqual(len(drops), 4)
+        self.assertEqual(
+            [f"node={fork_point.id} " in line for line in drops],
+            [" fork=1 " in line for line in drops],
+        )
+        self.assertEqual(sum(" fork=1 " in line for line in drops), 1)
+
+        self._match(cache, self.BASE + [7] * 8, rid="late")
+        self.assertTrue(
+            cache.tree_core.last_match_tail_diag.endswith("best=root fork=1")
+        )
+
     def test_the_mark_stays_with_the_end_of_a_split_node(self):
         cache, allocator = _build_swa_cache(kv_size=128, sliding_window_size=4)
         swa = cache.components[SWA]
