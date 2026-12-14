@@ -130,6 +130,11 @@ class SWAComponent(TreeComponent):
         self._swa_kv_pool_host = None
         # The running device-eviction walk's leaf-collapse mode.
         self._evict_device_collapse_leaves = True
+        # Set once a node is marked a fork point (_note_match_end).
+        self._has_fork_points = False
+        # The running host eviction makes room for a fork point's slice: it frees
+        # superseded slices only (_reserve_fork_slice_room).
+        self._host_room_from_superseded_only = False
 
     component_type = ComponentType.SWA
     pool_name = PoolName.SWA
@@ -364,6 +369,7 @@ class SWAComponent(TreeComponent):
         best_value_len: int,
     ) -> MatchResult:
         ct = self.component_type
+        self._note_match_end(result, params)
         swa_boundary_len = result.device_prefix_len + result.host_hit_length
 
         # Full KV may extend beyond the latest reusable SWA window. The branching
@@ -872,10 +878,11 @@ class SWAComponent(TreeComponent):
             and self.tree_core.is_write_back
             and self.tree_core.has_swa_host_pool
             and cd.host_value is None
-            # A Full host copy says nothing about the window: a loaded-back or
-            # copied-ahead node can hold a device-only window slice.
-            and self._walk_backs_up(x)
             and x.component_data[BASE_COMPONENT_TYPE].value is not None
+            # A Full host copy says nothing about the window: a loaded-back or
+            # copied-ahead node can hold a device-only window slice. Asked last:
+            # it makes the host room a fork point's slice needs.
+            and self._walk_backs_up(x)
         ):
             # Reserve the whole unbacked window, not just this victim, before
             # its best-effort host backup and resumed internal tombstone.
@@ -1905,14 +1912,24 @@ class SWAComponent(TreeComponent):
         Internal nodes: private tombstone (free SWA host only).
         Host leaves: atomic eviction via _evict_host_leaf.
         SGLANG_HICACHE_SWA_HOST_KEEP_CHAINED: first the slices no boundary needs any
-        more, then the same walk skipping the slices a boundary still needs."""
-        if self.tree_core.swa_host_keep_chained:
+        more, those a fork point reads last among them, then the same walk skipping
+        the slices a boundary still needs. Room for a fork point's own backup comes
+        from the superseded slices alone."""
+        superseded_only = self._host_room_from_superseded_only
+        if superseded_only or self.tree_core.swa_host_keep_chained:
+            for phase in (_HOST_WALK_PLAIN, _HOST_WALK_FORK):
+                self._walk_host_lru(
+                    num_tokens, tracker, device_frees, host_frees, cache_actions, phase
+                )
+        if not superseded_only:
             self._walk_host_lru(
-                num_tokens, tracker, device_frees, host_frees, cache_actions, True
+                num_tokens,
+                tracker,
+                device_frees,
+                host_frees,
+                cache_actions,
+                _HOST_WALK_REST,
             )
-        self._walk_host_lru(
-            num_tokens, tracker, device_frees, host_frees, cache_actions, False
-        )
 
     def _walk_host_lru(
         self,
@@ -1921,11 +1938,13 @@ class SWAComponent(TreeComponent):
         device_frees: dict[ComponentType, list[torch.Tensor]],
         host_frees: dict[ComponentType, list[torch.Tensor]],
         cache_actions: list[CacheAction | ComponentAction],
-        superseded_only: bool,
+        phase: int,
     ) -> None:
-        """One LRU-order pass over the host windows. ``superseded_only`` frees only
-        slices of internal nodes that no boundary needs; otherwise every node is
-        taken except, under SGLANG_HICACHE_SWA_HOST_KEEP_CHAINED, a needed slice."""
+        """One LRU-order pass over the host windows. The first two phases free only
+        slices of internal nodes that no boundary needs: ``_HOST_WALK_PLAIN`` those no
+        fork point reads either, ``_HOST_WALK_FORK`` the ones a fork point reads.
+        ``_HOST_WALK_REST`` takes every node except, under
+        SGLANG_HICACHE_SWA_HOST_KEEP_CHAINED, a needed slice."""
         ct = self.component_type
         host_lru = self.tree_core.host_lru_lists[ct]
         enabled = self.tree_core.enable_session_radix_cache
@@ -1938,13 +1957,14 @@ class SWAComponent(TreeComponent):
         while tracker[ct] < num_tokens and x is not None and host_lru.in_list(x):
             if not enabled:
                 x_next = host_lru.get_prev_no_host_lock(x)
-            if superseded_only:
+            if phase == _HOST_WALK_REST:
+                take = not (keep_needed and self._window_slice_needed(x))
+            else:
                 take = (
                     x not in self.tree_core.evictable_host_leaves
                     and not self._window_slice_needed(x)
+                    and self._feeds_fork_point(x) == (phase == _HOST_WALK_FORK)
                 )
-            else:
-                take = not (keep_needed and self._window_slice_needed(x))
             if take:
                 self._evict_host_node(
                     x, enabled, tracker, device_frees, host_frees, cache_actions
@@ -1997,12 +2017,100 @@ class SWAComponent(TreeComponent):
         """Whether the device window walk backs ``x`` up before dropping its slice.
 
         Without a Full host copy: always, unless SGLANG_HICACHE_SWA_SKIP_SUPERSEDED_BACKUP
-        and no boundary needs the slice. With one: only under
-        SGLANG_HICACHE_SWA_BACKUP_BACKED_NODES and when a boundary needs the slice."""
+        and no boundary needs the slice. With one: see ``backs_up_backed_slice``."""
         core = self.tree_core
         if not x.backuped:
             return not core.swa_skip_superseded_backup or self._window_slice_needed(x)
-        return core.swa_backup_backed_nodes and self._window_slice_needed(x)
+        return self.backs_up_backed_slice(x)
+
+    def backs_up_backed_slice(self, x: UnifiedTreeNode) -> bool:
+        """Whether the device-only slice of ``x``, whose Full KV has a host copy, is
+        copied to host before its device copy goes: under
+        SGLANG_HICACHE_SWA_BACKUP_BACKED_NODES when a boundary needs it, and always when
+        a fork point reads it and the copy fits beside everything a boundary needs
+        (``_reserve_fork_slice_room``, which makes that room)."""
+        if self.tree_core.swa_backup_backed_nodes and self._window_slice_needed(x):
+            return True
+        return self._feeds_fork_point(x) and self._reserve_fork_slice_room(x)
+
+    def _note_match_end(self, result: MatchResult, params: MatchPrefixParams) -> None:
+        """Record the node at which a request's prompt left the cached path (where its
+        Full-KV match ended). The second request to leave at the same node makes it a
+        fork point: a boundary several prompts continue from, such as the context
+        sibling sub-conversations share. The mark stays with the node's end through a
+        split and goes with the node. Requests are told apart by id, so a queued request
+        matched once per scheduling pass counts once; every rank sees the same sequence
+        of requests, so the marks, and the eviction order that reads them, agree across
+        ranks."""
+        rid = getattr(getattr(params, "req", None), "rid", None)
+        node_id = result.last_visited_node_id
+        if rid is None or node_id is None:
+            return
+        meta = self.tree_core.node_by_id(node_id).component_data[
+            self.component_type
+        ].metadata
+        if meta.get(_FORK_POINT):
+            return
+        first = meta.get(_MATCH_END_RID)
+        if first is None:
+            meta[_MATCH_END_RID] = rid
+        elif first != rid:
+            del meta[_MATCH_END_RID]
+            meta[_FORK_POINT] = True
+            self._has_fork_points = True
+
+    def _feeds_fork_point(self, x: UnifiedTreeNode) -> bool:
+        """Whether the window of a fork point at or below internal node ``x`` reads the
+        slice ``x`` holds: the fork point is ``x`` itself, or is reached from ``x``
+        through nodes holding window KV that add up to less than a window. A later
+        prompt that leaves the path there can end its match only with this slice,
+        however many boundaries lie deeper on the paths that already left."""
+        if not self._has_fork_points or x in self.tree_core.evictable_host_leaves:
+            return False
+        if not self._live_children(x):
+            return False
+        return self._fork_point_within(x, 0)
+
+    def _fork_point_within(self, node: UnifiedTreeNode, held: int) -> bool:
+        """``held`` is the window KV length below the slice in question, down to and
+        including ``node``; each level adds at least a page, so the search ends within
+        a window."""
+        ct = self.component_type
+        if node.component_data[ct].metadata.get(_FORK_POINT):
+            return True
+        for child in self._live_children(node):
+            cd = child.component_data[ct]
+            if cd.value is None and cd.host_value is None:
+                continue
+            child_held = held + len(child.key)
+            if child_held < self.sliding_window_size and self._fork_point_within(
+                child, child_held
+            ):
+                return True
+        return False
+
+    def _reserve_fork_slice_room(self, x: UnifiedTreeNode) -> bool:
+        """Host room for the backup of ``x``'s unbacked window, taken only from free
+        space and from slices no boundary needs; False if that is not enough, and the
+        slice is then dropped as a superseded one is. A fork point's slice never
+        displaces a host leaf or a slice a boundary needs."""
+        pool = self._swa_kv_pool_host
+        if pool is None:
+            return False
+        ct = self.component_type
+        needed = sum(
+            len(node.component_data[ct].value)
+            for node in self._collect_unbacked_swa_nodes(x)
+        )
+        short = needed - pool.available_size()
+        if short <= 0:
+            return True
+        self._host_room_from_superseded_only = True
+        try:
+            freed = self.cache.evict_host(short, ct)
+        finally:
+            self._host_room_from_superseded_only = False
+        return freed >= short
 
     # How far below a node _window_slice_needed looks for a boundary that can end a match
     # without the node's slice. A prefill chunk is two nodes (no window KV, then the window),
@@ -2139,6 +2247,14 @@ class SWAComponent(TreeComponent):
 
 
 _CAP_TEXT_MODES = ("release", "skip", "keep_prompt_end")
+
+# Window metadata keys: the first request whose prompt left the cached path at this
+# node's end, and the fork-point mark a second one sets (SWAComponent._note_match_end).
+_MATCH_END_RID = "match_end_rid"
+_FORK_POINT = "fork_point"
+
+# Phases of the window host pool walk (SWAComponent._walk_host_lru).
+_HOST_WALK_PLAIN, _HOST_WALK_FORK, _HOST_WALK_REST = range(3)
 
 
 def _cap_text_mode() -> str:

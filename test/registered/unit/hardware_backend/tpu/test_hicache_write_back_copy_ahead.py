@@ -1429,7 +1429,9 @@ class _FakeNode:
         self.key = [0] * key_len
         self.component_data = {
             FULL: SimpleNamespace(value=None, host_value=object() if full else None),
-            SWA: SimpleNamespace(value=None, host_value=object() if swa else None),
+            SWA: SimpleNamespace(
+                value=None, host_value=object() if swa else None, metadata={}
+            ),
         }
         self.children = dict(enumerate(children))
 
@@ -1523,6 +1525,392 @@ class TestWindowSliceNeeded(CustomTestCase):
         tail.children[0] = _FakeNode(4, swa=True, children=[_FakeNode(5, swa=True)])
         # Too deep to prove superseded: kept.
         self.assertTrue(self._needed(node))
+
+
+class TestForkPointWindowSlices(CustomTestCase):
+    """A fork point is a node at whose end two requests' prompts left the cached path
+    (sibling sub-conversations continuing one shared context). Later turns below it
+    supersede its window slice for every path that already left, yet the next prompt
+    to fork there can end its match only with that slice. Window of 4 tokens, pages of
+    1: an 8-token base is two 4-token nodes, the lower one the fork point."""
+
+    BASE = [1] * 8
+
+    @staticmethod
+    def _match(cache: UnifiedRadixCache, seq: list[int], rid: str):
+        req = SimpleNamespace(rid=rid, session=None)
+        return cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", seq)), req=req)
+        )
+
+    def _request(self, cache: UnifiedRadixCache, seq: list[int], rid: str) -> int:
+        """One request: match as the scheduler does, compute, insert; the tokens the
+        match could reuse."""
+        match = self._match(cache, seq, rid)
+        _insert(cache, cache.token_to_kv_pool_allocator, seq)
+        return match.device_prefix_len + match.host_hit_length
+
+    def _reusable(self, cache: UnifiedRadixCache, seq: list[int]) -> int:
+        match = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", seq))))
+        return match.device_prefix_len + match.host_hit_length
+
+    def _path(self, cache: UnifiedRadixCache, seq: list[int]) -> list:
+        """The nodes holding ``seq``, root side first."""
+        node = _node(
+            cache,
+            cache.match_prefix(
+                MatchPrefixParams(key=RadixKey(array("q", seq)))
+            ).last_host_node,
+        )
+        path = []
+        while node is not cache.tree_core.root_node:
+            path.append(node)
+            node = node.parent
+        return path[::-1]
+
+    def _all_to_host(self, cache: UnifiedRadixCache) -> None:
+        _evict_window(cache, 64)
+        cache.evict(EvictParams(num_tokens=128))
+        cache.check_hicache_events()
+
+    def _host_cache(self, *, forks: int):
+        """(cache, controller, fork point): the base with ``forks`` 8-token
+        continuations by different requests, then an unrelated 16-token path whose two
+        upper slices are superseded and younger than the base's; all on host."""
+        cache, allocator = _build_swa_cache(kv_size=128, sliding_window_size=4)
+        controller = _attach_write_back(
+            cache, host_capacity=128, swa_host_capacity=128, copy_ahead_tokens=0
+        )
+        cache.tree_core.swa_host_keep_chained = True
+        _insert(cache, allocator, self.BASE)
+        for i in range(forks):
+            self.assertEqual(
+                self._request(cache, self.BASE + [5 + i] * 8, rid=f"fork-{i}"), 8
+            )
+        self._all_to_host(cache)
+        _insert(cache, allocator, [2] * 8)
+        _insert(cache, allocator, [2] * 8 + [9] * 8)
+        self._all_to_host(cache)
+        fork_point = self._path(cache, self.BASE)[-1]
+        self.assertIsNotNone(fork_point.component_data[SWA].host_value)
+        return cache, controller, fork_point
+
+    def test_the_second_request_to_leave_at_a_node_marks_it(self):
+        cache, allocator = _build_swa_cache(kv_size=128, sliding_window_size=4)
+        swa = cache.components[SWA]
+        _insert(cache, allocator, self.BASE)
+        upper, lower = self._path(cache, self.BASE)
+
+        # A match without a request, and one request matched on every scheduling pass.
+        self._reusable(cache, self.BASE + [5] * 8)
+        for _ in range(3):
+            self._match(cache, self.BASE + [5] * 8, rid="a")
+        self.assertFalse(swa._feeds_fork_point(lower))
+        _insert(cache, allocator, self.BASE + [5] * 8)
+
+        self._match(cache, self.BASE + [6] * 8, rid="b")
+        self.assertTrue(swa._feeds_fork_point(lower))
+        # The fork point's own 4 tokens are a whole window: the slice above is not read.
+        self.assertFalse(swa._feeds_fork_point(upper))
+
+    def test_a_request_that_could_not_use_the_full_kv_counts(self):
+        """The prompt left the path at the node although no match could end there:
+        the request recomputes and republishes the slice, which is then kept."""
+        cache, controller, fork_point = self._host_cache(forks=1)
+        swa = cache.components[SWA]
+        self.assertEqual(cache.evict_host(8, SWA), 8)
+        self.assertIsNone(fork_point.component_data[SWA].host_value)
+
+        match = self._match(cache, self.BASE + [7] * 8, rid="late")
+
+        self.assertEqual(match.full_kv_hit_length, 8)
+        self.assertEqual(match.device_prefix_len + match.host_hit_length, 0)
+        self.assertTrue(fork_point.component_data[SWA].metadata.get("fork_point"))
+        self.assertTrue(swa._has_fork_points)
+
+    def test_the_mark_stays_with_the_end_of_a_split_node(self):
+        cache, allocator = _build_swa_cache(kv_size=128, sliding_window_size=4)
+        swa = cache.components[SWA]
+        _insert(cache, allocator, self.BASE)
+        for rid, tok in (("a", 5), ("b", 6)):
+            self._request(cache, self.BASE + [tok] * 8, rid=rid)
+        lower = self._path(cache, self.BASE)[-1]
+
+        # A prompt leaving two tokens into the fork point's node splits it.
+        self._match(cache, [1] * 6 + [8] * 4, rid="c")
+
+        split_upper = lower.parent
+        self.assertEqual((len(split_upper.key), len(lower.key)), (2, 2))
+        self.assertTrue(lower.component_data[SWA].metadata.get("fork_point"))
+        self.assertFalse(split_upper.component_data[SWA].metadata.get("fork_point"))
+        # The fork point is now shorter than a window: it reads the slice above it,
+        # and the two halves still add up to one.
+        self.assertTrue(swa._feeds_fork_point(split_upper))
+        self.assertFalse(swa._feeds_fork_point(split_upper.parent))
+
+    def test_host_pressure_frees_plain_superseded_slices_before_a_fork_points(self):
+        """12 tokens of pressure. The base's slices are the oldest, so LRU order among
+        superseded slices would free the fork point's and strand the base's Full KV for
+        the next sibling; the slices no fork point reads go first instead."""
+        cache, controller, fork_point = self._host_cache(forks=2)
+        full_used = controller.host.used
+        host_leaves = set(cache.tree_core.evictable_host_leaves)
+
+        self.assertEqual(cache.evict_host(12, SWA), 12)
+
+        self.assertIsNotNone(fork_point.component_data[SWA].host_value)
+        self.assertEqual(self._reusable(cache, self.BASE + [7] * 8), 8)
+        # Every path that was resumable still is, and no Full KV or leaf was taken.
+        for seq in (self.BASE + [5] * 8, self.BASE + [6] * 8, [2] * 8 + [9] * 8):
+            self.assertEqual(self._reusable(cache, seq), 16)
+        self.assertEqual(controller.host.used, full_used)
+        self.assertEqual(set(cache.tree_core.evictable_host_leaves), host_leaves)
+        cache.sanity_check()
+
+    def test_one_request_leaving_does_not_keep_a_slice(self):
+        """A turn end one conversation continued from is superseded as before."""
+        cache, controller, turn_end = self._host_cache(forks=1)
+
+        self.assertEqual(cache.evict_host(8, SWA), 8)
+
+        self.assertIsNone(turn_end.component_data[SWA].host_value)
+
+    def test_a_fork_points_slice_goes_before_any_leaf_or_needed_slice(self):
+        """Once the plain superseded slices are gone the fork point's is next: keeping
+        it never costs a host leaf, its Full KV, or a slice a boundary needs."""
+        cache, controller, fork_point = self._host_cache(forks=2)
+        full_used = controller.host.used
+        host_leaves = set(cache.tree_core.evictable_host_leaves)
+        self.assertEqual(cache.evict_host(12, SWA), 12)
+
+        self.assertEqual(cache.evict_host(4, SWA), 4)
+
+        self.assertIsNone(fork_point.component_data[SWA].host_value)
+        self.assertEqual(controller.host.used, full_used)
+        self.assertEqual(set(cache.tree_core.evictable_host_leaves), host_leaves)
+        for seq in (self.BASE + [5] * 8, self.BASE + [6] * 8, [2] * 8 + [9] * 8):
+            self.assertEqual(self._reusable(cache, seq), 16)
+        cache.sanity_check()
+
+    def _republished_fork_point(self, *, swa_host_capacity: int):
+        """(cache, controller, fork point): the base's Full KV has a host copy and no
+        window anywhere; a request leaving the path at its end recomputed and
+        republished the slice, which is on device only, and a second request made the
+        node a fork point. Both continuations are 8 tokens, so the slice is
+        superseded."""
+        cache, allocator = _build_swa_cache(kv_size=128, sliding_window_size=4)
+        controller = _attach_write_back(
+            cache,
+            host_capacity=128,
+            swa_host_capacity=swa_host_capacity,
+            copy_ahead_tokens=0,
+        )
+        cache.tree_core.swa_host_keep_chained = True
+        first = self.BASE + [2] * 8
+        value = allocator.alloc(len(first))
+        allocator.free_swa(value[:8])
+        cache.insert(
+            InsertParams(
+                key=RadixKey(array("q", first)),
+                value=value,
+                component_evicted_seqlens={SWA: 8},
+            )
+        )
+        cache.evict(EvictParams(num_tokens=len(first)))
+        cache.check_hicache_events()
+
+        self.assertEqual(self._request(cache, self.BASE + [3] * 8, rid="a"), 0)
+        self.assertEqual(self._request(cache, self.BASE + [4] * 8, rid="b"), 8)
+
+        fork_point = self._path(cache, self.BASE)[-1]
+        self.assertTrue(cache.tree_core.is_backuped(fork_point.id))
+        self.assertIsNotNone(fork_point.component_data[SWA].value)
+        self.assertIsNone(fork_point.component_data[SWA].host_value)
+        self.assertFalse(cache.components[SWA]._window_slice_needed(fork_point))
+        # The oldest window on device: the walk's first victim.
+        cache.tree_core.lru_lists[SWA].reset_node_lru(fork_point)
+        return cache, controller, fork_point
+
+    def test_window_walk_backs_up_a_fork_points_republished_slice(self):
+        """The device window walk drops a superseded device-only slice of a backed-up
+        node without a copy; a fork point's is copied first, and the third request to
+        fork there reuses the base once everything is on host."""
+        cache, controller, fork_point = self._republished_fork_point(
+            swa_host_capacity=128
+        )
+        full_used = controller.host.used
+
+        _evict_window(cache, len(fork_point.component_data[SWA].value))
+
+        self.assertIsNone(fork_point.component_data[SWA].value)
+        self.assertIsNotNone(fork_point.component_data[SWA].host_value)
+        # The slice alone was copied: the Full host copy was already there.
+        self.assertEqual(controller.host.used, full_used)
+        self._all_to_host(cache)
+        self.assertEqual(self._reusable(cache, self.BASE + [7] * 8), 8)
+        cache.sanity_check()
+
+    def test_window_walk_makes_room_for_a_fork_points_slice_from_superseded_slices(
+        self,
+    ):
+        """A full window host pool: the copy takes the room of a slice no boundary
+        needs, and nothing else."""
+        cache, controller, fork_point = self._republished_fork_point(
+            swa_host_capacity=128
+        )
+        allocator = cache.token_to_kv_pool_allocator
+        _insert(cache, allocator, [8] * 8)
+        _insert(cache, allocator, [8] * 8 + [9] * 8)
+        superseded = self._path(cache, [8] * 8)
+        # Every other window goes to host; the fork point's slice stays on device.
+        slice_len = len(fork_point.component_data[SWA].value)
+        cache.tree_core.lru_lists[SWA].reset_node_mru(fork_point)
+        others = sum(
+            len(n.component_data[SWA].value)
+            for n in cache.tree_core._collect_all_nodes()
+            if n.component_data[SWA].value is not None
+        )
+        _evict_window(cache, others - slice_len)
+        cache.check_hicache_events()
+        for node in superseded:
+            self.assertIsNotNone(node.component_data[SWA].host_value)
+            self.assertFalse(cache.components[SWA]._window_slice_needed(node))
+        self.assertIsNotNone(fork_point.component_data[SWA].value)
+        self.assertIsNone(fork_point.component_data[SWA].host_value)
+        controller.swa_host.capacity = controller.swa_host.used
+        full_used = controller.host.used
+        swa_used = controller.swa_host.used
+        kept = {
+            n.id
+            for n in cache.tree_core._collect_all_nodes()
+            if n.component_data[SWA].host_value is not None and n not in superseded
+        }
+
+        _evict_window(cache, slice_len)
+
+        self.assertIsNone(fork_point.component_data[SWA].value)
+        self.assertIsNotNone(fork_point.component_data[SWA].host_value)
+        # The copy took the room of the superseded slices and of nothing else.
+        self.assertEqual(
+            [n.component_data[SWA].host_value for n in superseded], [None, None]
+        )
+        self.assertEqual(
+            kept,
+            {
+                n.id
+                for n in cache.tree_core._collect_all_nodes()
+                if n.component_data[SWA].host_value is not None
+                and n is not fork_point
+            },
+        )
+        self.assertEqual(controller.swa_host.used, swa_used)
+        self.assertEqual(controller.host.used, full_used)
+        self.assertEqual(self._reusable(cache, [8] * 8 + [9] * 8), 16)
+        cache.sanity_check()
+
+    def test_window_walk_drops_a_fork_points_slice_rather_than_evict_for_it(self):
+        """No free host room and no superseded slice to take it from: the slice is
+        dropped as before, and no leaf, Full KV or needed slice is evicted for it."""
+        cache, controller, fork_point = self._republished_fork_point(
+            swa_host_capacity=128
+        )
+        controller.swa_host.capacity = controller.swa_host.used
+        full_used = controller.host.used
+        swa_used = controller.swa_host.used
+        swa_host_values = {
+            n.id
+            for n in cache.tree_core._collect_all_nodes()
+            if n.component_data[SWA].host_value is not None
+        }
+
+        _evict_window(cache, len(fork_point.component_data[SWA].value))
+
+        self.assertIsNone(fork_point.component_data[SWA].value)
+        self.assertIsNone(fork_point.component_data[SWA].host_value)
+        self.assertEqual(controller.swa_host.used, swa_used)
+        self.assertEqual(controller.host.used, full_used)
+        self.assertEqual(
+            {
+                n.id
+                for n in cache.tree_core._collect_all_nodes()
+                if n.component_data[SWA].host_value is not None
+            },
+            swa_host_values,
+        )
+
+    def test_copy_ahead_takes_a_fork_points_republished_slice(self):
+        """The SWA order copies the slice ahead, alone, so the walk meets a backed-up
+        slice and waits for nothing."""
+        cache, controller, fork_point = self._republished_fork_point(
+            swa_host_capacity=128
+        )
+        copy_ahead = WriteBackCopyAhead(cache=cache, copy_ahead_tokens=64)
+        cache._write_back_copy_ahead = copy_ahead
+        copy_ahead._caps = {False: 0, True: 16}
+        slice_len = len(fork_point.component_data[SWA].value)
+        full_used = controller.host.used
+        swa_used = controller.swa_host.used
+        window: set = set()
+
+        copy_ahead._cover_swa(core=cache.tree_core, budget=slice_len, window=window)
+
+        self.assertIn(fork_point.id, window)
+        self.assertIn(fork_point.id, copy_ahead.pending_node_ids)
+        self.assertEqual(controller.host.used, full_used)
+        self.assertEqual(controller.swa_host.used, swa_used + slice_len)
+
+
+class TestForkPointReach(CustomTestCase):
+    """Which slices a fork point's window reads (window of 4 tokens)."""
+
+    @staticmethod
+    def _n(key_len: int, *, swa: bool = True, fork: bool = False, children=()):
+        node = _FakeNode(key_len, swa=swa, children=children)
+        node.component_data[SWA].metadata = {"fork_point": True} if fork else {}
+        return node
+
+    def _feeds(self, node: _FakeNode, *, host_leaves=()) -> bool:
+        from sglang.srt.mem_cache.unified_cache.components.swa import SWAComponent
+
+        comp = SimpleNamespace(
+            tree_core=SimpleNamespace(evictable_host_leaves=set(host_leaves)),
+            component_type=SWA,
+            sliding_window_size=4,
+            _has_fork_points=True,
+        )
+        comp._live_children = lambda n: SWAComponent._live_children(comp, n)
+        comp._fork_point_within = lambda n, held: SWAComponent._fork_point_within(
+            comp, n, held
+        )
+        return SWAComponent._feeds_fork_point(comp, node)
+
+    def test_a_fork_point_reads_its_own_slice(self):
+        self.assertTrue(self._feeds(self._n(4, fork=True, children=[self._n(8)])))
+        self.assertFalse(self._feeds(self._n(4, children=[self._n(8)])))
+
+    def test_a_short_fork_point_reads_the_slices_within_a_window_above_it(self):
+        fork = self._n(1, fork=True, children=[self._n(8)])
+        mid = self._n(2, children=[fork])
+        top = self._n(4, children=[mid])
+        above = self._n(4, children=[top])
+        # 1 + 2 tokens below ``top`` are short of a window; ``top`` completes it.
+        self.assertTrue(self._feeds(mid))
+        self.assertTrue(self._feeds(top))
+        whole = self._n(4, fork=True, children=[self._n(8)])
+        self.assertFalse(self._feeds(self._n(4, children=[whole])))
+        # ``above`` ends more than a window before the fork point's end.
+        self.assertFalse(self._feeds(above))
+
+    def test_a_node_without_window_kv_ends_the_reach(self):
+        fork = self._n(2, fork=True, children=[self._n(8)])
+        gap = self._n(1, swa=False, children=[fork])
+        self.assertFalse(self._feeds(self._n(4, children=[gap])))
+
+    def test_a_leaf_is_not_kept_as_a_fork_point(self):
+        # A host leaf is evicted whole, and a childless node ends its path already.
+        leaf = self._n(4, fork=True)
+        self.assertFalse(self._feeds(leaf, host_leaves=[leaf]))
+        self.assertFalse(self._feeds(leaf))
 
 
 class TestCopyAheadSelection(CustomTestCase):

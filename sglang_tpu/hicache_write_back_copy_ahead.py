@@ -398,14 +398,15 @@ class WriteBackCopyAhead:
             full_value = node.component_data[BASE_COMPONENT_TYPE].value
             if cd.value is not None and full_value is not None:
                 # The eviction backs up an internal node only for a window it would copy.
-                # SGLANG_HICACHE_SWA_BACKUP_BACKED_NODES: a backed-up node with a needed
-                # device-only window slice is a candidate too, and its copy is that
-                # slice alone.
+                # A backed-up node with a device-only window slice is a candidate too
+                # when the eviction would copy that slice (a boundary needs it under
+                # SGLANG_HICACHE_SWA_BACKUP_BACKED_NODES, or a fork point reads it and
+                # there is room), and its copy is that slice alone.
                 window_only = (
-                    core.swa_backup_backed_nodes
-                    and cd.host_value is None
+                    cd.host_value is None
                     and node.backuped
-                    and swa._window_slice_needed(node)
+                    and covered + len(cd.value) <= budget
+                    and swa.backs_up_backed_slice(node)
                 )
                 candidate = (
                     node in core.evictable_device_leaves
