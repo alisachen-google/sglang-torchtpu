@@ -1204,7 +1204,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     ) -> str:
         """Log-only (SGLANG_SWA_DROP_DIAG): the deepest Full-KV node of a match and
         its two ancestors as id:key_len:children:Full:SWA(len), D = device, H = host;
-        ``split`` is the length of the unmatched remainder cut off that node."""
+        ``split`` is the length of the unmatched remainder cut off that node, ``fork``
+        whether that node was a fork point before this match."""
         swa = ComponentType.SWA
         if swa not in self.components_by_type:
             return "tail=noswa"
@@ -1235,10 +1236,14 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 )
             )
             x = x.parent
-        return "tail=%s split=%d best=%s" % (
+        return "tail=%s split=%d best=%s fork=%d" % (
             "|".join(parts),
             split,
             "root" if best is self.root_node else str(best.id),
+            int(
+                node is not self.root_node
+                and bool(node.component_data[swa].metadata.get("fork_point"))
+            ),
         )
 
 
