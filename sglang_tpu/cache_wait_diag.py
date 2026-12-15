@@ -291,6 +291,7 @@ def install(cache_cls=None) -> None:
     WriteBackCopyAhead._keep_copied = _keep_copied
 
     _install_copy_worker_timers()
+    _install_dma_timers()
 
 
 # Running copy tasks per worker name, for "did the other direction run too".
@@ -372,3 +373,85 @@ def _install_copy_worker_timers() -> None:
             _STATS.add("d2h_gather", time.perf_counter() - waited)
 
     TpuHiCacheController.start_writing = start_writing
+
+
+# In-flight engine copies (DMAs) per direction, for the raiden hybrid controller.
+_DMA_INFLIGHT = {"h2d": set(), "d2h": set()}
+
+
+class _TimedDmaEvent:
+    """Completion event of one merged copy operation that reports, once seen done,
+    how long the copy was in flight. The engine's events are only polled, so the
+    true finish lies between the last poll that saw it running (<name>_lo) and the
+    first that saw it done (<name>). ``shared`` says whether a copy of the other
+    direction was in flight at any time in between."""
+
+    def __init__(self, event, direction: str, tokens: int) -> None:
+        self._event = event
+        self._direction = direction
+        self._tokens = tokens
+        self._issued = time.perf_counter()
+        self._last_running = self._issued
+        self._done = False
+        other = _DMA_INFLIGHT["d2h" if direction == "h2d" else "h2d"]
+        self.shared = bool(other)
+        for event_other in other:
+            event_other.shared = True
+        _DMA_INFLIGHT[direction].add(self)
+
+    def _finish(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        now = time.perf_counter()
+        _DMA_INFLIGHT[self._direction].discard(self)
+        name = "%s_dma_%s" % (self._direction, "shared" if self.shared else "alone")
+        _STATS.add(name, now - self._issued)
+        _STATS.add(name + "_lo", self._last_running - self._issued)
+        _STATS.add_tokens(name, self._tokens)
+
+    def query(self) -> bool:
+        done = self._event.query()
+        if done:
+            self._finish()
+        elif not self._done:
+            self._last_running = time.perf_counter()
+        return done
+
+    def synchronize(self) -> None:
+        self._event.synchronize()
+        self._finish()
+
+
+def _install_dma_timers() -> None:
+    """Per merged copy operation of the TPU DMA hybrid controller (the one the
+    unified cache uses): the time to issue it on the scheduler thread
+    (<dir>_dma_issue) and the time in flight with its tokens, split by whether the
+    other direction was copying too (<dir>_dma_alone, <dir>_dma_shared; "tokens:"
+    carries the same names, so each reads as tokens per second)."""
+    try:
+        from sglang_tpu.tpu_dma_hicache import CombinedFutureEvent
+        from sglang_tpu.tpu_dma_hybrid_cache_controller import (
+            TpuDMAHybridCacheController,
+        )
+    except Exception:
+        return
+    if getattr(TpuDMAHybridCacheController, "_cache_wait_diag", False):
+        return
+    TpuDMAHybridCacheController._cache_wait_diag = True
+    orig_issue = TpuDMAHybridCacheController._issue_pool_dmas
+
+    def _issue_pool_dmas(self, op, load):
+        if not _enabled():
+            return orig_issue(self, op, load)
+        direction = "h2d" if load else "d2h"
+        start = time.perf_counter()
+        events = orig_issue(self, op, load)
+        _STATS.add(direction + "_dma_issue", time.perf_counter() - start)
+        return [
+            _TimedDmaEvent(
+                CombinedFutureEvent(events), direction, len(op.device_indices)
+            )
+        ]
+
+    TpuDMAHybridCacheController._issue_pool_dmas = _issue_pool_dmas
