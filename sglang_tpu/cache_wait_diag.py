@@ -165,6 +165,58 @@ def _count_sync_backup_reasons(cache, action) -> None:
         _STATS.add_sync_reason(reason, tokens)
 
 
+# Spans at least this long are logged one by one ("Sched span <name> <wall-clock
+# start, s> <ms>"), to lay the scheduler's waits over the device's program log.
+_SPAN_MIN_S = 0.03
+
+
+def _log_span(name: str, elapsed: float, always: bool = False) -> None:
+    if always or elapsed >= _SPAN_MIN_S:
+        logger.info(
+            "Sched span %s %.3f %.1f", name, time.time() - elapsed, elapsed * 1e3
+        )
+
+
+def _span_only(name: str, fn, *, always: bool = False):
+    def wrapper(*args, **kwargs):
+        if not _enabled():
+            return fn(*args, **kwargs)
+        start = time.perf_counter()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _log_span(name, time.perf_counter() - start, always)
+
+    wrapper.__wrapped__ = fn
+    return wrapper
+
+
+def _install_scheduler_spans() -> None:
+    """Per call of the prefill scheduler's loop steps: a span line when it takes
+    30 ms or more; every launch and every result, so each device forward has its
+    host-side issue and collect times."""
+    try:
+        from sglang.srt.managers.scheduler import Scheduler
+    except Exception:
+        logger.warning("Cache wait diag: no scheduler spans", exc_info=True)
+        return
+    if getattr(Scheduler, "_cache_wait_diag_spans", False):
+        return
+    Scheduler._cache_wait_diag_spans = True
+    for name, always in (
+        ("get_next_disagg_prefill_batch_to_run", False),
+        ("run_batch", True),
+        ("process_batch_result", True),
+        ("ingest_requests", False),
+        ("process_disagg_prefill_transfer_queue", False),
+        ("_process_hicache_events", False),
+        ("is_disagg_prefill_batch_result_ready", False),
+    ):
+        fn = getattr(Scheduler, name, None)
+        if fn is not None:
+            setattr(Scheduler, name, _span_only(name.lstrip("_"), fn, always=always))
+
+
 def _timed(name: str, fn, *, only_if=None, tokens_of=None):
     def wrapper(*args, **kwargs):
         if not _enabled() or (
@@ -177,7 +229,9 @@ def _timed(name: str, fn, *, only_if=None, tokens_of=None):
             result = fn(*args, **kwargs)
             return result
         finally:
-            _STATS.add(name, time.perf_counter() - start)
+            elapsed = time.perf_counter() - start
+            _STATS.add(name, elapsed)
+            _log_span(name, elapsed)
             if tokens_of is not None:
                 try:
                     _STATS.add_tokens(name, int(tokens_of(result)))
@@ -292,6 +346,7 @@ def install(cache_cls=None) -> None:
 
     _install_copy_worker_timers()
     _install_dma_timers()
+    _install_scheduler_spans()
 
 
 # Running copy tasks per worker name, for "did the other direction run too".
