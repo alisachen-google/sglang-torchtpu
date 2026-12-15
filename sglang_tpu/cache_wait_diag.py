@@ -191,6 +191,66 @@ def _span_only(name: str, fn, *, always: bool = False):
     return wrapper
 
 
+# Last logged (work waiting, last batch formation came back empty) of this rank.
+_SCHED_STATE = [None, None]
+
+
+def _note_sched_state(scheduler, formed=None) -> None:
+    """One "Sched state" line whenever the scheduler's work state changes:
+    work=1 while a request is in the waiting queue or mid-chunk; empty=1 from a
+    batch formation that returned no batch with work waiting until the next one
+    that returns a batch. With the span lines this says, for any moment, whether
+    the scheduler had work, and whether it was refused a batch or busy."""
+    try:
+        queued = len(scheduler.waiting_queue)
+        work = queued > 0 or scheduler.chunked_req is not None
+    except Exception:  # log-only
+        return
+    empty = _SCHED_STATE[1] if formed is None else (work and not formed)
+    if not work:
+        empty = False
+    if work != _SCHED_STATE[0] or empty != _SCHED_STATE[1]:
+        _SCHED_STATE[0], _SCHED_STATE[1] = work, empty
+        logger.info(
+            "Sched state %.3f work=%d empty=%d queue=%d",
+            time.time(),
+            work,
+            bool(empty),
+            queued,
+        )
+
+
+def _install_scheduler_state_lines(scheduler_cls) -> None:
+    orig_next = scheduler_cls.get_next_disagg_prefill_batch_to_run
+    orig_ready = scheduler_cls.is_disagg_prefill_batch_result_ready
+    orig_ingest = scheduler_cls.ingest_requests
+
+    def get_next_disagg_prefill_batch_to_run(self, *args, **kwargs):
+        plan = orig_next(self, *args, **kwargs)
+        if _enabled():
+            _note_sched_state(self, formed=bool(plan.batch_to_run))
+        return plan
+
+    def is_disagg_prefill_batch_result_ready(self, *args, **kwargs):
+        if _enabled():
+            _note_sched_state(self)
+        return orig_ready(self, *args, **kwargs)
+
+    def ingest_requests(self, *args, **kwargs):
+        out = orig_ingest(self, *args, **kwargs)
+        if _enabled():
+            _note_sched_state(self)
+        return out
+
+    scheduler_cls.get_next_disagg_prefill_batch_to_run = (
+        get_next_disagg_prefill_batch_to_run
+    )
+    scheduler_cls.is_disagg_prefill_batch_result_ready = (
+        is_disagg_prefill_batch_result_ready
+    )
+    scheduler_cls.ingest_requests = ingest_requests
+
+
 def _install_scheduler_spans() -> None:
     """Per call of the prefill scheduler's loop steps: a span line when it takes
     30 ms or more; every launch and every result, so each device forward has its
@@ -203,6 +263,7 @@ def _install_scheduler_spans() -> None:
     if getattr(Scheduler, "_cache_wait_diag_spans", False):
         return
     Scheduler._cache_wait_diag_spans = True
+    _install_scheduler_state_lines(Scheduler)
     for name, always in (
         ("get_next_disagg_prefill_batch_to_run", False),
         ("run_batch", True),
