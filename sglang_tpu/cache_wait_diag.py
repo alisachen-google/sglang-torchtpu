@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 
 logger = logging.getLogger(__name__)
@@ -288,3 +289,86 @@ def install(cache_cls=None) -> None:
 
     WriteBackCopyAhead.refill = refill
     WriteBackCopyAhead._keep_copied = _keep_copied
+
+    _install_copy_worker_timers()
+
+
+# Running copy tasks per worker name, for "did the other direction run too".
+_COPY_LOCK = threading.Lock()
+_COPY_RUNNING: dict = {}
+
+
+def _copy_direction(worker_name: str) -> str:
+    return "h2d" if worker_name.endswith("h2d") else "d2h"
+
+
+def _install_copy_worker_timers() -> None:
+    """Per copy task of the two KV copy workers: time queued behind the same
+    direction's earlier tasks (<dir>_copy_queued), time running (<dir>_copy_run),
+    and the part of the run during which the other direction ran too
+    (<dir>_copy_run_overlapped). On the scheduler thread: the wait for the
+    previous backup before the next may start (d2h_prev_wait) and the rest of
+    start_writing, the inline gather (d2h_gather). Empty sentinel tasks are
+    counted like any other."""
+    try:
+        from sglang_tpu.kv_copy_worker import TpuKvCopyWorker
+    except Exception:
+        return
+    if getattr(TpuKvCopyWorker, "_cache_wait_diag", False):
+        return
+    TpuKvCopyWorker._cache_wait_diag = True
+    orig_submit = TpuKvCopyWorker.submit
+
+    def submit(self, fn, *args):
+        if not _enabled():
+            return orig_submit(self, fn, *args)
+        name = self._thread.name
+        direction = _copy_direction(name)
+        queued_at = time.perf_counter()
+
+        def timed_task(*task_args):
+            start = time.perf_counter()
+            with _COPY_LOCK:
+                _COPY_RUNNING[name] = start
+                other_start = next(
+                    (t for n, t in _COPY_RUNNING.items() if n != name), None
+                )
+            try:
+                return fn(*task_args)
+            finally:
+                end = time.perf_counter()
+                with _COPY_LOCK:
+                    _COPY_RUNNING.pop(name, None)
+                    other_now = any(n != name for n in _COPY_RUNNING)
+                    _STATS.add(direction + "_copy_queued", start - queued_at)
+                    _STATS.add(direction + "_copy_run", end - start)
+                    # Lower bound: the other direction ran at this task's start or
+                    # still runs at its end.
+                    if other_start is not None or other_now:
+                        _STATS.add(direction + "_copy_run_overlapped", end - start)
+
+        return orig_submit(self, timed_task, *args)
+
+    TpuKvCopyWorker.submit = submit
+
+    try:
+        from sglang.srt.managers.cache_controller import TpuHiCacheController
+    except Exception:
+        return
+    orig_start_writing = TpuHiCacheController.start_writing
+
+    def start_writing(self):
+        if not _enabled() or len(self.write_queue) == 0:
+            return orig_start_writing(self)
+        start = time.perf_counter()
+        inflight = self._backup_inflight
+        if inflight is not None:
+            inflight.synchronize()
+        waited = time.perf_counter()
+        try:
+            return orig_start_writing(self)
+        finally:
+            _STATS.add("d2h_prev_wait", waited - start)
+            _STATS.add("d2h_gather", time.perf_counter() - waited)
+
+    TpuHiCacheController.start_writing = start_writing
