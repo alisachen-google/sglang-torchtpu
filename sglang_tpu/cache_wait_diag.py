@@ -173,7 +173,7 @@ _SPAN_MIN_S = 0.03
 def _log_span(name: str, elapsed: float, always: bool = False) -> None:
     if always or elapsed >= _SPAN_MIN_S:
         logger.info(
-            "Sched span %s %.3f %.1f", name, time.time() - elapsed, elapsed * 1e3
+            "Cache wait diag: Sched span %s %.3f %.1f", name, time.time() - elapsed, elapsed * 1e3
         )
 
 
@@ -212,7 +212,7 @@ def _note_sched_state(scheduler, formed=None) -> None:
     if work != _SCHED_STATE[0] or empty != _SCHED_STATE[1]:
         _SCHED_STATE[0], _SCHED_STATE[1] = work, empty
         logger.info(
-            "Sched state %.3f work=%d empty=%d queue=%d",
+            "Cache wait diag: Sched state %.3f work=%d empty=%d queue=%d",
             time.time(),
             work,
             bool(empty),
