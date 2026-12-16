@@ -16,6 +16,7 @@ place). Steps of more than BASE_STEP_MAX_ROWS rows run the megakernel's row-tile
 import os
 import logging
 import math
+from types import SimpleNamespace
 
 import jax
 import msgspec
@@ -59,6 +60,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.moe_mode import (
     resolve_moe_mode,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.plan import (
+    compact_buckets,
     expert_units,
     fit_ring_slots,
     fold_fits,
@@ -676,9 +678,6 @@ class MuseMegakernel(torch.nn.Module):
         )
         opt = tpu_envs.SGLANG_TPU_MUSE_MK_OPT.get()
         fold_env = tpu_envs.SGLANG_TPU_MUSE_MK_FOLD.get()
-        q4 = _q4_tuned(opt=opt, moe_mode=self.moe_mode, rows=rows, q=q)
-        # q4 parts that change outputs; off on SGLANG_TPU_MUSE_MK_Q4_EXACT_ROWS rows
-        q4_num = q4 and rows not in _q4_exact_rows()
         # the EP layout runs the row-tiled program at every size
         tiled = rows > _base_step_max_rows() or self.moe_mode == "ep"
         # few-row steps (decode) gather their rows in one round and have nothing to fold
@@ -704,6 +703,34 @@ class MuseMegakernel(torch.nn.Module):
                 )
                 else 3
             )
+        attn_streams = _ATTN_STREAMS[
+            ("sal_fp8" if kv_sal_fp8 else "sal") if kv_sal else "fused"
+        ]
+        n_units = len(
+            expert_units(
+                SimpleNamespace(
+                    n_layers=g.n_layers,
+                    expert_groups=self.expert_groups,
+                )
+            )
+        )
+        q4 = _q4_tuned(
+            opt=opt,
+            moe_mode=self.moe_mode,
+            rows=rows,
+            q=q,
+            q_heads=g.q_heads,
+            global_layers=g.global_layers,
+            expert_kinds=self.kinds,
+            n_units=n_units,
+            kv_sal=kv_sal,
+            swa_chunk_pages=swa_chunk_pages,
+            unshifted=unshifted,
+            attn_opt=attn_opt,
+            attn_streams=attn_streams,
+        )
+        # q4 parts that change outputs; off on SGLANG_TPU_MUSE_MK_Q4_EXACT_ROWS rows
+        q4_num = q4 and rows not in _q4_exact_rows()
         cfg = MKConfig(
             kv_buf_map=kv_buf_map,
             swa_group_map=swa_group_map,
@@ -742,6 +769,9 @@ class MuseMegakernel(torch.nn.Module):
             # SAL chunks are one expert w13 slot row of tokens (the ring is a view of those slots)
             chunk_pages=chunk_pages,
             swa_chunk_pages=swa_chunk_pages,
+            # TP steps keep the fp8 ring at every row count: from 80 rows it takes the VMEM
+            # the folds used, measured faster without them at 80 and 96 rows.
+            allow_kv_ring_fp8=self.moe_mode != "ep",
             swa_window_table=_swa_window_table(
                 kv_sal, n_page_entries, 1 + (max(swa_group_map) if swa_group_map else 0)
             ),
@@ -757,9 +787,7 @@ class MuseMegakernel(torch.nn.Module):
             attn_unshifted=unshifted,
             attn_exp2=unshifted,
             attn_pipe=unshifted and (self.kv_packed or kv_sal),
-            attn_streams=_ATTN_STREAMS[
-                ("sal_fp8" if kv_sal_fp8 else "sal") if kv_sal else "fused"
-            ],
+            attn_streams=attn_streams,
             attn_col_mask=bool(swa_chunk_pages)
             and (opt or tpu_envs.SGLANG_TPU_MUSE_MK_ATTN_COL_MASK.get()),
             fold_attn_scale=(opt or tpu_envs.SGLANG_TPU_MK_FOLD_ATTN_SCALE.get())
@@ -819,7 +847,6 @@ class MuseMegakernel(torch.nn.Module):
                 64 if (opt and tiled and rows > 128) else 32,
             ),
         )
-        n_units = len(expert_units(cfg))
         ex_split = (
             4
             if (opt and rows >= _EXPERT_SPLIT_MIN_ROWS and n_units <= _ARMS5_MAX_UNITS)
@@ -845,11 +872,27 @@ class MuseMegakernel(torch.nn.Module):
             ex_issue_pairs=n_units <= _ARMS5_MAX_UNITS
             and (rows <= _COMPACT4_MAX_ROWS or (opt and not tiled)),
             ex_bd_all=opt and not tiled,
-            ex_pair=bool(dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EX_PAIR, int(q4))),
+            ex_nocomp=bool(dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EX_NOCOMP, 0)),
+        )
+        can_ex_pair = bool(
+            self.moe_mode != "ep"
+            and cfg.qblock
+            and cfg.compact_rows > 0
+            and n_units <= _ARMS5_MAX_UNITS
+            and (cfg.ex_opt if tiled else cfg.ex_issue_pairs)
+            and (not cfg.split_rows or cfg.split_rows in compact_buckets(cfg))
+        )
+        dev_ex_pair = tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EX_PAIR.get()
+        use_ex_pair = (
+            bool(q4 and can_ex_pair) if dev_ex_pair is None else bool(dev_ex_pair)
+        )
+        cfg = msgspec.structs.replace(
+            cfg,
+            ex_pair=use_ex_pair,
             # odd-start pairs are slower on the untiled b8 program
             ex_pair_odd=tiled
+            and use_ex_pair
             and bool(dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EX_PAIR_ODD, int(q4))),
-            ex_nocomp=bool(dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EX_NOCOMP, 0)),
         )
         if cfg.tiled_fold and tiled:
             do_fold = n_req * q > 2 and not (
@@ -917,6 +960,8 @@ class MuseMegakernel(torch.nn.Module):
                     y_block_send=False,
                     attn_streams=min(cfg.attn_streams, 4),
                     pair_o_rs=False,
+                    ex_pair=False if dev_ex_pair is None else c_tl.ex_pair,
+                    ex_pair_odd=False if dev_ex_pair is None else c_tl.ex_pair_odd,
                 )
                 plans += [
                     (vy1, loops_budget, _TILE_LOOPS_RING_PREFERENCE[:1], False),
@@ -970,6 +1015,8 @@ class MuseMegakernel(torch.nn.Module):
                         tiled_pair_y=0,
                         y_block_send=False,
                         attn_streams=min(cfg.attn_streams, 4),
+                        ex_pair=False if dev_ex_pair is None else cfg.ex_pair,
+                        ex_pair_odd=False if dev_ex_pair is None else cfg.ex_pair_odd,
                     ),
                     _OPT_BASE_VMEM_BUDGET,
                     _TILED_DEPTH_RING_PREFERENCE,
@@ -1020,10 +1067,21 @@ class MuseMegakernel(torch.nn.Module):
             for depth, cap in prefs:
                 if step_down_vy and (depth < 3 or cap < 5):
                     break
+                cand_depth = ex_depth or depth
                 cand = msgspec.structs.replace(
                     base_cfg,
-                    expert_depth=ex_depth or depth,
-                    kv_ring_depth=depth if ex_depth else 0,
+                    expert_depth=cand_depth,
+                    kv_ring_depth=min(depth, ex_depth) if ex_depth else 0,
+                    ex_pair=(
+                        False
+                        if dev_ex_pair is None and cand_depth + 1 < 4
+                        else base_cfg.ex_pair
+                    ),
+                    ex_pair_odd=(
+                        False
+                        if dev_ex_pair is None and cand_depth + 1 < 4
+                        else base_cfg.ex_pair_odd
+                    ),
                 )
                 slots = fit_ring_slots(cand, cap=cap)
                 if (
@@ -1513,7 +1571,22 @@ def _q4_exact_rows() -> tuple:
     return tuple(int(x) for x in raw.split(",") if x)
 
 
-def _q4_tuned(*, opt: bool, moe_mode: MoeMode, rows: int, q: int) -> bool:
+def _q4_tuned(
+    *,
+    opt: bool,
+    moe_mode: MoeMode,
+    rows: int,
+    q: int,
+    q_heads: int,
+    global_layers: tuple,
+    expert_kinds: tuple,
+    n_units: int,
+    kv_sal: bool,
+    swa_chunk_pages: int,
+    unshifted: bool,
+    attn_opt: int,
+    attn_streams: int,
+) -> bool:
     """4-token verify TP steps of 4, 8 or 16 requests with qblock fp4 experts: paired expert
     arms, depth-5 expert ring, group-end y sends, unpaired row-tiled y blocks, fp8 QK and the
     pipelined attention tail (tuned and measured there only)."""
@@ -1523,6 +1596,15 @@ def _q4_tuned(*, opt: bool, moe_mode: MoeMode, rows: int, q: int) -> bool:
         and q == 4
         and (rows in _q4_tuned_rows() or rows in _q4_exact_rows())
         and tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.get()
+        and "fp4" in expert_kinds
+        and n_units <= _ARMS5_MAX_UNITS
+        and kv_sal
+        and swa_chunk_pages > 0
+        and unshifted
+        and attn_opt in (3, 4, 5)
+        and q_heads * q <= 64
+        and attn_streams % 2 == 0
+        and bool(global_layers)
     )
 
 

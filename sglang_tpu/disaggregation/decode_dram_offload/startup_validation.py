@@ -24,6 +24,10 @@ from __future__ import annotations
 import inspect
 from typing import Any, List, NamedTuple, Optional
 
+from sglang_tpu.disaggregation import (
+    TPU_DISAGG_TRANSFER_BACKEND,
+    is_tpu_sync_transfer_backend,
+)
 from sglang_tpu.envs import envs as tpu_envs
 
 _SWITCH = tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM
@@ -38,7 +42,7 @@ class HostTransport(NamedTuple):
     shared_target_algorithms: tuple[str, ...] = ()
 
 
-_host_transports = {"raiden": HostTransport("raiden")}
+_host_transports = {TPU_DISAGG_TRANSFER_BACKEND: HostTransport("raiden")}
 
 
 def register_host_transport(name: str, transport: HostTransport) -> None:
@@ -48,7 +52,12 @@ def register_host_transport(name: str, transport: HostTransport) -> None:
 
 
 def supports_host_speculation(backend: str, io_backend: str, algorithm: str) -> bool:
-    transport = _host_transports.get(backend)
+    canonical = (
+        TPU_DISAGG_TRANSFER_BACKEND
+        if is_tpu_sync_transfer_backend(backend)
+        else backend
+    )
+    transport = _host_transports.get(canonical)
     return (
         transport is not None
         and io_backend == transport.io_backend
@@ -193,9 +202,15 @@ def offload_draft_plan_problem(
         backend = disagg.disaggregation_transfer_backend
         if supports_host_speculation(backend, io_backend, algorithm):
             return None
-        return draft_plan_problem(plan) if backend == "raiden" else shared_target_only
+        return (
+            draft_plan_problem(plan)
+            if is_tpu_sync_transfer_backend(backend)
+            else shared_target_only
+        )
     problem = draft_plan_problem(plan)
-    if problem is None and disagg.disaggregation_transfer_backend != "raiden":
+    if problem is None and not is_tpu_sync_transfer_backend(
+        disagg.disaggregation_transfer_backend
+    ):
         return shared_target_only
     return problem
 
@@ -325,11 +340,22 @@ def _problems(*, role: str, scheduler: Any) -> List[str]:
     # whose transfer manager would hold sliding-window or recurrent-state
     # tensors besides the full-attention KV.
     hybrid_swa = model_config.is_hybrid_swa
-    backend = server_args.disaggregation_transfer_backend
+    raw_backend = getattr(get_disagg(), "disaggregation_transfer_backend", None)
+    if raw_backend is None:
+        raw_backend = server_args.disaggregation_transfer_backend
+    backend = (
+        TPU_DISAGG_TRANSFER_BACKEND
+        if is_tpu_sync_transfer_backend(raw_backend)
+        else raw_backend
+    )
     # An unknown backend is rejected below. Keep the full set of built-in
     # diagnostics for that configuration, including the tpu-sync API probe.
-    transport = _host_transports.get(backend, _host_transports["raiden"])
-    check_raiden = backend == "raiden" or backend not in _host_transports
+    transport = _host_transports.get(
+        backend, _host_transports[TPU_DISAGG_TRANSFER_BACKEND]
+    )
+    check_raiden = (
+        backend == TPU_DISAGG_TRANSFER_BACKEND or backend not in _host_transports
+    )
     speculation_problem = _speculation_problem(
         scheduler=scheduler,
         backend=backend,

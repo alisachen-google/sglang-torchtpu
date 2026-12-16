@@ -22,6 +22,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.dots import (
     _fp4_dot,
     _fp4_qblock_ffn,
     _fp8_dot,
+    _nocomp_ffn,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
     _rms,
@@ -361,7 +362,8 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
             q_ffn = bool(c.qblock and kind == "fp4")
 
             def qb_ffn(xc):
-                return _fp4_qblock_ffn(
+                ffn = _nocomp_ffn if c.ex_nocomp else _fp4_qblock_ffn
+                return ffn(
                     xc,
                     W13.at[slot],
                     S["w13s"].at[slot],
@@ -729,7 +731,8 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                             for r in range(nrows)
                         ]
                         xc = gather_x_pair(ps_)
-                        y = _fp4_qblock_ffn(
+                        ffn = _nocomp_ffn if c.ex_nocomp else _fp4_qblock_ffn
+                        y = ffn(
                             xc,
                             W13.at[slot_j],
                             S["w13s"].at[slot_j],

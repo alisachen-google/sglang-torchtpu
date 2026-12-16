@@ -14,7 +14,9 @@ from sglang_tpu.megakernels.muse_megakernel.common.consts import (
     UNSHIFTED_MAX,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.plan import (
+    compact_buckets,
     dense_tiles,
+    expert_units,
     fold_fits,
     fold_groups,
     owner_window_rows,
@@ -231,6 +233,9 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     pair_ag: int = 0
     pair_o_rs: bool = False
     swa_chunk_pages: int = 0
+    # global-layer SAL chunks may take their own page-shaped fp8 ring (kv_ring_fp8); the EP
+    # decode program keeps them on the expert w13 view (the 4 MiB ring overflows its VMEM)
+    allow_kv_ring_fp8: bool = True
     # pages_swa stays in HBM and each step DMAs every request's window of it into SMEM: at
     # 1M context and cc >= 28 the two page tables would crowd the 1 MiB SMEM out
     swa_window_table: bool = False
@@ -331,7 +336,7 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
 
         Needs the global geometry split from SWA; SWA stays on the w13 view (no gain there).
         """
-        return self.kv_sal and self.swa_chunk_pages > 0
+        return self.allow_kv_ring_fp8 and self.kv_sal and self.swa_chunk_pages > 0
 
     @property
     def swa_kv_group(self):
@@ -376,6 +381,8 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
         )
         assert self.n_req * self.rows_per_req <= self.rows
         assert 1 <= self.stream_depth <= self.ring_slots - 1
+        assert self.expert_depth >= 1
+        assert 0 <= self.kv_ring_depth <= self.expert_depth
         assert self.compact_rows in (0, 1, 2, 4, 8)
         assert self.expert_split in (0, 1, 2, 4)
         assert not self.expert_split or self.vec_route
@@ -429,6 +436,35 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
             and self.attn_streams % 2 == 0
             and self.kv_ring >= 2 * self.attn_streams
         )
+        if self.attn_tail:
+            assert (
+                self.kv_sal
+                and self.swa_chunk_pages > 0
+                and self.attn_pipe
+                and self.attn_opt in (3, 4, 5)
+                and self.q_heads * self.rows_per_req <= 64
+                and self.attn_streams % 2 == 0
+                and bool(self.global_layers)
+            ), "attn_tail needs the stack2 pipelined_opt global-layer loop"
+        if self.ex_pair and "fp4" in self.expert_kinds and self.compact_rows > 0:
+            assert not self.split_rows or self.split_rows in compact_buckets(self), (
+                f"ex_pair: split_rows {self.split_rows} is not a compact bucket"
+            )
+            nslot = self.expert_depth + 1
+            if self.row_tile:
+                assert (
+                    self.qblock
+                    and self.tiled_vmem_y >= 1
+                    and self.ex_opt
+                    and nslot >= 4
+                    and len(expert_units(self)) <= 8
+                ), (
+                    "ex_pair on row-tiled steps needs qblock, VMEM y and paired expert DMA issue"
+                )
+            else:
+                assert self.qblock and self.ex_issue_pairs and nslot >= 4, (
+                    "ex_pair needs qblock fp4 experts and paired expert DMA issue"
+                )
         assert self.coll_order in ("ring", "xor")
         if self.fold_f or self.fold_o:
             # arrival-ordered K groups need xor peers; few-row steps gather rows, not blocks
