@@ -260,6 +260,13 @@ class TestRuntimeEnvironment(unittest.TestCase):
             self.assertEqual(env["SGLANG_TPU_MUSE_MK_MAX_ROWS"], "64")
             self.assertEqual(env["SGLANG_TPU_MUSE_MK_OPT"], "1")
             self.assertEqual(env["SGLANG_TPU_MUSE_MK_QBLOCK"], "256")
+            # The fused DFlash2 draft kernels: on the decode at 4-token verify, never on the prefill.
+            for key in (
+                "SGLANG_TPU_DFLASH_DRAFT_MEGAKERNEL",
+                "SGLANG_TPU_DFLASH_FUSED_HEAD_TOPK",
+                "SGLANG_TPU_DFLASH_FUSED_KV_WRITER",
+            ):
+                self.assertEqual(env.get(key), "1" if mode == "decode" else None)
             self.assertEqual(config["group"], {"hosts": 1})
         # prefill/spep: whole experts per rank on the EP weight layout.
         self.assertEqual(prefill["server_args"]["ep_size"], 8)
@@ -278,6 +285,8 @@ class TestRuntimeEnvironment(unittest.TestCase):
         self.assertEqual(wide["server_args"]["speculative_num_draft_tokens"], 8)
         self.assertEqual(wide["runtime_env"]["SGLANG_SIMULATE_ACC_LEN"], GOLDEN_AL[8])
         self.assertEqual(wide["server_args"]["tpu_compile_bs"], list(range(1, 9)))
+        # 8-token verify keeps the unfused draft path until the kernels are validated there.
+        self.assertNotIn("SGLANG_TPU_DFLASH_DRAFT_MEGAKERNEL", wide["runtime_env"])
 
 
 if __name__ == "__main__":
