@@ -20,7 +20,6 @@ pull is inserted only if every one of its reads succeeded.
 from __future__ import annotations
 
 import logging
-import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import msgspec
@@ -98,9 +97,6 @@ class DramPrefixPullPlan(msgspec.Struct):
     # Set once every rank saw the read settle: True only if it succeeded everywhere.
     agreed_done: Optional[bool] = None
     ready: Optional[PrefixRegistration] = None
-    # Diagnostic only (a local clock, never a tree decision): when the pull
-    # was asked for.
-    asked_at: float = 0.0
 
 
 class _RecalledPrefixPin(msgspec.Struct, frozen=True):
@@ -171,8 +167,6 @@ class PrefillDramPrefixPuller:
                 "over_budget",
                 "adopted_backup_tokens",
                 "failed",
-                # Diagnostic: from asking for a pull to inserting it, summed.
-                "pull_wait_ms",
             ),
             0,
         )
@@ -373,7 +367,6 @@ class PrefillDramPrefixPuller:
                 have_indices=have[: first * page],
                 swa_remote=list(proposal.swa_blocks),
                 locks=lock_host_path(self._cache, proposal.node),
-                asked_at=time.monotonic(),
             )
             asked.append(room)
         sent = self._lockstep.reduce(
@@ -459,7 +452,6 @@ class PrefillDramPrefixPuller:
             )
             self.stats["pulls"] += 1
             self.stats["pulled_tokens"] += len(plan.new_indices)
-            self.stats["pull_wait_ms"] += int((time.monotonic() - plan.asked_at) * 1000)
             self.stats["pulled_swa_tokens"] += swa_tokens
             if plan.draft_window:
                 self.stats["pulled_draft_swa_tokens"] += swa_tokens
