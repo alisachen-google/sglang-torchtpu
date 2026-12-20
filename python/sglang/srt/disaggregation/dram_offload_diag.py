@@ -21,7 +21,12 @@ How: with SGLANG_DRAM_OFFLOAD_STOCK_DIAG=1 (read on the first call) each role
      The stock line also carries, summed since start, the seconds that the
      offload's transfers were in flight ("*_s": transfers times seconds), so
      the mean time of one is the growth of that sum over the growth of the
-     matching counter. Reads state only; a walk that fails turns it off.
+     matching counter. It also carries the Full-KV tokens evicted from the
+     host since start ("host_evicted_*"): a host leaf's eviction is where KV
+     leaves an engine for good, and on a prefill it is split by whether a
+     decode held the path at that moment ("held_by_decode", free to lose) or
+     not ("not_held", recomputed if asked for again).
+     Reads state only; a walk that fails turns it off.
      It lives outside sglang_tpu, whose sources are the compile cache key: a
      run with the switch on executes the same compiled programs as one without.
 Remove when: the offload reports its duplicates itself.
@@ -41,6 +46,7 @@ logger = logging.getLogger(__name__)
 
 _INTERVAL_S = 60
 _KINDS = ("device_only", "host_only", "both", "neither")
+_EVICTED = ("held_by_decode", "not_held")
 _LETTER = {"device_only": "d", "host_only": "h", "both": "b", "neither": "n"}
 # The page sample: every this many stock lines, one page in this many, this
 # many pages a line.
@@ -61,8 +67,28 @@ class _State:
     # sums by name.
     at: Optional[float] = None
 
+    # A prefill's pusher's memory of which decodes hold the path up to a node.
+    held_by: Mapping[Any, Any] | None = None
+    # The tree core this state observes host evictions of.
+    observed: Any = None
+
     def __init__(self) -> None:
         self.in_flight_s: Dict[str, float] = {}
+        # Full-KV tokens of evicted host leaves, by _EVICTED.
+        self.host_evicted: dict[str, int] = dict.fromkeys(_EVICTED, 0)
+
+    def note_host_eviction(self, node: Any) -> None:
+        """The tree core's host_eviction_observer: ``node`` is a host leaf
+        about to be evicted. A failure here would fail the eviction, so it
+        takes the observer off the tree instead."""
+        try:
+            held = self.held_by is not None and self.held_by.get(node)
+            self.host_evicted[_EVICTED[0] if held else _EVICTED[1]] += len(
+                node.key.token_ids
+            )
+        except Exception:  # a diagnostic must not stop serving
+            logger.exception("[dram-offload] host eviction count failed; turned off")
+            self.observed.host_eviction_observer = None
 
 
 _state = _State()
@@ -233,6 +259,8 @@ def log_stock(
     stock["walk_ms"] = int((time.monotonic() - started) * 1000)
     for name, seconds in state.in_flight_s.items():
         stock[f"{name}_s"] = int(seconds)
+    for name, tokens in state.host_evicted.items():
+        stock[f"host_evicted_{name}"] = tokens
     stock.update(process_memory_mb())
     logger.info(
         "[dram-offload] stock minute=%d %s",
@@ -277,7 +305,11 @@ def log_dram_offload_diag(scheduler: Any, state: Optional[_State] = None) -> Non
                 )
         state.at = now
         push = getattr(extension, "push", None)
-        log_stock(cache, state, None if push is None else push._held_by)
+        state.held_by = None if push is None else push._held_by
+        if state.observed is not cache.tree_core:
+            state.observed = cache.tree_core
+            cache.tree_core.host_eviction_observer = state.note_host_eviction
+        log_stock(cache, state, state.held_by)
     except Exception:  # noqa: BLE001 - a diagnostic must not stop serving
         logger.exception("[dram-offload] stock walk failed; turned off")
         state.enabled = False

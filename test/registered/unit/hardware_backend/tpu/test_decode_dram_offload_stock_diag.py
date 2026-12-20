@@ -16,8 +16,10 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.disaggregation.decode_dram_offload import prefill_dram_prefix_puller
 from sglang_tpu.testing.decode_dram_offload import (
+    FULL,
     DecodeReceiverFixture,
     PrefillPusherFixture,
+    host_hit,
     root_node,
 )
 
@@ -134,6 +136,53 @@ class TestOnAPrefill(PrefillPusherFixture, CustomTestCase):
         self.assertIn(" host_only=16 ", line)
         self.assertIn(" on_decode_host_only=0 ", line)
         self.assertNotIn("failed", line)
+
+    def test_host_evictions_are_counted_by_whether_a_decode_holds_the_path(self):
+        scheduler = _scheduler(self.cache, self._extension())
+        state = diag._State()
+        with patch.dict("os.environ", _SWITCH):
+            diag.log_dram_offload_diag(scheduler, state)
+        self.assertEqual(state.host_evicted, {"held_by_decode": 0, "not_held": 0})
+        # a is the older session: it leaves first, and no decode holds it.
+        self.pusher._record_held(root_node(self.cache, self.b[0]), ("10.0.0.2", 5002))
+        self.assertEqual(self.cache.evict_host(8, FULL), 8)
+        self.assertEqual(state.host_evicted, {"held_by_decode": 0, "not_held": 8})
+        self.assertEqual(self.cache.evict_host(8, FULL), 8)
+        self.assertEqual(state.host_evicted, {"held_by_decode": 8, "not_held": 8})
+        with (
+            patch.dict("os.environ", _SWITCH),
+            patch.object(diag.time, "time", return_value=state.minute * 60 + 60),
+            self.assertLogs(diag.logger, level="INFO") as logs,
+        ):
+            diag.log_dram_offload_diag(scheduler, state)
+        line = next(out for out in logs.output if "[dram-offload] stock" in out)
+        self.assertIn(" host_evicted_held_by_decode=8 host_evicted_not_held=8", line)
+
+    def test_a_tree_is_observed_once_and_not_at_all_without_the_switch(self):
+        scheduler = _scheduler(self.cache, self._extension())
+        core = self.cache.tree_core
+        with patch.dict("os.environ", {}, clear=True):
+            diag.log_dram_offload_diag(scheduler, diag._State())
+        self.assertIsNone(core.host_eviction_observer)
+        state = diag._State()
+        with patch.dict("os.environ", _SWITCH):
+            diag.log_dram_offload_diag(scheduler, state)
+            observer = core.host_eviction_observer
+            diag.log_dram_offload_diag(scheduler, state)
+        self.assertIsNotNone(observer)
+        self.assertIs(core.host_eviction_observer, observer)
+
+    def test_a_failing_count_leaves_the_eviction_alone_and_stops_observing(self):
+        scheduler = _scheduler(self.cache, self._extension())
+        state = diag._State()
+        with patch.dict("os.environ", _SWITCH):
+            diag.log_dram_offload_diag(scheduler, state)
+        state.held_by = SimpleNamespace()  # no .get: the count raises
+        with self.assertLogs(diag.logger, level="ERROR"):
+            self.assertEqual(self.cache.evict_host(8, FULL), 8)
+        self.assertIsNone(self.cache.tree_core.host_eviction_observer)
+        self.assertEqual(host_hit(self.cache, self.a), 0)
+        self.assertEqual(state.host_evicted, {"held_by_decode": 0, "not_held": 0})
 
     def test_recalls_and_pushes_in_flight_are_counted(self):
         extension = self._extension([_plan(started=True), _plan(started=False)])

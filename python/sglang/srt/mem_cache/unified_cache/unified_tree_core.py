@@ -672,6 +672,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         self.evictable_device_leaves: set[UnifiedTreeNode] = set()
         self.evictable_host_leaves: set[UnifiedTreeNode] = set()
+        # Called with each host leaf just before it is evicted (its KV leaves
+        # this tree for good). Log-only users set it; None costs one check.
+        self.host_eviction_observer: Callable[[UnifiedTreeNode], None] | None = None
         self.host_lru_lists = {
             ct: UnifiedLRUList(
                 ct,
@@ -2548,6 +2551,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         All freed tokens are accumulated into *tracker*."""
         assert self._is_host_leaf(node), f"node {node.id} is not an H-leaf"
+        if self.host_eviction_observer is not None:
+            self.host_eviction_observer(node)
 
         self.kv_events.record_remove(node, medium=StorageMedium.CPU)
         for comp in self.components:
