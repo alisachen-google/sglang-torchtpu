@@ -252,6 +252,11 @@ _PD_MK_PREFILL_PROGRAMS = ("spep", "sptp")
 # kernels were validated at on the P/D decode (128K and 256K accuracy rounds and AgentX
 # replay at caps 6 to 16); a batch above the kernels' row limit keeps the unfused path.
 _PD_DRAFT_KERNEL_VERIFY_WIDTHS = (4,)
+# Verify width to the largest batch, in rows, the kernels were validated at where no
+# batch left them (8 tokens: 128K and 256K accuracy rounds with one to five requests,
+# AgentX replay at caps 1 to 3). No run mixed the two draft paths at these widths or
+# filled more rows, so a larger cap keeps the unfused path throughout.
+_PD_DRAFT_KERNEL_WHOLE_BATCH_ROWS = {8: 40}
 _PD_DRAFT_KERNEL_ENV = {
     "SGLANG_TPU_DFLASH_DRAFT_MEGAKERNEL": "1",
     "SGLANG_TPU_DFLASH_FUSED_HEAD_TOPK": "1",
@@ -319,7 +324,10 @@ def _megakernel_pd_config(mode: str) -> dict:
         args.update(deepcopy(_ROLES["decode"]["server_args"]))
         # HiCache needs the radix tree, which a decode only keeps when asked.
         args["disaggregation_decode_enable_radix_cache"] = True
-        if verify in _PD_DRAFT_KERNEL_VERIFY_WIDTHS:
+        if (
+            verify in _PD_DRAFT_KERNEL_VERIFY_WIDTHS
+            or rows <= _PD_DRAFT_KERNEL_WHOLE_BATCH_ROWS.get(verify, 0)
+        ):
             env.update(_PD_DRAFT_KERNEL_ENV)
     config["group"] = {"hosts": 1}
     return config

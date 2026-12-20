@@ -241,6 +241,11 @@ class TestRuntimeEnvironment(unittest.TestCase):
                 sptp = get_config(24, mode="prefill")
             with mock.patch.dict(os.environ, {"MUSE_PD_PROFILE": "8:8:128"}):
                 wide = get_config(24, mode="decode")
+            with mock.patch.dict(os.environ, {"MUSE_PD_PROFILE": "5:8:64"}):
+                wide_validated = get_config(24, mode="decode")
+                wide_validated_prefill = get_config(24, mode="prefill")
+            with mock.patch.dict(os.environ, {"MUSE_PD_PROFILE": "24:4:64"}):
+                narrow_past_the_rows = get_config(24, mode="decode")
             with mock.patch.dict(os.environ, {"MUSE_PD_PROFILE": "8:5:64"}):
                 with self.assertRaises(ValueError):
                     get_config(24, mode="decode")
@@ -285,8 +290,32 @@ class TestRuntimeEnvironment(unittest.TestCase):
         self.assertEqual(wide["server_args"]["speculative_num_draft_tokens"], 8)
         self.assertEqual(wide["runtime_env"]["SGLANG_SIMULATE_ACC_LEN"], GOLDEN_AL[8])
         self.assertEqual(wide["server_args"]["tpu_compile_bs"], list(range(1, 9)))
-        # 8-token verify keeps the unfused draft path until the kernels are validated there.
-        self.assertNotIn("SGLANG_TPU_DFLASH_DRAFT_MEGAKERNEL", wide["runtime_env"])
+        # 8-token verify drafts with the fused kernels up to the rows they were validated
+        # at with no batch outside them (5 requests of 8 tokens), on the decode only.
+        import re
+        from pathlib import Path
+
+        from benchmark.tpu.recipe.configs.muse_spark import agentic
+
+        # The kernel module needs the device stack to import; its limits are read as text.
+        kernel = (
+            Path(agentic.__file__).parents[5]
+            / "sglang_tpu/megakernels/dflash_megakernel/torch_ops.py"
+        ).read_text()
+        kernel_rows = int(re.search(r"^MAX_DRAFT_ROWS = (\d+)$", kernel, re.M).group(1))
+        kernel_widths = re.search(r"^SUPPORTED_BLOCK_SIZES = \((.*)\)$", kernel, re.M)
+        kernel_widths = {int(width) for width in kernel_widths.group(1).split(",")}
+        self.assertLessEqual(set(agentic._PD_DRAFT_KERNEL_VERIFY_WIDTHS), kernel_widths)
+        for width, validated in agentic._PD_DRAFT_KERNEL_WHOLE_BATCH_ROWS.items():
+            self.assertIn(width, kernel_widths)
+            self.assertLessEqual(validated, kernel_rows)
+        for key in agentic._PD_DRAFT_KERNEL_ENV:
+            self.assertEqual(wide_validated["runtime_env"].get(key), "1")
+            self.assertNotIn(key, wide_validated_prefill["runtime_env"])
+            # 8 requests of 8 tokens are more rows than were validated: unfused throughout.
+            self.assertNotIn(key, wide["runtime_env"])
+            # 4-token verify keeps the kernels at any cap; a batch above their rows falls back.
+            self.assertEqual(narrow_past_the_rows["runtime_env"].get(key), "1")
 
 
 if __name__ == "__main__":
