@@ -186,16 +186,22 @@ _READY_TIMEOUT_S = 30.0
 # tokens earlier (128000 of 131072 shared tokens, against 130048 locally).
 # A window is two pages on gpt-oss, so every node end costs 6% more pages.
 _WINDOW_SPACING_TOKENS = 2048
-# Arbitrary: the free share of a stage's host pool below which it pushes.
-# A stage computes about 25k to 50k tokens a second and a push needs about
-# 3 s from its proposal: a quarter of a 565k-token pool is that lead.
-_PUSH_LEAD_POOL_FRACTION = 0.25
+# Arbitrary: the share of a stage's host pool, counted from its cold end,
+# that is kept free or on the decode already. It must hold what arrives
+# between two pushes: the prompts admitted together and, larger, the recalls
+# that land together (a pulled session of 600K tokens lands in seconds). At
+# a quarter of a pool of 15 prompts with 8 served at a time, the next 8
+# evicted three finished prompts that were not yet within the lead (seen:
+# one session computed again in each of three rounds). At half, a replay of
+# an AgentX run found 0.4 points fewer prompt tokens than at a quarter.
+_PUSH_LEAD_POOL_FRACTION = 0.5
 # Arbitrary: how many of the coldest host-backed leaves a stage looks at for
 # its proposals of a slot; what eviction left of one session is several.
 _PICK_FROM_COLDEST = 16
 # Arbitrary: how many of the coldest leaves a stage walks to find the ones
-# within its lead; a lead of a quarter of the pool is a few dozen branches.
-_LEAD_FROM_COLDEST = 96
+# within its lead. Half of an AgentX replay's sessions are shorter than 13K
+# tokens, so the cold half of a pool can be more than a hundred branches.
+_LEAD_FROM_COLDEST = 256
 
 
 class _Candidate(msgspec.Struct):
@@ -482,7 +488,7 @@ class StagePushOps:
         )
         stride = getattr(ctx.cache.tree_core, "swa_resume_stride", 0)
         leaves: List[Any] = []
-        # Every slot walks this list; a lead is a few dozen branches.
+        # Every slot walks this list.
         for node, held in cold[:_LEAD_FROM_COLDEST]:
             if room >= lead and windows >= window_lead:
                 break

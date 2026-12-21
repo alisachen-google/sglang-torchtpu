@@ -1726,12 +1726,13 @@ class TestStagePushesAheadOfEviction(_StagePushOpsFixture, CustomTestCase):
         """Begun only once the pool is full, a push locks its path while
         eviction already needs room, and eviction takes the next session."""
         with patch.object(prefill_dram_victim_pusher, "_PUSH_FULL_FREE_TOKENS", 0):
-            # Half of the 32-token pool is free.
-            self.assertEqual(self.ops.pick(4), [])
-            self.host.alloc(8)
+            # Half of the 32-token pool is free: the lead.
             self.assertEqual(self.ops.pick(4), [])
             self.host.alloc(1)
+            # One session frees more than the token that is short.
             self.assertEqual(len(self.ops.pick(4)), 1)
+            self.host.alloc(8)
+            self.assertEqual(len(self.ops.pick(4)), 2)
 
     def test_one_push_may_run_whatever_its_size(self):
         self.ops._max_pinned_tokens = 0
@@ -1783,10 +1784,14 @@ class TestStagePushesWhatIsAboutToLeave(_StagePushOpsFixture, CustomTestCase):
     Pushed as soon as they were cold enough to be looked at, the sessions the
     prefill still held took the store (seen: 70% of the tokens it offered
     back were in the prefill's own pools). A stage pushes the cold end of its
-    pool: what host eviction reaches before a quarter of the pool is free."""
+    pool: what host eviction reaches before its lead is free (here 8 of the
+    32 tokens)."""
 
     def setUp(self):
         super().setUp()
+        lead = tpu_envs.SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS.override(8)
+        lead.__enter__()
+        self.addCleanup(lead.__exit__, None, None, None)
         self.a_leaf = root_node(self.cache, self.a[0])
         self.b_leaf = root_node(self.cache, self.b[0])
         patcher = patch.object(prefill_dram_victim_pusher, "_PUSH_FULL_FREE_TOKENS", 0)
@@ -1801,6 +1806,13 @@ class TestStagePushesWhatIsAboutToLeave(_StagePushOpsFixture, CustomTestCase):
     def _store(self, candidate, seq):
         self.assertTrue(self.ops.begin(candidate, seq))
         self.ops.finish(seq, True)
+
+    def test_the_lead_is_half_of_the_pool_unless_set(self):
+        """What arrives between two pushes must fit it: at a quarter, eight
+        prompts admitted together evicted finished ones not yet within it."""
+        with tpu_envs.SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS.override(0):
+            self.assertEqual(self.ops._lead()[0], 16)
+            self.assertEqual(self._leaves(self.ops.pick(4)), [self.a_leaf, self.b_leaf])
 
     def test_the_warm_session_stays_here(self):
         # The coldest session frees the lead; the other is not about to leave.
