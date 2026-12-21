@@ -454,6 +454,26 @@ class TestLanding(unittest.TestCase):
         self.assertEqual([r.stats["layout"] for r in decode.receivers], [1, 1])
         self.assertEqual([s.used_pages for s in decode.stores()], [1, 1])
 
+    def test_a_layout_decline_says_which_check_failed_once(self):
+        decode = _Decode(ranks=2, stages=2)
+        decode.land(1, _tokens(1))
+        with self.assertLogs(branches.logger, "WARNING") as logs:
+            for seq in (2, 3):
+                decode.push(seq, _tokens(seq), prefill="other", heads=8)
+                decode.round()
+        self.assertEqual([r.stats["layout"] for r in decode.receivers], [2, 2])
+        # One line a rank and mismatch, not one a push.
+        self.assertEqual(len(logs.output), 2)
+        for rank in range(2):
+            built = _layout(rank, 2).fingerprint()
+            brought = _layout(rank, 2, heads=8).fingerprint()
+            (line,) = [o for o in logs.output if f"on rank {rank} " in o]
+            self.assertIn(
+                f"stage {rank} full pool: part brings layout {brought} "
+                f"({PAGE * 8 * 16} bytes a page), pool has layout {built}",
+                line,
+            )
+
     def test_a_rank_that_cannot_build_its_pools_declines_for_all(self):
         decode = _Decode(ranks=4, stages=4, broken_rank=2)
         decode.push(1, _tokens(1))

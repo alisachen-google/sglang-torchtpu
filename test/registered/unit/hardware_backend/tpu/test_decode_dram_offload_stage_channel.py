@@ -7,6 +7,7 @@ the stage pools are fake native transfers."""
 
 import os
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -204,6 +205,174 @@ class TestStageChannel(CustomTestCase):
         # No tensor-parallel offer for the room: the pull is dropped as before.
         self.assertEqual(len(sent_frames(self.mgr)), before)
         self.assertEqual(self.pools.transfer(3).registrations, {})
+
+
+class TestAnnouncementNamesWhatAPushBrings(CustomTestCase):
+    """The decode builds a stage's pools from the first part it sees of that
+    stage: the announcement, sent with no page at the prefill's first
+    request. Every part the stage sends later must describe the same pools,
+    or the decode declines it (seen live: every push of a model with a
+    windowed draft, whose sidecar the announcement left out)."""
+
+    STAGES = 8
+
+    @staticmethod
+    def _pool(*tensors):
+        import torch
+
+        pages = 4
+        return SimpleNamespace(
+            transfer=SimpleNamespace(
+                host_control_address=lambda ip: f"{ip}:{9000 + len(tensors)}",
+                _device_tensors=[
+                    [torch.zeros((pages, *shape), dtype=dtype)]
+                    for dtype, shape in tensors
+                ],
+            )
+        )
+
+    def _parts(self, *, draft, draft_window):
+        """(the announcement's part, a push's part) of the last stage, each
+        sent by a real prefill channel and read by a real decode channel."""
+        import torch
+
+        from sglang_tpu.disaggregation.decode_dram_offload.stage_pool_builder import (
+            stage_pool_layout,
+        )
+        from sglang_tpu.testing.decode_dram_offload import prefill_manager
+
+        stage = self.STAGES - 1
+        full = self._pool((torch.bfloat16, (16, 2, 8)), (torch.uint8, (16, 2)))
+        window = self._pool((torch.bfloat16, (16, 2, 8)))
+        draft_kv = self._pool((torch.bfloat16, (16, 1, 4))) if draft else None
+        draft_swa = (
+            self._pool((torch.float8_e4m3fn, (16, 1, 4))) if draft_window else None
+        )
+        sender = prefill_manager()
+        channel = sender.dram_offload_channel
+        channel.bind_host_pools(
+            full, window, draft_swa, draft_full=draft_kv, retain_metadata=False
+        )
+
+        def layout(pool, **kwargs):
+            if pool is None:
+                return None
+            return stage_pool_layout(pool, stage=stage, stages=self.STAGES, **kwargs)
+
+        common = dict(
+            peers=(self.STAGES, {stage: "tcp://10.0.0.9:7000"}),
+            prefill="ab12",
+            stage=stage,
+            stages=self.STAGES,
+            extra_key=None,
+            cache_salt=None,
+            window_pages=2,
+            layout=layout(full),
+            swa_layout=layout(window, window=True),
+            draft_layout=layout(draft_kv),
+            draft_swa_layout=layout(draft_swa, window=True),
+        )
+        # As stage_prefill_ops sends them: _announce_layouts, then begin.
+        self.assertTrue(
+            channel.send_stage_push(
+                seq=0,
+                tokens=[],
+                blocks=[],
+                swa_blocks=[],
+                uuid=1,
+                announce=True,
+                **common,
+            )
+        )
+        self.assertTrue(
+            channel.send_stage_push(
+                seq=1,
+                tokens=list(range(48)),
+                blocks=[5, 6, 7],
+                swa_blocks=[2, 3],
+                uuid=77,
+                **common,
+            )
+        )
+        receiver = with_offload(_bare_decode_manager())
+        for _, frames in sent_frames(sender):
+            receiver._dispatch(frames)
+        pushes = receiver.dram_offload_channel.received_stage_pushes()
+        return pushes[("ab12", 0)].parts[stage], pushes[("ab12", 1)].parts[stage]
+
+    def test_a_push_brings_no_pool_the_announcement_did_not_name(self):
+        from sglang_tpu.disaggregation.decode_dram_offload.decode_stage_branches import (
+            StagePoolSet,
+        )
+
+        stage = self.STAGES - 1
+        for draft, draft_window in (
+            (False, True),  # Muse Spark: a windowed draft on the last stage
+            (True, True),
+            (True, False),
+            (False, False),
+        ):
+            with self.subTest(draft=draft, draft_window=draft_window):
+                announced, pushed = self._parts(draft=draft, draft_window=draft_window)
+                self.assertEqual((announced.blocks, announced.swa_blocks), ([], []))
+                self.assertEqual(announced.draft_swa_layout is not None, draft_window)
+                self.assertEqual(announced.draft_layout is not None, draft)
+                built = []
+                pools = StagePoolSet(
+                    rank=stage,
+                    decode_ranks=self.STAGES,
+                    budget_bytes=1 << 30,
+                    build_pool=lambda layout, pages: built.append(layout) or object(),
+                )
+                lockstep = SimpleNamespace(max=lambda value: value, all=bool)
+                self.assertIsNotNone(
+                    pools.build({stage: announced}, window_pages=2, lockstep=lockstep)
+                )
+                self.assertEqual(len(built), 2 + draft + draft_window)
+                self.assertIsNone(pools.mismatch({stage: pushed}))
+                # A pool is as its stage's pages are: the wire keeps the layout.
+                self.assertEqual(
+                    pushed.layout.tensors,
+                    (("bfloat16", (16, 2, 8)), ("uint8", (16, 2))),
+                )
+                self.assertEqual(pushed.layout.page_bytes, 16 * 2 * 8 * 2 + 16 * 2)
+
+    def test_a_part_in_another_layout_says_which_pool_and_which_layouts(self):
+        from sglang_tpu.disaggregation.decode_dram_offload.decode_stage_branches import (
+            StagePoolSet,
+        )
+
+        stage = self.STAGES - 1
+        announced, pushed = self._parts(draft=False, draft_window=True)
+        _, other = self._parts(draft=False, draft_window=False)
+        pools = StagePoolSet(
+            rank=stage,
+            decode_ranks=self.STAGES,
+            budget_bytes=1 << 30,
+            build_pool=lambda layout, pages: object(),
+        )
+        lockstep = SimpleNamespace(max=lambda value: value, all=bool)
+        pools.build({stage: other}, window_pages=2, lockstep=lockstep)
+        # Built without the draft's window sidecar, offered a part with one.
+        self.assertRegex(
+            pools.mismatch({stage: pushed}),
+            rf"stage {stage} draft window pool: part brings layout "
+            rf"{pushed.draft_swa_layout.fingerprint()} \(64 bytes a page\), "
+            "pool was not built",
+        )
+        pools = StagePoolSet(
+            rank=stage,
+            decode_ranks=self.STAGES,
+            budget_bytes=1 << 30,
+            build_pool=lambda layout, pages: object(),
+        )
+        pools.build({stage: announced}, window_pages=2, lockstep=lockstep)
+        # Built with it, offered a part without.
+        self.assertEqual(
+            pools.mismatch({stage: other}),
+            f"stage {stage} draft window pool: pool was built, part brings no "
+            "such sidecar",
+        )
 
 
 class TestStagePoolBuilder(CustomTestCase):

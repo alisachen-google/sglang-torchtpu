@@ -5,6 +5,7 @@ hooks the pipeline loop calls. The test moves the messages, runs the loop the
 way scheduler_pp_mixin does, and completes the native transfers, which are
 doubles."""
 
+import threading
 import time
 import unittest
 from array import array
@@ -33,8 +34,10 @@ from sglang_tpu.disaggregation.decode_dram_offload import (
 from sglang_tpu.disaggregation.decode_dram_offload import (
     stage_prefill_workers as dram_offload_workers,
 )
+from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import RankLockstep
 from sglang_tpu.disaggregation.decode_dram_offload.stage_layout_store import (
     StagePoolLayout,
+    hosting_rank,
 )
 from sglang_tpu.disaggregation.raiden.common import _tcp_endpoint
 from sglang_tpu.envs import envs as tpu_envs
@@ -63,27 +66,71 @@ DECODE_PORT = 5555
 
 
 def _layout(host_pool, *, stage, stages, window=False):
-    return StagePoolLayout(stage, stages, (("bfloat16", (1, 2, 64)),), 1024, window)
+    # A pool with ``page`` (tensors of a page, its bytes) describes its own.
+    tensors, page_bytes = getattr(
+        host_pool, "page", ((("bfloat16", (1, 2, 64)),), 1024)
+    )
+    return StagePoolLayout(stage, stages, tensors, page_bytes, window)
 
 
 class _Sidecar:
     """A host pool of which only the transfers matter: a draft sidecar's, or
     the decode's own."""
 
-    def __init__(self):
+    def __init__(self, page=None):
         self.transfer = FakeHostTransfer()
+        if page is not None:
+            self.page = page
+
+
+class _Hub:
+    """Where the decode's rank threads meet: collective ``n`` of every rank
+    sees what all ranks passed to their collective ``n``."""
+
+    def __init__(self, ranks):
+        self._barrier = threading.Barrier(ranks, timeout=20)
+        self._values = [None] * ranks
+
+    def exchange(self, rank, value):
+        self._values[rank] = value
+        self._barrier.wait()
+        values = list(self._values)
+        self._barrier.wait()
+        return values
+
+
+class _HubLockstep(RankLockstep):
+    """RankLockstep with the hub as its group: the collectives are the real
+    class's, reduced over the rank threads."""
+
+    def __init__(self, hub, rank):
+        super().__init__(None)
+        self._hub, self._rank = hub, rank
+
+    def reduce(self, rows, op):
+        if not rows:
+            return []
+        pick = min if op == torch.distributed.ReduceOp.MIN else max
+        tables = self._hub.exchange(self._rank, [list(row) for row in rows])
+        return [[pick(column) for column in zip(*row)] for row in zip(*tables)]
+
+    def common_to_all_ranks(self, keys):
+        rows = self._hub.exchange(self._rank, sorted(keys)[:8])
+        return sorted(set(rows[0]).intersection(*map(set, rows)))
 
 
 class _Stage:
     """One stage of the prefill: its cache, manager, bootstrap queue and the
     scheduler surface the hooks read."""
 
-    def __init__(self, index, cache_and_allocator=None, page_size=1):
+    def __init__(self, index, cache_and_allocator=None, page_size=1, stages=STAGES):
         self.cache, self.allocator = cache_and_allocator or full_cache(
             kv_size=64, host_capacity=32
         )
+        # For a per-stage draft_sidecar_host_pools (_Pair, ``drafts``).
+        self.cache.stage_index = index
         self.mgr = prefill_manager()
-        self.mgr.pp_rank, self.mgr.pp_size = index, STAGES
+        self.mgr.pp_rank, self.mgr.pp_size = index, stages
         self.mgr.rank_port = 6000 + index
         self.channel = self.mgr.dram_offload_channel
         self.queue = SimpleNamespace(queue=[])
@@ -103,6 +150,7 @@ class _Stage:
         self.host = self.extension.push._ctx.host_pool
         self.swa_host = self.extension.push._ctx.swa_host_pool
         self.draft = self.extension.push._draft_pool
+        self.draft_swa = self.extension.push._draft_swa_pool
         self.delivered = 0
 
     @property
@@ -111,7 +159,32 @@ class _Stage:
 
 
 class _Pair:
-    def __init__(self, test, make_cache=None, page_size=1, draft=False):
+    """``stages`` prefill stages against a decode of ``ranks`` tensor-parallel
+    ranks. ``drafts``: stage index -> that stage's (draft KV sidecar, draft
+    window sidecar) host pools, None for each it does not have."""
+
+    def __init__(
+        self,
+        test,
+        make_cache=None,
+        page_size=1,
+        draft=False,
+        *,
+        stages=STAGES,
+        ranks=1,
+        drafts=None,
+    ):
+        if drafts is not None:
+            pools = {}
+            patcher = patch.object(
+                dram_offload_hooks,
+                "draft_sidecar_host_pools",
+                lambda cache: pools.setdefault(
+                    cache.stage_index, drafts(cache.stage_index)
+                ),
+            )
+            patcher.start()
+            test.addCleanup(patcher.stop)
         if draft:
             # Every stage runs draft layers: a sidecar pool that follows the
             # full-attention pool's page ids.
@@ -133,7 +206,7 @@ class _Pair:
         override.__enter__()
         test.addCleanup(override.__exit__, None, None, None)
 
-        self._votes = LaggedVoteStores(STAGES, LAG)
+        self._votes = LaggedVoteStores(stages, LAG)
         patcher = patch.object(
             dram_offload_hooks,
             "_stage_votes",
@@ -142,14 +215,26 @@ class _Pair:
         patcher.start()
         test.addCleanup(patcher.stop)
         self.stages = [
-            _Stage(index, make_cache() if make_cache else None, page_size)
-            for index in range(STAGES)
+            _Stage(index, make_cache() if make_cache else None, page_size, stages)
+            for index in range(stages)
         ]
-        self.decode = SimpleNamespace(mgr=decode_manager(), delivered=0)
-        mgr = self.decode.mgr
-        mgr.attn_tp_size, mgr.rank_port = 1, DECODE_PORT
-        self.decode.endpoint = _tcp_endpoint(ip=mgr.local_ip, port=DECODE_PORT)
-        self.decode.queue = SimpleNamespace(queue=[], _deferred_releases=[])
+        # The ranks' queues hold the same requests.
+        queue = SimpleNamespace(queue=[], _deferred_releases=[])
+        hub = _Hub(ranks)
+        self.decodes = [
+            self._decode_rank(rank, ranks, hub, queue, page_size)
+            for rank in range(ranks)
+        ]
+        self.decode = self.decodes[0]
+        self.popped = []
+
+    @staticmethod
+    def _decode_rank(rank, ranks, hub, queue, page_size):
+        decode = SimpleNamespace(mgr=decode_manager(), delivered=0, queue=queue)
+        mgr = decode.mgr
+        mgr.attn_tp_rank, mgr.attn_tp_size = rank, ranks
+        mgr.rank_port = DECODE_PORT + rank
+        decode.endpoint = _tcp_endpoint(ip=mgr.local_ip, port=mgr.rank_port)
         own_pool = _Sidecar()
         own_pool.transfer = SimpleNamespace(
             num_host_pages=64, _device_tensors=[[SimpleNamespace(device="cpu")]]
@@ -163,26 +248,63 @@ class _Pair:
                 )
             ),
         )
-        with patch.object(
-            dram_offload_hooks, "swa_host_pool", side_effect=KeyError("swa")
-        ):
-            self.decode.extension = dram_offload_hooks.attach_dram_offload_extension(
+        patches = [
+            patch.object(
+                dram_offload_hooks, "swa_host_pool", side_effect=KeyError("swa")
+            )
+        ]
+        if ranks > 1:
+            patches.append(
+                patch.object(
+                    RankLockstep,
+                    "of",
+                    classmethod(lambda cls, scheduler: _HubLockstep(hub, rank)),
+                )
+            )
+        for patcher in patches:
+            patcher.start()
+        try:
+            decode.extension = dram_offload_hooks.attach_dram_offload_extension(
                 cache=own_cache,
                 channel=mgr.dram_offload_channel,
                 scheduler=SimpleNamespace(
                     attn_tp_cpu_group=None,
                     token_to_kv_pool_allocator=SimpleNamespace(page_size=page_size),
                 ),
-                decode_queue=self.decode.queue,
+                decode_queue=queue,
             )
-        self.popped = []
+        finally:
+            for patcher in patches:
+                patcher.stop()
+        return decode
+
+    def each_rank(self, call):
+        """Run ``call(decode rank)`` on every rank at once, as the ranks of a
+        tensor-parallel decode take a scheduler step."""
+        if len(self.decodes) == 1:
+            return call(self.decode)
+        errors = []
+
+        def run(decode):
+            try:
+                call(decode)
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                errors.append((decode.mgr.attn_tp_rank, exc))
+
+        threads = [threading.Thread(target=run, args=(d,)) for d in self.decodes]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        if errors:
+            raise AssertionError(f"rank {errors[0][0]} failed: {errors[0][1]!r}")
 
     # ----- transport -------------------------------------------------------------
 
     def deliver(self):
         """Hand every message sent since the last call to its endpoint."""
         ends = {stage.endpoint: stage for stage in self.stages}
-        ends[self.decode.endpoint] = self.decode
+        ends.update({decode.endpoint: decode for decode in self.decodes})
         moved = True
         while moved:
             moved = False
@@ -195,12 +317,15 @@ class _Pair:
 
     def decode_asks_for(self, room):
         """The decode's pipeline request for a room reaches every stage."""
-        channel = self.decode.mgr.dram_offload_channel
-        consumer = dict(
-            attn_tp_size=1, attn_tp_rank=0, **channel.pipeline_consumer_fields(room)
-        )
-        for stage in self.stages:
-            stage.channel.on_pipeline_request(room, self.decode.endpoint, consumer)
+        for decode in self.decodes:
+            mgr = decode.mgr
+            consumer = dict(
+                attn_tp_size=mgr.attn_tp_size,
+                attn_tp_rank=mgr.attn_tp_rank,
+                **mgr.dram_offload_channel.pipeline_consumer_fields(room),
+            )
+            for stage in self.stages:
+                stage.channel.on_pipeline_request(room, decode.endpoint, consumer)
 
     # ----- the loops -------------------------------------------------------------
 
@@ -245,10 +370,27 @@ class _Pair:
             self.popped.append((stage.mgr.pp_rank, [r.rid for r in moved]))
 
     def decode_step(self, rounds=1):
-        for _ in range(rounds * decode_stage_branches._CADENCE):
-            self.decode.extension.source.settle_offers()
-            self.decode.extension.landing.advance()
+        def step(decode):
+            for _ in range(rounds * decode_stage_branches._CADENCE):
+                decode.extension.source.settle_offers()
+                decode.extension.landing.advance()
+
+        self.each_rank(step)
         self.deliver()
+
+    def decode_offers(self, room, tokens, scope=(None, None)):
+        """Every decode rank matches the room's prompt in its index."""
+        self.each_rank(
+            lambda decode: decode.extension.source.offer_stage_prefix(
+                room=room, tokens=tokens, scope=scope
+            )
+        )
+
+    def decode_pool(self, stage, *, swa=False, draft=False):
+        """The pool of a prefill stage, on the decode rank that hosts it."""
+        rank = hosting_rank(stage, len(self.decodes))
+        pools = self.decodes[rank].extension.landing._pools
+        return pools.transfer(stage, swa=swa, draft=draft)
 
     # ----- shortcuts ---------------------------------------------------------------
 
@@ -268,16 +410,21 @@ class _Pair:
             stage.host.transfer.complete(status)
             if stage.swa_host is not None:
                 stage.swa_host.transfer.complete(status)
-            if stage.draft is not None:
-                stage.draft.transfer.complete(status)
+            for sidecar in (stage.draft, stage.draft_swa):
+                if sidecar is not None:
+                    sidecar.transfer.complete(status)
 
     def decode_transfers(self, status):
-        for transfer in self.decode.extension.landing._pools._pools.values():
-            transfer.complete(status)
+        for decode in self.decodes:
+            for transfer in decode.extension.landing._pools._pools.values():
+                transfer.complete(status)
 
     def holds(self):
         check = dram_offload_hooks._holds_host_pages_outside_tree
-        return [check(s.extension) for s in self.stages], check(self.decode.extension)
+        return (
+            [check(s.extension) for s in self.stages],
+            any(check(decode.extension) for decode in self.decodes),
+        )
 
 
 class TestPipelinePrefillAgainstTensorParallelDecode(CustomTestCase):
@@ -777,6 +924,179 @@ class TestHybridWindowTravelsStageByStage(CustomTestCase):
             )
             self.assertEqual(stage.extension.workers.recall.stats["pulls"], 1)
         self.assertIn((1, ["rid-7"]), pair.popped)
+
+
+class TestHybridModelWithAWindowedDraftBehindEightRanks(CustomTestCase):
+    """Muse Spark's shape: a hybrid model on eight stages, a tensor-parallel
+    decode of eight ranks that host one stage each, and a windowed draft
+    whose KV is a window sidecar on the last stage only. The decode builds
+    its pools from the stages' announcement, which brings no page, and every
+    later push must fit them (seen live: every push declined for the sidecar
+    the announcement had not named)."""
+
+    STAGES = RANKS = 8
+    LAST = STAGES - 1
+    PAGE, WINDOW = HYBRID_PAGE, 2 * HYBRID_PAGE
+    # A draft page is not a target page: its own tensors, its own bytes.
+    DRAFT_PAGE = ((("bfloat16", (1, 1, 32)),), 512)
+    SESSION = list(range(4 * HYBRID_PAGE))
+
+    def _pair(self, drafts=None):
+        def muse(index):
+            sidecar = _Sidecar(self.DRAFT_PAGE) if index == self.LAST else None
+            return (None, sidecar)
+
+        return _Pair(
+            self,
+            lambda: hybrid_cache(window=self.WINDOW),
+            page_size=self.PAGE,
+            stages=self.STAGES,
+            ranks=self.RANKS,
+            drafts=drafts or muse,
+        )
+
+    def _announce(self, pair):
+        """The first request: every stage holds the session in host RAM and
+        tells the decode its layouts as the request leaves bootstrap."""
+        for stage in pair.stages:
+            radix_host_ops.insert_host_prefix(
+                stage.cache,
+                RadixKey(array("q", self.SESSION)),
+                stage.host.alloc(len(self.SESSION)),
+                self.PAGE,
+                swa_indices=stage.swa_host.alloc(self.WINDOW),
+            )
+            stage.scheduler.waiting_queue.append("serving")
+        pair.request(1, self.SESSION)
+        pair.decode_asks_for(1)
+        pair.ring_step(1, ready={"rid-1"})
+        pair.decode_step()
+
+    def _push(self, pair):
+        pair.ring_step(2 * LAG + 4, ready={"rid-1"})
+        pair.decode_step()
+
+    def _store(self, pair):
+        pair.decode_transfers("received")
+        pair.stage_transfers("sent")
+        pair.decode_step()
+        pair.ring_step(LAG + 2)
+
+    def test_the_announcement_names_every_pool_a_stage_will_bring(self):
+        pair = self._pair()
+        self._announce(pair)
+        for rank, decode in enumerate(pair.decodes):
+            landing = decode.extension.landing
+            self.assertEqual(landing.stats["announced"], 1)
+            self.assertEqual(
+                sorted(landing._pools._pools),
+                [(rank, False, False), (rank, True, False)]
+                + [(rank, True, True)] * (rank == self.LAST),
+            )
+            # Before any push.
+            self.assertEqual(landing.stats["granted"], 0)
+        self.assertEqual(
+            [s.extension.workers.push.stats["started"] for s in pair.stages],
+            [0] * self.STAGES,
+        )
+
+    def test_a_branch_is_stored_and_recalled_with_the_draft_window(self):
+        pair = self._pair()
+        self._announce(pair)
+        self._push(pair)
+        for decode in pair.decodes:
+            stats = decode.extension.landing.stats
+            self.assertEqual((stats["layout"], stats["granted"]), (0, 1))
+        for index in range(self.STAGES):
+            (full,) = pair.decode_pool(index).reads.values()
+            (swa,) = pair.decode_pool(index, swa=True).reads.values()
+            self.assertEqual(
+                (full["local_block_ids"], swa["local_block_ids"]),
+                ([0, 1, 2, 3], [0, 1]),
+            )
+        # The draft's window follows the target's: same source ids, same
+        # UUID, same ids in the decode's sidecar pool.
+        last = pair.stages[self.LAST]
+        (window,) = last.swa_host.transfer.registrations.values()
+        ((name, sidecar),) = last.draft_swa.transfer.registrations.items()
+        self.assertTrue(name.endswith(":draft"))
+        self.assertEqual(sidecar, window)
+        (swa,) = pair.decode_pool(self.LAST, swa=True).reads.values()
+        (draft,) = pair.decode_pool(self.LAST, swa=True, draft=True).reads.values()
+        self.assertEqual(draft["remote_block_ids"], window[1])
+        self.assertEqual(draft["local_block_ids"], swa["local_block_ids"])
+        self.assertEqual(draft["uuid"], swa["uuid"])
+
+        self._store(pair)
+        for decode in pair.decodes:
+            store = decode.extension.landing.store
+            self.assertEqual((store.used_pages, store.used_windows), (4, 1))
+        for stage in pair.stages:
+            self.assertEqual(stage.extension.workers.push.stats["stored"], 1)
+            stage.cache.evict_host(len(self.SESSION), FULL)
+            self.assertEqual((stage.host.used, stage.swa_host.used), (0, 0))
+        self.assertEqual(pair.holds(), ([False] * self.STAGES, False))
+
+        # The session returns one page longer: every rank offers the same
+        # pages, every stage pulls its share from the rank that hosts it.
+        tokens = self.SESSION + list(range(1000, 1000 + self.PAGE))
+        reqs = pair.request(7, tokens)
+        pair.decode.queue.queue.append(SimpleNamespace(req=reqs[0]))
+        pair.decode_offers(7, tokens[: len(self.SESSION)])
+        pair.decode_asks_for(7)
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        self.assertNotIn((0, ["rid-7"]), pair.popped)
+        for index, stage in enumerate(pair.stages):
+            self.assertEqual(
+                sorted(stage.extension.recall._pulls[7].read_ids),
+                sorted(["7#px", "7#pxs"] + ["7#pxd"] * (index == self.LAST)),
+            )
+            for swa, pages in ((False, [0, 1, 2, 3]), (True, [0, 1])):
+                registered = pair.decode_pool(index, swa=swa).registrations
+                self.assertEqual([r[1] for r in registered.values()], [pages])
+        registered = pair.decode_pool(self.LAST, swa=True, draft=True).registrations
+        self.assertEqual([r[1] for r in registered.values()], [[0, 1]])
+        (swa,) = last.swa_host.transfer.reads.values()
+        (draft,) = last.draft_swa.transfer.reads.values()
+        for field in ("local_block_ids", "remote_block_ids", "uuid"):
+            self.assertEqual(draft[field], swa[field])
+
+        pair.stage_transfers("received")
+        pair.decode_transfers("sent")
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for index, stage in enumerate(pair.stages):
+            self.assertEqual(
+                (stage.host.used, stage.swa_host.used),
+                (len(self.SESSION), self.WINDOW),
+            )
+            stats = stage.extension.workers.recall.stats
+            self.assertEqual((stats["pulls"], stats["failed"]), (1, 0))
+            self.assertEqual(host_hit(stage.cache, self.SESSION), len(self.SESSION))
+            self.assertIn((index, ["rid-7"]), pair.popped)
+        # The decode's pin goes once the request left its queues.
+        pair.decode.queue.queue.clear()
+        pair.decode_step()
+        self.assertEqual(pair.holds(), ([False] * self.STAGES, False))
+
+    def test_every_draft_sidecar_a_stage_may_have_fits_its_announcement(self):
+        """Whatever sidecars the stages have: a draft's own KV, its window,
+        both, on one stage or on all."""
+        both = lambda index: (_Sidecar(self.DRAFT_PAGE), _Sidecar(self.DRAFT_PAGE))
+        only_kv = lambda index: (
+            (_Sidecar(self.DRAFT_PAGE) if index % 2 else None),
+            None,
+        )
+        for drafts in (both, only_kv):
+            pair = self._pair(drafts)
+            self._announce(pair)
+            self._push(pair)
+            self._store(pair)
+            for decode in pair.decodes:
+                landing = decode.extension.landing
+                self.assertEqual(landing.stats["layout"], 0)
+                self.assertEqual(landing.store.used_pages, 4)
+            for stage in pair.stages:
+                self.assertEqual(stage.extension.workers.push.stats["stored"], 1)
 
 
 class TestWhereABranchCanBeLost(CustomTestCase):

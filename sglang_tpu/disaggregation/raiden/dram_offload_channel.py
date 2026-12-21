@@ -832,13 +832,17 @@ class DramOffloadChannel:
                     if carries_pages and draft_layout is not None
                     else {}
                 ),
+                # Whatever window pages this message brings: the decode
+                # builds a stage's pools from the first part it sees, which is
+                # an announcement without a page, and declines a later part
+                # that brings a pool the first did not name.
                 **(
                     dict(
                         draft_swa_address=self.host_control_address(draft=True),
                         draft_swa_layout=wire(draft_swa_layout),
                         draft_swa_page_bytes=draft_swa_layout.page_bytes,
                     )
-                    if carries_pages and swa_blocks and draft_swa_layout is not None
+                    if carries_pages and draft_swa_layout is not None
                     else {}
                 ),
             )

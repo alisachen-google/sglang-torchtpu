@@ -54,6 +54,8 @@ _CADENCE = 16
 # Below the prefill's wait for the answer (60 s), less the time to read.
 _MAX_WAIT_S = 45.0
 MAX_INFLIGHT = 4
+# Arbitrary: distinct layout mismatches a rank logs.
+_MAX_LOGGED_MISMATCHES = 16
 
 PushKey = Tuple[str, int]
 
@@ -79,6 +81,12 @@ def _layouts(part: Any) -> List[Tuple[bool, bool, Any]]:
     if part.swa_blocks and getattr(part, "draft_swa_layout", None) is not None:
         kinds.append((True, True, part.draft_swa_layout))
     return kinds
+
+
+def _pool_name(stage: int, swa: bool, draft: bool) -> str:
+    return (
+        f"stage {stage} {'draft ' if draft else ''}{'window' if swa else 'full'} pool"
+    )
 
 
 def _manifest(header: Any) -> Tuple[int, int]:
@@ -175,19 +183,31 @@ class StagePoolSet:
         return (stage, swa, draft) in self._pools
 
     def fits(self, parts: Dict[int, Any]) -> bool:
-        """Whether the parts are in the layouts the pools were built for,
-        draft sidecars included: a stage that brings a draft needs its pool,
-        and a pool built with a draft needs the stage to bring it."""
+        return self.mismatch(parts) is None
+
+    def mismatch(self, parts: Dict[int, Any]) -> Optional[str]:
+        """Why the parts are not in the layouts the pools were built for, or
+        None when they are, draft sidecars included: a stage that brings a
+        draft needs its pool, and a pool built with a draft needs the stage
+        to bring it. Names the pool and the two layouts compared."""
         for stage, part in parts.items():
             brought = {(swa, draft): layout for swa, draft, layout in _layouts(part)}
             for (swa, draft), layout in brought.items():
-                if self._fingerprints.get((stage, swa, draft)) != layout.fingerprint():
-                    return False
+                built = self._fingerprints.get((stage, swa, draft))
+                if built != layout.fingerprint():
+                    return "%s: part brings layout %d (%d bytes a page), pool %s" % (
+                        _pool_name(stage, swa, draft),
+                        layout.fingerprint(),
+                        layout.page_bytes,
+                        "was not built" if built is None else f"has layout {built}",
+                    )
             for swa in (False, True):
                 if (swa, False) in brought and self.has(stage, swa=swa, draft=True):
                     if (swa, True) not in brought:
-                        return False
-        return True
+                        return "%s: pool was built, part brings no such sidecar" % (
+                            _pool_name(stage, swa, True)
+                        )
+        return None
 
     def build(
         self, parts: Dict[int, Any], *, window_pages: int, lockstep: Any
@@ -306,6 +326,8 @@ class DecodeStageBranchReceiver:
         # When a received push was first seen, on this rank's clock.
         self._first_seen: Dict[PushKey, float] = {}
         self._landings: Dict[PushKey, _StageLanding] = {}
+        # Layout mismatches this rank already logged (_note_layout_decline).
+        self._logged_mismatches: set = set()
         self.stats = dict.fromkeys(
             (
                 "received",
@@ -420,14 +442,26 @@ class DecodeStageBranchReceiver:
             return None
         if not self._ensure_store(hosted, header.window_pages):
             self.stats["declined"] += 1
-            self._trace_push(key, header, "declined", "no_store")
+            self._trace_push(
+                key,
+                header,
+                "declined",
+                "no_store",
+                check=(self._pools.refusal or "not_built").replace(" ", "_"),
+            )
             return False
-        if not self._lockstep.all(
-            self._pools.fits(hosted)
-            and header.window_pages in (0, self.store.window_pages)
+        mismatch = self._pools.mismatch(hosted)
+        if mismatch is None and header.window_pages not in (
+            0,
+            self.store.window_pages,
         ):
+            mismatch = "window: push has %d pages a window, the store %d" % (
+                header.window_pages,
+                self.store.window_pages,
+            )
+        if not self._lockstep.all(mismatch is None):
             self.stats["layout"] += 1
-            self._trace_push(key, header, "declined", "layout")
+            self._note_layout_decline(key, header, mismatch)
             return False
         scope = (header.extra_key, header.cache_salt)
         with_window = bool(header.window_pages)
@@ -437,7 +471,13 @@ class DecodeStageBranchReceiver:
             return True
         if len(self._landings) >= MAX_INFLIGHT:
             self.stats["declined"] += 1
-            self._trace_push(key, header, "declined", "max_inflight")
+            self._trace_push(
+                key,
+                header,
+                "declined",
+                "max_inflight",
+                check=f"landings_{len(self._landings)}_of_{MAX_INFLIGHT}",
+            )
             return False
         busy = self.store.stats["busy"]
         landing = self.store.reserve(
@@ -468,6 +508,33 @@ class DecodeStageBranchReceiver:
         self._landings[key] = entry
         self.stats["granted"] += 1
         return None
+
+    def _note_layout_decline(
+        self, key: PushKey, header: Any, mismatch: Optional[str]
+    ) -> None:
+        """Say which check failed and what it compared, on the rank it failed
+        on, once per distinct mismatch: a layout the pools were not built for
+        declines every push from then on, and the counter alone does not say
+        which pool."""
+        if mismatch is not None and mismatch not in self._logged_mismatches:
+            if len(self._logged_mismatches) < _MAX_LOGGED_MISMATCHES:
+                self._logged_mismatches.add(mismatch)
+                logger.warning(
+                    "[dram-offload] stage landing on rank %d declines push %s:%d "
+                    "of %d tokens, and every push like it: %s",
+                    self._pools.rank,
+                    key[0],
+                    key[1],
+                    len(header.tokens),
+                    mismatch,
+                )
+        self._trace_push(
+            key,
+            header,
+            "declined",
+            "layout",
+            check="other_rank" if mismatch is None else mismatch.replace(" ", "_"),
+        )
 
     def _trace_push(
         self, key: PushKey, header: Any, result: str, reason: str = "", **fields: Any
