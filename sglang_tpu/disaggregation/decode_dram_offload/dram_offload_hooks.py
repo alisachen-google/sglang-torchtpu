@@ -326,6 +326,15 @@ def _stage_pages_per_window_page(cache: Any, page_size: int) -> int:
     return max(DEFAULT_PAGES_PER_WINDOW_PAGE, stride // window if window else 0)
 
 
+def _owned_rooms(decode_queue: Any) -> set:
+    """Rooms of the requests a decode's transfer queue still holds or is
+    releasing. Both are request lists: iterating one yields its requests, not
+    the queue's own entries."""
+    rooms = {req.bootstrap_room for req in decode_queue.queue}
+    rooms.update(req.bootstrap_room for req in decode_queue._deferred_releases)
+    return rooms
+
+
 def _stage_decode_extension(
     cache: Any,
     channel: Any,
@@ -365,20 +374,13 @@ def _stage_decode_extension(
         tracer=_tracer_for(manager),
     )
 
-    def owned_rooms():
-        rooms = {dr.req.bootstrap_room for dr in decode_queue.queue}
-        rooms.update(
-            entry[0].req.bootstrap_room for entry in decode_queue._deferred_releases
-        )
-        return rooms
-
     return DecodeDramOffloadExtension(
         landing=landing,
         source=DecodeStageBranchOfferer(
             channel=channel,
             lockstep=RankLockstep.of(scheduler),
             receiver=landing,
-            owned_rooms=owned_rooms,
+            owned_rooms=functools.partial(_owned_rooms, decode_queue),
         ),
     )
 

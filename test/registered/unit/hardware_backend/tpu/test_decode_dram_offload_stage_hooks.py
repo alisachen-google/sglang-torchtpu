@@ -20,6 +20,27 @@ def _received_empty():
         return process_group.point_to_point_pyobj([], rank=1, src=0, dst=1)
 
 
+class TestOwnedRooms(unittest.TestCase):
+    """The decode's queues as DecodeTransferQueue builds them: request lists
+    over its own entries."""
+
+    def test_rooms_come_from_the_queues_requests(self):
+        from sglang.srt.managers.scheduler_components.request_list import (
+            IndexedReqList,
+            ListKind,
+        )
+
+        def req(room):
+            return SimpleNamespace(bootstrap_room=room, owner_list=None, rid=str(room))
+
+        receiving = IndexedReqList(ListKind.PD_RECEIVING, req_of=lambda x: x.req)
+        releasing = IndexedReqList(ListKind.PD_RELEASING, req_of=lambda x: x[0].req)
+        receiving._join([SimpleNamespace(req=req(7)), SimpleNamespace(req=req(8))])
+        releasing._join([(SimpleNamespace(req=req(9)), 0.0, 1.0, 3, 8)])
+        queue = SimpleNamespace(queue=receiving, _deferred_releases=releasing)
+        self.assertEqual(hooks._owned_rooms(queue), {7, 8, 9})
+
+
 class TestReleaseConsensusStep(unittest.TestCase):
     def _step(self, received, *, decides=False, verdict=None):
         extension = hooks.PipelinePrefillOffloadExtension(
