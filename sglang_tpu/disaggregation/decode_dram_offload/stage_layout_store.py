@@ -227,7 +227,9 @@ class StageLayoutStore:
         if page_size < 1 or pages < 0 or window_pages < 0 or windows < 0:
             raise ValueError("sizes of a stage-layout store are not negative")
         if resume_stride_pages < 0:
-            raise ValueError("the resume stride of a stage-layout store is not negative")
+            raise ValueError(
+                "the resume stride of a stage-layout store is not negative"
+            )
         self.page_size = page_size
         self.window_pages = window_pages
         # Pages in which one window is enough to resume from: of the windows a
@@ -337,6 +339,11 @@ class StageLayoutStore:
             level = node.children
         held = len(path)
         want_window = with_window and not (held == len(digests) and path[-1].window)
+        if want_window and held == len(digests) and path[-1].window_landing:
+            # A landing in flight brings this window: a second one would take
+            # the place of the first's ids, which no page would name again.
+            self.stats["busy"] += 1
+            return None
         if held == len(digests) and not want_window:
             self._touch(path[-1])
             return None
@@ -372,6 +379,8 @@ class StageLayoutStore:
         end = parent
         # Pinned until the landing commits or aborts.
         self._pin(end)
+        if want_window:
+            end.window_landing = True
         landing = Landing(
             end=end,
             first_new_page=held,
@@ -444,7 +453,7 @@ class StageLayoutStore:
         for node in landing._new_nodes:
             node.landing = False
         if landing.window is not None:
-            landing.end.window = landing.window
+            landing.end.window, landing.end.window_landing = landing.window, False
         for node, (_, ids) in zip(landing._checkpoint_nodes, landing.checkpoints):
             node.window, node.window_landing = ids, False
         self._unpin(landing.end)
@@ -457,6 +466,8 @@ class StageLayoutStore:
     def abort(self, landing: Landing) -> None:
         """A read failed on some rank: give the reserved pages back."""
         self._unpin(landing.end)
+        if landing.window is not None:
+            landing.end.window_landing = False
         for node, (_, ids) in zip(landing._checkpoint_nodes, landing.checkpoints):
             node.window_landing = False
             self._windows.give(ids)
@@ -496,11 +507,11 @@ class StageLayoutStore:
             self._touch(path[-1])
         if not path:
             self.stats[
-                "miss_no_window"
-                if stored
-                else "miss_landing"
-                if landing
-                else "miss_not_stored"
+                (
+                    "miss_no_window"
+                    if stored
+                    else "miss_landing" if landing else "miss_not_stored"
+                )
             ] += 1
             return None
         return Match(

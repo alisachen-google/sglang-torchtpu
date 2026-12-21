@@ -513,7 +513,9 @@ class TestOneWindowAResumeStride(unittest.TestCase):
         600K tokens lost its windows to the turns of the others."""
         for stride, kept in ((0, 0), (4, 2)):
             store = self._store(resume_stride_pages=stride)
-            _land(store, "s", _tokens(*range(50, 58)), with_window=True, window_ends=[4])
+            _land(
+                store, "s", _tokens(*range(50, 58)), with_window=True, window_ends=[4]
+            )
             for pages in range(1, 5):
                 _land(store, "s", _tokens(*range(1, pages + 1)), with_window=True)
             held = store.explain("s", _tokens(*range(50, 58)))
@@ -559,6 +561,30 @@ class TestOneWindowAResumeStride(unittest.TestCase):
         self.assertEqual(store.used_windows, 1)
         _check(self, store)
 
+    def test_a_window_on_its_way_is_not_brought_twice(self):
+        """A superseded end has no window, so a push at its length brings one
+        again. A second landing for it took other ids and then the place of
+        the first's, which no page named any more (found by the randomized
+        rank test: 10 window ids taken, 8 on pages)."""
+        store = self._store()
+        _land(store, "s", _tokens(1, 2, 3), with_window=True)
+        first = store.reserve("s", _tokens(1, 2), with_window=True)
+        self.assertEqual((first.new_pages, first.first_new_page), ([], 2))
+        self.assertIsNone(store.reserve("s", _tokens(1, 2), with_window=True))
+        self.assertEqual(store.stats["busy"], 1)
+        # Nor as a window inside a longer branch.
+        longer = store.reserve(
+            "s", _tokens(1, 2, 3, 4, 5, 6), with_window=True, window_ends=[2]
+        )
+        self.assertEqual(longer.checkpoints, [])
+        store.commit(first)
+        store.commit(longer)
+        _check(self, store)
+        # An aborted one leaves the end free to be brought again.
+        again = store.reserve("s", _tokens(1), with_window=True)
+        store.abort(again)
+        self.assertIsNotNone(store.reserve("s", _tokens(1), with_window=True))
+
     def test_ranks_give_back_the_same_window_ids(self):
         stores = [self._store(), self._store()]
         for store in stores:
@@ -578,18 +604,37 @@ class TestRanksHoldTheSameIndex(unittest.TestCase):
         """Every decode rank applies the agreed landings, aborts and offers in
         the same order; the page ids must then be equal on all of them, since
         one id names a page in every stage pool."""
+        for stride in (0, 2):
+            with self.subTest(resume_stride_pages=stride):
+                self._same_calls(stride)
+
+    def _same_calls(self, stride):
         rng = random.Random(7)
         ranks = [
-            StageLayoutStore(page_size=PAGE, pages=24, window_pages=2, windows=5)
+            StageLayoutStore(
+                page_size=PAGE,
+                pages=24,
+                window_pages=2,
+                windows=5,
+                resume_stride_pages=stride,
+            )
             for _ in range(3)
         ]
         open_landings, pinned = [], []
-        for step in range(600):
+        for step in range(900):
             action = rng.random()
             scope = rng.choice(("a", "b"))
             tokens = _tokens(*(rng.randrange(3) for _ in range(rng.randrange(1, 6))))
-            if action < 0.45:
-                got = [r.reserve(scope, tokens, with_window=True) for r in ranks]
+            if action < 0.08:
+                # A push of what the store may hold: every rank answers alike.
+                held = {r.retain(scope, tokens, with_window=True) for r in ranks}
+                self.assertEqual(len(held), 1, f"ranks diverged at step {step}")
+            elif action < 0.45:
+                ends = [2] if rng.random() < 0.3 else []
+                got = [
+                    r.reserve(scope, tokens, with_window=True, window_ends=ends)
+                    for r in ranks
+                ]
                 shapes = {
                     (
                         None
@@ -629,6 +674,8 @@ class TestRanksHoldTheSameIndex(unittest.TestCase):
         self.assertEqual(len({tuple(sorted(r.counters().items())) for r in ranks}), 1)
         self.assertGreater(ranks[0].stats["evicted_pages"], 0)
         self.assertGreater(ranks[0].stats["landed"], 0)
+        self.assertGreater(ranks[0].stats["handed_back"], 0)
+        self.assertEqual(ranks[0].stats["superseded_windows"] > 0, stride > 0)
 
 
 if __name__ == "__main__":
