@@ -2,6 +2,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
+import math
 from dataclasses import replace
 
 import pytest
@@ -450,3 +451,27 @@ def test_every_stage_cuts_the_same_muse_pp_chunks():
         for held in (0, 900, 3000):
             args = (prefix, 50_000, held, held * 1e5, float(held**2))
             assert first.chunk(*args) == second.chunk(*args)
+
+
+def test_prefill_ms_prices_a_whole_prompt_on_a_fitted_model():
+    """The estimate the offload's recall compares a pull against
+    (stage_prefill_ops.StageRecallOps.too_slow): every token is counted once,
+    deep prefixes and odd lengths included, with and without a fixed target."""
+    stages = [_stage(1.0), _stage(0.9)]
+    for model in (
+        _model(),
+        StepCostModel.fit(stages, None, 1024, target_ms=182.0),
+        StepCostModel.fit(stages, 0.1, 1024),
+    ):
+        top = model.buckets[-1]
+        for prefix in (0, 4096, 130304, 600000):
+            last = 0.0
+            for tokens in (1, 255, 1024, top, top + 1, 5 * top + 300, 130304):
+                ms = model.prefill_ms(prefix, tokens, 8)
+                assert math.isfinite(ms) and ms > 0
+                # More tokens behind the same prefix never cost less.
+                assert ms >= last
+                last = ms
+        # Nothing to compute costs nothing; one stage passes a chunk once.
+        assert model.prefill_ms(4096, 0, 8) == 0
+        assert model.prefill_ms(0, top, 1) < model.prefill_ms(0, top, 8)

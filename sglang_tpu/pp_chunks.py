@@ -307,18 +307,20 @@ class StepCostModel:
     def prefill_ms(self, prefix: int, tokens: int, stages: int) -> float:
         """Time to compute ``tokens`` behind ``prefix`` in a pipeline of
         ``stages`` that runs nothing else: the chunks this model cuts enter one
-        after the other, and the last one passes every stage."""
-        total = last = 0.0
+        after the other, every chunk takes the same time on every stage, and
+        so the slowest one sets the pace of the stages behind the first."""
+        total = slowest = 0.0
         done = 0
         while done < tokens:
             chunk = self.chunk(prefix + done, tokens - done, 0, 0.0, 0.0)
             if chunk <= 0:
                 chunk = min(tokens - done, self.buckets[0])
             bucket = next(b for b in self.buckets if b >= chunk)
-            last = self.step_ms(bucket, chunk * (prefix + done), chunk * chunk)
-            total += last
+            step = self.step_ms(bucket, chunk * (prefix + done), chunk * chunk)
+            slowest = max(slowest, step)
+            total += step
             done += chunk
-        return total + (stages - 1) * last
+        return total + (stages - 1) * slowest
 
     def describe(self) -> str:
         ladder = ", ".join(f"{b}: {self.linear_ms[b]:.1f}" for b in self.buckets)
