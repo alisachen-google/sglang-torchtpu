@@ -123,6 +123,22 @@ class TestPipelineParallelValidation(CustomTestCase):
         )
         self.assertTrue(args.enable_torch_compile)
 
+    def test_the_muse_agentx_pp_prefill_recipe_passes_the_pipeline_checks(self):
+        """MUSE_PD_PREFILL=pp must not fail the launch checks on a pod."""
+        from benchmark.tpu.recipe.configs.muse_spark import agentic
+
+        recipe = {"MUSE_PD_PREFILL_TP8": "1", "MUSE_PD_PREFILL": "pp"}
+        with patch.dict("os.environ", recipe):
+            config = agentic.get_config(24, mode="prefill")
+        args = _args(min_free_slots_delay=None, **config["server_args"])
+        with patch.dict(
+            "os.environ",
+            {k: v for k, v in config["runtime_env"].items() if v is not None},
+        ):
+            check_pipeline_parallel_compat(core_check_pipeline_parallel_compat, args)
+            _apply(args)
+        self.assertEqual(resolution_result(args, "pp_async_batch_depth"), 1)
+
     def test_pipeline_runs_at_async_batch_depth_one(self):
         """The ICI hand-off needs the last stage's outputs received before
         each forward; depth 0 exchanges them after the forward and deadlocks."""

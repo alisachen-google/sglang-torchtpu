@@ -288,6 +288,65 @@ class TestRuntimeEnvironment(unittest.TestCase):
         # 8-token verify keeps the unfused draft path until the kernels are validated there.
         self.assertNotIn("SGLANG_TPU_DFLASH_DRAFT_MEGAKERNEL", wide["runtime_env"])
 
+    def test_agentx_pp_prefill_pd_modes(self):
+        """MUSE_PD_PREFILL=pp: a PP8 prefill feeds the TP8 megakernel decode."""
+        import contextlib
+        import io
+        import os
+        from unittest import mock
+
+        from benchmark.tpu.recipe.configs.muse_spark import agentic
+
+        offload = "SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM"
+        pp = {"MUSE_PD_PREFILL_TP8": "1", "MUSE_PD_PREFILL": "pp"}
+        with mock.patch.dict(os.environ, pp):
+            prefill, decode = (
+                agentic.get_config(24, mode=m) for m in ("prefill", "decode")
+            )
+        for config in (prefill, decode):
+            args, env = config["server_args"], config["runtime_env"]
+            self.assertEqual(env["SGLANG_RAIDEN_PIPELINE_TRANSFER"], "1")
+            self.assertEqual(env[offload], "0")
+            self.assertEqual(env["SGLANG_TPU_USE_SEQ_ALONG_LANE_KV"], "1")
+            self.assertEqual(args["kv_cache_dtype"], "fp8_e4m3")
+            self.assertEqual(args["speculative_draft_kv_cache_dtype"], "bfloat16")
+            self.assertEqual(args["page_size"], 256)
+            self.assertTrue(args["enable_hierarchical_cache"])
+        args, env = prefill["server_args"], prefill["runtime_env"]
+        self.assertEqual((args["tp_size"], args["ep_size"], args["pp_size"]), (1, 1, 8))
+        self.assertEqual(args["moe_runner_backend"], "auto")
+        self.assertEqual(args["attention_backend"], "pallas_tpu_rpa_batched")
+        self.assertTrue(args["disable_overlap_schedule"])
+        self.assertEqual(args["chunked_prefill_size"], 8192)
+        self.assertEqual(args["hicache_write_policy"], "write_through")
+        self.assertEqual(args["tpu_compile_tokens"], [1024, 2048, 4096, 8192])
+        self.assertEqual(env["SGLANG_TPU_MUSE_PP_PREFILL"], "1")
+        self.assertEqual(env["SGLANG_TPU_MUSE_MEGAKERNEL"], "0")
+        partition = [int(n) for n in env["SGLANG_PP_LAYER_PARTITION"].split(",")]
+        self.assertEqual((len(partition), sum(partition)), (8, 62))
+        self.assertFalse([k for k in env if k.startswith("SGLANG_TPU_MUSE_MK_")])
+        gather = [f for f in env["LIBTPU_INIT_ARGS"].split() if "offload_gather" in f]
+        self.assertEqual(gather, ["--xla_tpu_offload_gather_to_sparsecore=true"])
+        # The decode is the TP8 profile, on the unfused draft path (bf16 draft KV).
+        self.assertEqual(decode["server_args"]["tp_size"], 8)
+        self.assertNotIn("pp_size", decode["server_args"])
+        self.assertEqual(decode["runtime_env"]["SGLANG_TPU_MUSE_MEGAKERNEL"], "1")
+        self.assertEqual(decode["runtime_env"]["SGLANG_TPU_MUSE_MK_QBLOCK"], "256")
+        self.assertNotIn("SGLANG_TPU_MUSE_PP_PREFILL", decode["runtime_env"])
+        self.assertNotIn("SGLANG_TPU_DFLASH_DRAFT_MEGAKERNEL", decode["runtime_env"])
+        # Overrides written for the TP8 prefill fail at once, not after the model load.
+        for mode, bad in (
+            ("prefill", {"MUSE_PD_ARGS_JSON": '{"ep_size": 8}'}),
+            ("prefill", {offload: "1"}),
+            ("decode", {"MUSE_PD_ENV_JSON": '{"%s": "1"}' % offload}),
+        ):
+            with self.subTest(mode=mode, bad=bad), mock.patch.dict(os.environ, {**pp, **bad}):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(ValueError):
+                        agentic.main([mode, "24", "--dry-run"])
+        with mock.patch.dict(os.environ, pp), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(agentic.main(["prefill", "24", "--dry-run"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

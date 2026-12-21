@@ -244,9 +244,21 @@ _ROLES: dict[str, dict[str, dict]] = {
 # stays `muse_spark_agentx_launcher.sh <prefill|decode> <concurrency>`:
 #   MUSE_PD_PROFILE="running:verify:interval"  both engines' profile (default 16:4:64)
 #   MUSE_PD_PREFILL=spep|sptp                  the prefill program (default spep)
+#   MUSE_PD_PREFILL=pp                         a PP8 prefill instead (one TensorCore per stage,
+#                                              each stage one JAX program); set it on both roles
 #   MUSE_PD_ARGS_JSON / MUSE_PD_ENV_JSON       JSON merged over the rendered config by
 #                                              main(); null drops a key
 _PD_MK_PREFILL_PROGRAMS = ("spep", "sptp")
+_PD_PP_PREFILL = "pp"
+# PP8 prefill: the step target its chunks are cut to (SGLANG_TPU_PP_CHUNK_TARGET_MS). The
+# stages hand off together, so the slowest chunk in the pipeline paces all eight; 182 ms is
+# 8,192 rows behind about 64K tokens on the stage program (0.0113 ms a row plus 1.7e-7 ms a
+# row and context token, measured), and a chunk deeper in a prompt shrinks to it.
+_PP_CHUNK_TARGET_MS = "182"
+# Draft KV crosses from 8 heads on one TensorCore to one head per decode rank; fp8 token-major
+# pages pack two heads into each word, which the transfer cannot split.
+_PP_DRAFT_KV_DTYPE = "bfloat16"
+_OFFLOAD_ENV = "SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM"
 # The P/D decode drafts with the fused DFlash2 step kernels: the draft step, its fp8 head
 # with exact top-k, and the draft KV write each run as one program. Verify widths the
 # kernels were validated at on the P/D decode (128K and 256K accuracy rounds and AgentX
@@ -266,8 +278,9 @@ def _megakernel_pd_config(mode: str) -> dict:
     if verify not in GOLDEN_AL:
         raise ValueError(f"no golden acceptance length for {verify}-token verify")
     program = os.environ.get("MUSE_PD_PREFILL") or "spep"
-    if program not in _PD_MK_PREFILL_PROGRAMS:
-        raise ValueError(f"MUSE_PD_PREFILL {program!r} is not one of {_PD_MK_PREFILL_PROGRAMS}")
+    programs = (*_PD_MK_PREFILL_PROGRAMS, _PD_PP_PREFILL)
+    if program not in programs:
+        raise ValueError(f"MUSE_PD_PREFILL {program!r} is not one of {programs}")
     # The c16 patch carries the fp8 SEQ_ALONG_LANE pool both megakernel programs need.
     config = _apply(_PATCHES_BY_CONCURRENCY[16])
     args, env = config["server_args"], config["runtime_env"]
@@ -319,10 +332,81 @@ def _megakernel_pd_config(mode: str) -> dict:
         args.update(deepcopy(_ROLES["decode"]["server_args"]))
         # HiCache needs the radix tree, which a decode only keeps when asked.
         args["disaggregation_decode_enable_radix_cache"] = True
-        if verify in _PD_DRAFT_KERNEL_VERIFY_WIDTHS:
+        # The kernels are validated on an fp8 draft pool only.
+        if verify in _PD_DRAFT_KERNEL_VERIFY_WIDTHS and program != _PD_PP_PREFILL:
             env.update(_PD_DRAFT_KERNEL_ENV)
+    if program == _PD_PP_PREFILL:
+        _apply_pp_prefill(config, mode)
     config["group"] = {"hosts": 1}
     return config
+
+
+def _apply_pp_prefill(config: dict, mode: str) -> None:
+    """The PP8 prefill's side of either engine, over the TP8 profile."""
+    args, env = config["server_args"], config["runtime_env"]
+    args["speculative_draft_kv_cache_dtype"] = _PP_DRAFT_KV_DTYPE
+    env["SGLANG_RAIDEN_PIPELINE_TRANSFER"] = "1"
+    # The offload refuses pipeline parallelism.
+    env[_OFFLOAD_ENV] = "0"
+    if mode != "prefill":
+        return
+    for key in list(env):
+        if key.startswith(("SGLANG_TPU_MUSE_MK_", "SGLANG_TPU_MK_")):
+            del env[key]
+    env.pop("SGLANG_TPU_MUSE_MOE_MODE", None)
+    args.update(
+        tp_size=1,
+        ep_size=1,
+        pp_size=8,
+        # Fused-RS needs expert TP > 1.
+        moe_runner_backend="auto",
+        disable_overlap_schedule=True,
+        # Stages receive every step, or they fall out of step.
+        scheduler_recv_interval=1,
+        mem_fraction_static=0.9,
+        # A stage tiles rows by 1,024.
+        tpu_compile_tokens=[1024, 2048, 4096, 8192],
+        # Requests in the pipeline: eight chunks in flight and one to enter, about two short
+        # turns a chunk. A step still holds at most 16.
+        max_running_requests=32,
+        # The write policy served under pipeline parallelism (the PP8 + HiCache nightly);
+        # write_back's copy-ahead window does not run there, so it would stall on evictions.
+        hicache_write_policy="write_through",
+        pp_max_micro_batch_size=16,
+        torch_compile_max_bs=16,
+        tpu_compile_bs=[*range(1, 13), 16],
+    )
+    flags = [
+        flag
+        for flag in env["LIBTPU_INIT_ARGS"].split()
+        if not flag.startswith("--xla_tpu_offload_gather_to_sparsecore=")
+    ]
+    env.update(
+        SGLANG_TPU_MUSE_MEGAKERNEL="0",
+        SGLANG_TPU_MUSE_PP_PREFILL="1",
+        SGLANG_PP_LAYER_PARTITION="7,8,8,8,8,8,8,7",
+        SGLANG_TPU_PP_CHUNK_TARGET_MS=_PP_CHUNK_TARGET_MS,
+        # The expert-sorted gather hides under the first expert dot on SparseCore.
+        LIBTPU_INIT_ARGS=" ".join(
+            [*flags, "--xla_tpu_offload_gather_to_sparsecore=true"]
+        ),
+    )
+
+
+def _check_pp_prefill(config: dict, mode: str) -> None:
+    """Fail before the model load on overrides (MUSE_PD_*_JSON) written for a TP8 prefill."""
+    args, env = config["server_args"], config["runtime_env"]
+    if env.get(_OFFLOAD_ENV) == "1" or os.environ.get(_OFFLOAD_ENV) == "1":
+        raise ValueError(
+            f"{_OFFLOAD_ENV}=1 does not run with MUSE_PD_PREFILL=pp: pipeline "
+            "parallelism is refused by the offload"
+        )
+    if mode == "prefill":
+        shape = tuple(args.get(k) for k in ("tp_size", "ep_size", "pp_size"))
+        if shape != (1, 1, 8):
+            raise ValueError(
+                f"MUSE_PD_PREFILL=pp needs tp, ep, pp = 1, 1, 8, got {shape}"
+            )
 
 
 def get_config(concurrency: int, mode: str = "mixed", mk_prefill: bool = False) -> dict:
@@ -405,6 +489,12 @@ def main(argv: list[str] | None = None) -> int:
                 config[section].pop(key, None)
             else:
                 config[section][key] = value
+    if (
+        args.mode != "mixed"
+        and os.environ.get("MUSE_PD_PREFILL_TP8") == "1"
+        and os.environ.get("MUSE_PD_PREFILL") == _PD_PP_PREFILL
+    ):
+        _check_pp_prefill(config, args.mode)
     print(json.dumps(config, indent=1))
     if args.dry_run:
         return 0

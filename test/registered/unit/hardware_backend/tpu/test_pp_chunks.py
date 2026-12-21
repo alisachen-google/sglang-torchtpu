@@ -405,3 +405,48 @@ def test_dynamic_chunks_use_resolved_defaults_and_exclude_decode(monkeypatch):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def _muse_pp_model() -> StepCostModel:
+    """The Muse PP8 stage, fitted from the points profile_cost_model times
+    (0.01132 ms a row plus 1.698e-7 ms a row and context token, measured at
+    8,192 rows behind 0 and 150K tokens), with the recipe's 182 ms target."""
+    row, pair = 0.01132, 1.698e-7
+    buckets = [*chunk_buckets(8192, 1024), 8192]
+    stage = [
+        (t, p, row * t + pair * (t * p + t * t / 2))
+        for t, p in profile_points(buckets, 8192, 1048576)
+    ]
+    return StepCostModel.fit([stage] * 8, slack=None, granularity=1024, target_ms=182.0)
+
+
+def test_muse_pp_chunks_cost_about_the_same_at_any_depth():
+    model = _muse_pp_model()
+
+    def cost(prefix: int) -> tuple[int, float]:
+        chunk = model.chunk(prefix, 1 << 20, 0, 0.0, 0.0)
+        bucket = min(b for b in model.buckets if b >= chunk)
+        return chunk, model.step_ms(bucket, chunk * prefix, chunk**2)
+
+    # A full step up to about 60K of context, then shorter ones.
+    assert cost(0)[0] == cost(56 * 1024)[0] == 8192
+    sizes = [cost(k * 1024)[0] for k in (64, 100, 150, 200, 300, 400)]
+    assert sizes == sorted(sizes, reverse=True)
+    assert all(size % 1024 == 0 for size in sizes)
+    assert sizes[2] == 4096 and sizes[-1] == 2048
+    # What the eight stages wait for: no step passes the target up to 400K, where a
+    # full-size one took 640 ms; without the balance the spread is 6.9x.
+    times = [cost(k * 1024)[1] for k in range(32, 401, 16)]
+    assert max(times) <= 182.0 + 1e-6
+    assert max(times) / min(times) < 1.6
+    assert model.step_ms(8192, 8192 * 400e3, 8192**2) > 3 * 182.0
+
+
+def test_every_stage_cuts_the_same_muse_pp_chunks():
+    # Each stage sizes its own chunks from the gathered samples: equal models, equal cuts.
+    first, second = _muse_pp_model(), _muse_pp_model()
+    assert first == second
+    for prefix in range(0, 700_000, 37_777):
+        for held in (0, 900, 3000):
+            args = (prefix, 50_000, held, held * 1e5, float(held**2))
+            assert first.chunk(*args) == second.chunk(*args)
