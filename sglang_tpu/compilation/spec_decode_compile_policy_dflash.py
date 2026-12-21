@@ -197,6 +197,21 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
                 "[spec compile policy] DFLASH draft: %d linears as fp8 weight-only.",
                 num_fp8,
             )
+        elif (
+            tpu_envs.SGLANG_TPU_DFLASH_DRAFT_MEGAKERNEL.get()
+            or tpu_envs.SGLANG_TPU_DFLASH_FUSED_KV_WRITER.get()
+        ):
+            # The fused draft kernels stream K-major weights. A draft served at the
+            # precision it ships in gets bf16 copies in that layout; its forward
+            # keeps the weights it has.
+            from sglang_tpu.kmajor_bf16_linear import install_kmajor_bf16_linears
+
+            num_bf16 = install_kmajor_bf16_linears(model, ("kernel_projection",))
+            logger.info(
+                "[spec compile policy] DFLASH draft: %d linears with a K-major bf16 "
+                "copy for the fused draft kernels.",
+                num_bf16,
+            )
         from sglang.srt.runtime_context import get_parallel
         from sglang_tpu.twoshot_all_reduce import install_twoshot_all_reduce
 

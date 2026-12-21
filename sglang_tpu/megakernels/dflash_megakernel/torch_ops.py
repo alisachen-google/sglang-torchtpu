@@ -3,9 +3,11 @@
 
 Each op hands torch tensors to one jitted ``shard_map`` program over the TP mesh,
 the way ``muse_megakernel/ops.py`` binds the target megakernel, and is meant to be
-called inside a compiled step program. The fp8 projections are the draft's own
-``fp8_w8k`` buffers; only the norms, conv bases and scales are packed, once, by
-``DFlashMegakernel.from_model``.
+called inside a compiled step program. The projections are the draft's own K-major
+buffers: ``fp8_w8k`` of fp8 weight-only linears, or the bf16 copies of a draft served
+as it ships (``kmajor_bf16_linear.py``); the kernels take either. Only the norms,
+conv bases and scales are packed, once, by ``DFlashMegakernel.from_model``. The
+candidate head is the target's lm_head, fp8 weight-only as the target runs it.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.models.dflash import DFlash2DraftModel, DFlashAttention
 from sglang_tpu.dflash_draft_kv_write import get_contiguous_slot_spans
+from sglang_tpu.kmajor_bf16_linear import kernel_scale, kernel_weight
 from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool, TpuSeqAlongLaneKVPool
 from sglang_tpu.megakernels.dflash_megakernel.config import (
     DFLASH_SMALL,
@@ -94,8 +97,18 @@ class DraftGeometry(msgspec.Struct, frozen=True):
     block_size: int = 4
 
 
+def _dtype_name(dtype: torch.dtype) -> str:
+    """A torch KV or weight dtype as the kernel configs name it."""
+    return "fp8_e4m3" if dtype == torch.float8_e4m3fn else "bfloat16"
+
+
 def draft_config(
-    *, n_req: int, tp: int, kv_dtype: torch.dtype, block_size: int = 4
+    *,
+    n_req: int,
+    tp: int,
+    kv_dtype: torch.dtype,
+    block_size: int = 4,
+    weight_dtype: torch.dtype = torch.float8_e4m3fn,
 ) -> DFlashMKConfig:
     """The megakernel variant of a batch bucket; raises past the largest built one."""
     max_reqs = max_draft_requests(block_size)
@@ -108,7 +121,8 @@ def draft_config(
         b=n_req,
         block_size=block_size,
         tp=tp,
-        kv_dtype="fp8_e4m3" if kv_dtype == torch.float8_e4m3fn else "bfloat16",
+        kv_dtype=_dtype_name(kv_dtype),
+        weight_dtype=_dtype_name(weight_dtype),
     )
 
 
@@ -197,8 +211,8 @@ class DFlashMegakernel(torch.nn.Module):
     ) -> DFlashMegakernel:
         """Validate the draft against the kernels and pack its small weights.
 
-        Runs once, after the fp8 linears are installed and the target head is
-        attached. host_len_slack is how far the device length may lead the host
+        Runs once, after the draft's K-major weights are installed (fp8 weight-only
+        linears or bf16 copies) and the target head is attached. host_len_slack is how far the device length may lead the host
         length the window plan is built from.
         """
         geometry = check_draft_model(
@@ -209,6 +223,7 @@ class DFlashMegakernel(torch.nn.Module):
             tp=geometry.tp,
             kv_dtype=kv_pool.store_dtype,
             block_size=geometry.block_size,
+            weight_dtype=_kernel_weight(draft_model.fc, "fc").dtype,
         )
         smalls, final_norm = pack_draft_smalls(draft_model, cfg)
         _register_ops()
@@ -218,7 +233,8 @@ class DFlashMegakernel(torch.nn.Module):
 def pack_draft_smalls(
     draft_model: DFlash2DraftModel, cfg: DFlashMKConfig
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Norm weights, conv base kernels and fp8 scales in the megakernel's slab layout.
+    """Norm weights, conv base kernels and column scales (ones for bf16 weights) in the
+    megakernel's slab layout.
 
     Returns (smalls [layers, DFLASH_SMALL_ROWS, hidden] f32, final_norm [8, hidden]
     f32) on the model's device. Built on the host and uploaded: a tensor built in
@@ -251,7 +267,7 @@ def pack_draft_smalls(
                         conv.base_kernel[side, tap],
                     )
         for name in LAYER_WEIGHT_NAMES:
-            put(layer_idx, f"{name}_s", linears[name].fp8_scale)
+            put(layer_idx, f"{name}_s", kernel_scale(linears[name]))
     final_norm = torch.zeros((8, hidden), dtype=torch.float32)
     final_norm[0] = draft_model.norm.weight.detach().to(torch.float32).cpu()
     device = draft_model.norm.weight.device
@@ -259,8 +275,8 @@ def pack_draft_smalls(
 
 
 def _layer_linears(layer: torch.nn.Module) -> dict[str, torch.nn.Module]:
-    """A draft layer's fp8 projections by LAYER_WEIGHT_NAMES: the modules that hold
-    fp8_w8k and fp8_scale."""
+    """A draft layer's projections by LAYER_WEIGHT_NAMES: the modules that hold the
+    K-major weight and its scale."""
     return {
         "aconv": layer.attention_conv.kernel_projection,
         "mconv": layer.mlp_conv.kernel_projection,
@@ -278,10 +294,10 @@ def _reducing_linear(module: torch.nn.Module) -> torch.nn.Module:
 
 
 def _layer_weights(draft_model: DFlash2DraftModel) -> list[torch.Tensor]:
-    """The per-layer fp8 projections, grouped by LAYER_WEIGHT_NAMES then by layer."""
+    """The per-layer K-major projections, grouped by LAYER_WEIGHT_NAMES then by layer."""
     linears = [_layer_linears(layer) for layer in draft_model.layers]
     return [
-        layer_linears[name].fp8_w8k
+        kernel_weight(layer_linears[name])
         for name in LAYER_WEIGHT_NAMES
         for layer_linears in linears
     ]
@@ -426,11 +442,11 @@ def write_draft_kv(
         span_lens,
         cos,
         sin,
-        draft_model.fc.fp8_w8k,
-        draft_model.fc.fp8_scale,
+        kernel_weight(draft_model.fc),
+        kernel_scale(draft_model.fc),
         draft_model.hidden_norm.weight,
-        [attn.qkv_proj.fp8_w8k for attn in attns],
-        [attn.qkv_proj.fp8_scale for attn in attns],
+        [kernel_weight(attn.qkv_proj) for attn in attns],
+        [kernel_scale(attn.qkv_proj) for attn in attns],
         [attn.k_norm.weight for attn in attns],
         kv_pool.kv_buffer,
         max_span_len,
@@ -474,8 +490,13 @@ def check_draft_model(
     # One request's config carries every per-rank width.
     block_size = int(draft_model.block_size)
     max_draft_requests(block_size)
+    weight_dtype = _kernel_weight(fc, "fc").dtype
     cfg = draft_config(
-        n_req=1, tp=tp, kv_dtype=kv_pool.store_dtype, block_size=block_size
+        n_req=1,
+        tp=tp,
+        kv_dtype=kv_pool.store_dtype,
+        block_size=block_size,
+        weight_dtype=weight_dtype,
     )
     if kv_pool.kv_pack_heads > 1:
         raise NotImplementedError(
@@ -526,8 +547,8 @@ def check_draft_model(
             (cfg.hidden, cfg.v_pad),
         ),
         "lm_head vocab rows": (int(lm_head.num_embeddings_per_partition), cfg.v_local),
-        "fc fp8 shape": (
-            tuple(_fp8_weight(fc, "fc").shape),
+        "fc K-major shape": (
+            tuple(_kernel_weight(fc, "fc").shape),
             (fc.input_size_per_partition, cfg.hidden),
         ),
         # [pages, tokens per page, packed KV heads, K/V lanes per head, head_dim].
@@ -537,7 +558,7 @@ def check_draft_model(
         ),
     }
     for layer_idx, layer in enumerate(draft_model.layers):
-        _check_layer(layer, layer_idx, cfg)
+        _check_layer(layer, layer_idx, cfg, weight_dtype)
     mismatched = {
         name: pair for name, pair in expected.items() if _differs(pair[0], pair[1])
     }
@@ -584,13 +605,29 @@ def _fp8_weight(layer: torch.nn.Module, name: str) -> torch.Tensor:
     weight = layer._buffers.get("fp8_w8k")
     if weight is None or weight.dtype != torch.float8_e4m3fn:
         raise NotImplementedError(
-            f"the DFlash draft megakernel needs fp8 weight-only draft linears "
-            f"(SGLANG_TPU_DFLASH_FP8_DRAFT) and an fp8 lm_head; {name} has none"
+            f"the DFlash draft megakernel reads an fp8 weight-only {name}; it has none"
         )
     return weight
 
 
-def _check_layer(layer: torch.nn.Module, layer_idx: int, cfg: DFlashMKConfig) -> None:
+def _kernel_weight(layer: torch.nn.Module, name: str) -> torch.Tensor:
+    """The K-major weight of a draft projection: fp8 weight-only or bf16."""
+    weight = kernel_weight(layer)
+    if weight is None or weight.dtype not in (torch.float8_e4m3fn, torch.bfloat16):
+        raise NotImplementedError(
+            "the DFlash draft megakernel needs the draft's linears K-major: fp8 "
+            "weight-only (SGLANG_TPU_DFLASH_FP8_DRAFT) or the bf16 copies the DFLASH "
+            f"compile policy installs; {name} has neither"
+        )
+    return weight
+
+
+def _check_layer(
+    layer: torch.nn.Module,
+    layer_idx: int,
+    cfg: DFlashMKConfig,
+    weight_dtype: torch.dtype,
+) -> None:
     attn = layer.self_attn
     rotary = attn.rotary_emb
     if (
@@ -621,11 +658,12 @@ def _check_layer(layer: torch.nn.Module, layer_idx: int, cfg: DFlashMKConfig) ->
         "down": (cfg.inter_local, cfg.hidden),
     }
     for name, shape in shapes.items():
-        got = tuple(_fp8_weight(linears[name], f"layers.{layer_idx} {name}").shape)
-        if got != shape:
+        weight = _kernel_weight(linears[name], f"layers.{layer_idx} {name}")
+        got = tuple(weight.shape)
+        if got != shape or weight.dtype != weight_dtype:
             raise NotImplementedError(
-                f"draft layer {layer_idx} {name}: fp8 weight {got}, the megakernel "
-                f"reads {shape}"
+                f"draft layer {layer_idx} {name}: K-major weight {got} "
+                f"{weight.dtype}, the megakernel reads {shape} {weight_dtype}"
             )
     for conv in (layer.attention_conv, layer.mlp_conv):
         if (
@@ -756,6 +794,8 @@ def _draft_callable(cfg: DFlashMKConfig):
         tag=(
             f"dflash_draft_block_b{cfg.n_req}_bs{cfg.block_size}_r{cfg.rows}_tp{cfg.tp}"
             f"_{cfg.kv_dtype}_cs{int(cfg.conv_slice)}"
+            # The fp8 program keeps its name, so its compile archives still hit.
+            + ("" if cfg.weight_dtype == "fp8_e4m3" else f"_w{cfg.weight_dtype}")
         ),
         key_meta={
             "n_req": cfg.n_req,
@@ -764,6 +804,11 @@ def _draft_callable(cfg: DFlashMKConfig):
             "tp": cfg.tp,
             "kv_dtype": cfg.kv_dtype,
             "conv_slice": cfg.conv_slice,
+            **(
+                {}
+                if cfg.weight_dtype == "fp8_e4m3"
+                else {"weight_dtype": cfg.weight_dtype}
+            ),
         },
     )
 
@@ -779,6 +824,7 @@ def _writer_callable(
     head_dim: int,
     rms_eps: float,
     tp: int,
+    weight_dtype: str = "fp8_e4m3",
 ):
     """The fused KV writer for one row count; the pools are donated and aliased."""
 
@@ -831,6 +877,7 @@ def _writer_callable(
         tag=(
             f"dflash_kv_writer_r{rows}_l{num_layers}_s{max_span_len}"
             f"_q{q_size}_kv{kv_size}_hd{head_dim}_eps{eps_tag}_tp{tp}"
+            + ("" if weight_dtype == "fp8_e4m3" else f"_w{weight_dtype}")
         ),
         key_meta={
             "rows": rows,
@@ -841,6 +888,7 @@ def _writer_callable(
             "head_dim": head_dim,
             "rms_eps": repr(rms_eps),
             "tp": tp,
+            **({} if weight_dtype == "fp8_e4m3" else {"weight_dtype": weight_dtype}),
         },
     )
 
@@ -875,7 +923,11 @@ def _register_ops() -> None:
         from sglang_tpu.pallas_export import tpu_info_for_cpu_export
 
         cfg = draft_config(
-            n_req=n_req, tp=tp, kv_dtype=kv[0].dtype, block_size=block_size
+            n_req=n_req,
+            tp=tp,
+            kv_dtype=kv[0].dtype,
+            block_size=block_size,
+            weight_dtype=layer_weights[0].dtype,
         )
         callable_ = _draft_callable(cfg)
         with tpu_info_for_cpu_export():
@@ -912,7 +964,11 @@ def _register_ops() -> None:
         block_size=4,
     ):
         cfg = draft_config(
-            n_req=n_req, tp=tp, kv_dtype=kv[0].dtype, block_size=block_size
+            n_req=n_req,
+            tp=tp,
+            kv_dtype=kv[0].dtype,
+            block_size=block_size,
+            weight_dtype=layer_weights[0].dtype,
         )
         rows = cfg.draft_rows
         return (
@@ -956,6 +1012,7 @@ def _register_ops() -> None:
             head_dim=head_dim,
             rms_eps=rms_eps,
             tp=tp,
+            weight_dtype=_dtype_name(fc_w.dtype),
         )
         with tpu_info_for_cpu_export():
             outs = callable_(

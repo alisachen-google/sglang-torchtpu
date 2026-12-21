@@ -28,6 +28,11 @@ DFLASH_RING_SLOT_K_U32 = 2048
 DFLASH_RING_SLOT_N = 512
 DFLASH_RING_SLOT_BYTES = DFLASH_RING_SLOT_K_U32 * DFLASH_RING_SLOT_N * 4
 
+# A bf16 weight tile is twice the bytes of an fp8 one. The ring keeps the 4.0 MiB slot (the K3
+# head tail reads it as it is) and a bf16 tile takes two neighbouring slots: contraction rows
+# [0, 4096) in the first, the rest in the second. Slots a draft of each weight dtype uses.
+DFLASH_RING_SLOTS = {"fp8_e4m3": 6, "bfloat16": 8}
+
 # Row layout of the per-layer f32 smalls slab [n_layers, DFLASH_SMALL_ROWS, hidden].
 # 24 rows = 3 sublane tiles (8 rows/tile) -> 768 KiB/layer, 1.50 MiB double-buffered.
 DFLASH_SMALL: dict[str, int] = {
@@ -94,6 +99,9 @@ class DFlashMKConfig(msgspec.Struct, frozen=True):
       sliding_window: Sliding attention window length in tokens (2048).
       max_pages_per_req: Static page-table stride per request in pages (10).
       kv_dtype: Draft KV cache element type ("fp8_e4m3" or "bfloat16").
+      weight_dtype: Element type of the draft's projections as the kernel streams them
+        ("fp8_e4m3": weight-only fp8 with a scale per column; "bfloat16": the weights as
+        the checkpoint ships them, no scale).
       rms_eps: RMSNorm epsilon (1e-5 for Muse Spark DFlash2).
       output_multiplier: Post-topk unary logit multiplier (0.1767766952966369).
       final_logit_softcapping: Post-topk tanh softcap (20.0), or None to disable.
@@ -131,6 +139,7 @@ class DFlashMKConfig(msgspec.Struct, frozen=True):
     sliding_window: int = 2048
     max_pages_per_req: int = 10
     kv_dtype: str = "fp8_e4m3"
+    weight_dtype: str = "fp8_e4m3"
     rms_eps: float = 1e-5
     output_multiplier: float = MUSE_DFLASH_OUTPUT_MULTIPLIER
     final_logit_softcapping: float | None = MUSE_DFLASH_FINAL_LOGIT_SOFTCAPPING
@@ -189,6 +198,21 @@ class DFlashMKConfig(msgspec.Struct, frozen=True):
         return self.conv_proj_out // self.tp if self.conv_slice else self.conv_proj_out
 
     @property
+    def weight_k_per_word(self) -> int:
+        """Contraction rows of a weight tile packed in one u32 word of the ring."""
+        return 4 if self.weight_dtype == "fp8_e4m3" else 2
+
+    @property
+    def slots_per_tile(self) -> int:
+        """Ring slots one weight tile takes."""
+        return 1 if self.weight_dtype == "fp8_e4m3" else 2
+
+    @property
+    def tile_slots(self) -> int:
+        """Weight tiles the ring holds at once."""
+        return self.ring_slots // self.slots_per_tile
+
+    @property
     def kv_packing(self) -> int:
         return 4 if self.kv_dtype == "fp8_e4m3" else 2
 
@@ -216,6 +240,7 @@ class DFlashMKConfig(msgspec.Struct, frozen=True):
         tp: int = 8,
         emb_is_partial: bool = True,
         kv_dtype: str = "fp8_e4m3",
+        weight_dtype: str = "fp8_e4m3",
         ring_slots: int | None = None,
         stream_depth: int | None = None,
         head_num_prefetch: int = 4,
@@ -229,6 +254,7 @@ class DFlashMKConfig(msgspec.Struct, frozen=True):
           tp: Tensor-parallel world size (default 8).
           emb_is_partial: Whether input embeddings require an initial all-reduce.
           kv_dtype: Draft KV cache dtype ("fp8_e4m3" or "bfloat16").
+          weight_dtype: Dtype of the streamed projections ("fp8_e4m3" or "bfloat16").
           ring_slots: Optional override for 4 MiB weight-ring slot count.
           stream_depth: Optional override for weight-ring prefetch depth.
           head_num_prefetch: Parallel DMAs for the K3 lm_head tail.
@@ -240,9 +266,12 @@ class DFlashMKConfig(msgspec.Struct, frozen=True):
         # Calibrated from Stage 0 arm 104 (4 parallel DMAs = 3.18 TB/s, eta=0.86) and
         # arm 110 (RS+AG beats gather_few 1.65x even at R=4..8). 6 ring slots = 24 MiB,
         # leaving >24 MiB compiler headroom on 64 MiB TPUv7x VMEM for 0 spills.
-        default_slots = 6
-        slots = default_slots if ring_slots is None else ring_slots
-        depth = min(slots - 1, 4) if stream_depth is None else stream_depth
+        # A bf16 draft: 8 slots = 32 MiB hold 4 tiles, 3 of them prefetched ahead.
+        if weight_dtype not in DFLASH_RING_SLOTS:
+            raise ValueError(f"Unsupported weight_dtype={weight_dtype!r}")
+        slots = DFLASH_RING_SLOTS[weight_dtype] if ring_slots is None else ring_slots
+        per_tile = 1 if weight_dtype == "fp8_e4m3" else 2
+        depth = min(slots // per_tile - 1, 4) if stream_depth is None else stream_depth
         return cls(
             tp=tp,
             block_size=block_size,
@@ -252,6 +281,7 @@ class DFlashMKConfig(msgspec.Struct, frozen=True):
             conv_slice=conv_slice,
             emb_is_partial=emb_is_partial,
             kv_dtype=kv_dtype,
+            weight_dtype=weight_dtype,
             ring_slots=slots,
             stream_depth=depth,
             head_num_prefetch=head_num_prefetch,
@@ -314,10 +344,17 @@ class DFlashMKConfig(msgspec.Struct, frozen=True):
             )
         if self.kv_dtype not in ("fp8_e4m3", "bfloat16"):
             raise ValueError(f"Unsupported kv_dtype={self.kv_dtype!r}")
-        if self.stream_depth < 1 or self.stream_depth >= self.ring_slots:
+        if self.weight_dtype not in DFLASH_RING_SLOTS:
+            raise ValueError(f"Unsupported weight_dtype={self.weight_dtype!r}")
+        if self.ring_slots % self.slots_per_tile != 0:
             raise ValueError(
-                f"stream_depth={self.stream_depth} must be in [1, ring_slots - 1] "
-                f"(ring_slots={self.ring_slots})"
+                f"ring_slots={self.ring_slots} must hold whole {self.weight_dtype} tiles "
+                f"of {self.slots_per_tile} slots"
+            )
+        if self.stream_depth < 1 or self.stream_depth >= self.tile_slots:
+            raise ValueError(
+                f"stream_depth={self.stream_depth} must be in [1, tile slots - 1] "
+                f"(ring_slots={self.ring_slots}, {self.slots_per_tile} a tile)"
             )
         if self.v_pad % 512 != 0 or self.v_local > self.v_pad:
             raise ValueError(

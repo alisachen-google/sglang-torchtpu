@@ -95,7 +95,8 @@ def dflash_layer_tiles(cfg: DFlashMKConfig) -> tuple[DFlashTile, ...]:
     Returns:
       Tuple of DFlashTile descriptors for one draft layer (57 unsliced, 51 sliced).
     """
-    tk_max = DFLASH_RING_SLOT_K_U32 * 4  # 8192 fp8 elements
+    # Contraction rows one tile may hold: 8192 as fp8 in one slot, as bf16 in two.
+    tk_max = DFLASH_RING_SLOT_K_U32 * cfg.weight_k_per_word * cfg.slots_per_tile
     tn_max = DFLASH_RING_SLOT_N  # 512 fp8 elements
     h = cfg.hidden
     hl = cfg.hidden_local

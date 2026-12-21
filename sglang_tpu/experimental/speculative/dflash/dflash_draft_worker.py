@@ -408,9 +408,6 @@ def _step_kernel_flags(
         "the draft KV ring (SGLANG_TPU_DFLASH_DRAFT_KV_RING)": (
             tpu_envs.SGLANG_TPU_DFLASH_DRAFT_KV_RING.get()
         ),
-        "a draft without fp8 weight-only linears (SGLANG_TPU_DFLASH_FP8_DRAFT)": (
-            not tpu_envs.SGLANG_TPU_DFLASH_FP8_DRAFT.get()
-        ),
         "an MLA draft": draft_config.is_mla,
         "a draft other than DFlash2": not isinstance(draft_model, DFlash2DraftModel),
     }

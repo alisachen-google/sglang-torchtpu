@@ -195,7 +195,7 @@ def dflash_scratch_vmem_bytes(cfg: DFlashMKConfig) -> int:
 
 
 class _DFlashWeightStream:
-    """Global multi-layer HBM->VMEM fp8 weight prefetch ring.
+    """Global multi-layer HBM->VMEM weight prefetch ring (fp8 or bf16 tiles).
 
     Tiles across all 5 draft layers share one monotonic global index
     ``g = layer * T + t``, landing in slot ``g % ring_slots``. Refills cross
@@ -247,36 +247,54 @@ class _DFlashWeightStream:
             return pl.multiple_of(self.me * self.cfg.conv_proj_local + tile.n0, LANE)
         return tile.n0
 
-    def _copy(self, global_idx: int):
+    def _slot0(self, global_idx: int) -> int:
+        """First ring slot of a tile; a bf16 tile also has the next one."""
+        return (global_idx % self.cfg.tile_slots) * self.cfg.slots_per_tile
+
+    def _copies(self, global_idx: int) -> list:
+        """The tile's DMAs, one per ring slot it fills: an fp8 tile fits one slot, a
+        bf16 tile puts its contraction words past DFLASH_RING_SLOT_K_U32 in the next."""
         layer = global_idx // self.t_per_layer
         tile = self.tiles[global_idx % self.t_per_layer]
-        slot = global_idx % self.slots
-        k_words = tile.k_dim // 4
+        slot = self._slot0(global_idx)
+        k_words = tile.k_dim // self.cfg.weight_k_per_word
         c0 = self.phys_n0(tile)
-        src = (
-            self.weights[tile.name][layer]
-            .bitcast(jnp.uint32)
-            .at[pl.ds(0, k_words), pl.ds(c0, tile.tn)]
-        )
-        dst = self.ring.at[slot, pl.ds(0, k_words), pl.ds(0, tile.tn)]
-        return pltpu.make_async_copy(src, dst, self.sems.at[slot])
+        src = self.weights[tile.name][layer].bitcast(jnp.uint32)
+        copies = []
+        for part, w0 in enumerate(range(0, k_words, DFLASH_RING_SLOT_K_U32)):
+            words = min(DFLASH_RING_SLOT_K_U32, k_words - w0)
+            copies.append(
+                pltpu.make_async_copy(
+                    src.at[pl.ds(w0, words), pl.ds(c0, tile.tn)],
+                    self.ring.at[slot + part, pl.ds(0, words), pl.ds(0, tile.tn)],
+                    self.sems.at[slot + part],
+                )
+            )
+        return copies
 
     def prologue(self) -> None:
         """Issue initial prefetch window before layer 0 begins."""
         for g in range(min(self.depth, self.total_tiles)):
-            self._copy(g).start()
+            for copy in self._copies(g):
+                copy.start()
 
     def wait(self, layer: int, t: int):
-        """Wait for tile (layer, t) and return its ring slot ref."""
+        """Wait for tile (layer, t) and return its ring slot ref; for a bf16 tile, the
+        refs of its two slots."""
         g = layer * self.t_per_layer + t
-        self._copy(g).wait()
-        return self.ring.at[g % self.slots]
+        for copy in self._copies(g):
+            copy.wait()
+        slot = self._slot0(g)
+        if self.cfg.slots_per_tile == 1:
+            return self.ring.at[slot]
+        return (self.ring.at[slot], self.ring.at[slot + 1])
 
     def refill(self, layer: int, t: int) -> None:
         """Issue the tile depth slots ahead of (layer, t) if within the 5-layer schedule."""
         g_next = layer * self.t_per_layer + t + self.depth
         if g_next < self.total_tiles:
-            self._copy(g_next).start()
+            for copy in self._copies(g_next):
+                copy.start()
 
 
 def _init_conv_expand(expand_ref: Any) -> None:
@@ -289,6 +307,40 @@ def _init_conv_expand(expand_ref: Any) -> None:
         ).astype(jnp.bfloat16)
 
 
+def _bf16_dot_all_rows_sub(
+    lhs_ref: Any,
+    w_slots: tuple[Any, Any],
+    *,
+    k_dim: int,
+    n_off: int,
+    tn_sub: int,
+    rows: int,
+) -> jax.Array:
+    """All R rows against columns [n_off, n_off + tn_sub) of a bf16 weight tile.
+
+    The tile is [k_dim / 2, tn] u32 words, two contraction rows a word, over two ring
+    slots (w_slots): words [0, DFLASH_RING_SLOT_K_U32) in the first. bf16 lhs, bf16
+    weights, f32 accumulation, no scale: the unfused draft's own product.
+    """
+    k_words = k_dim // 2
+    # Contraction rows a MXU step: 256 up to 32 rows, 128 past that, so the weight
+    # chunk, the accumulator and the lhs chunk stay within the vector registers.
+    chunk_words = 128 if rows <= 32 else 64
+    acc = None
+    for c in range(0, k_words, chunk_words):
+        cw = min(chunk_words, k_words - c)
+        slot_ref = w_slots[c // DFLASH_RING_SLOT_K_U32]
+        c_loc = c % DFLASH_RING_SLOT_K_U32
+        w = pltpu.bitcast(
+            slot_ref[pl.ds(c_loc, cw), pl.ds(n_off, tn_sub)], jnp.bfloat16
+        )
+        lhs = lhs_ref[:, pl.ds(c * 2, cw * 2)].astype(jnp.bfloat16)
+        part = jnp.dot(lhs, w, preferred_element_type=jnp.float32)
+        acc = part if acc is None else acc + part
+    assert acc is not None
+    return acc
+
+
 def _dot_all_rows_sub(
     lhs_ref: Any,
     w_slot: Any,
@@ -299,12 +351,18 @@ def _dot_all_rows_sub(
     tn_sub: int,
     rows: int,
 ) -> jax.Array:
-    """Run _fp8_dot over ALL R rows against [k_dim/4, tn_sub] of a VMEM weight tile.
+    """All R rows against a VMEM weight tile: bf16 when the stream handed two slots
+    (_bf16_dot_all_rows_sub, scale_row unused), else _fp8_dot over [k_dim/4, tn_sub].
 
     Running all R rows in one pass over w_slot (splitting N into 256-col sub-tiles
     instead of tiling R outside _fp8_dot) loads every weight word from VMEM exactly
     once even at R=48..64 while keeping [R, 256] acc + [64, 256] w inside 64 VREGs.
     """
+
+    if isinstance(w_slot, tuple):
+        return _bf16_dot_all_rows_sub(
+            lhs_ref, w_slot, k_dim=k_dim, n_off=n_off, tn_sub=tn_sub, rows=rows
+        )
 
     def _lhs_chunk(c_half: int, cw_half: int, _use_fp8: bool) -> jax.Array:
         return lhs_ref[:, pl.ds(c_half * 8, cw_half * 8)].astype(jnp.bfloat16)
@@ -835,7 +893,8 @@ def build_dflash_draft_kernel(cfg: DFlashMKConfig, *, axis_name: str = "model"):
     tp = c.tp
     hl = c.hidden_local
     rt = c.effective_row_tile
-    dot_tn_sub = 512 if c.rows <= 32 else 256
+    # A bf16 weight chunk is twice the words of an fp8 one: 256 columns at every R.
+    dot_tn_sub = 512 if (c.rows <= 32 and c.weight_dtype == "fp8_e4m3") else 256
 
     def kernel(
         kv_lens_ref,
@@ -1519,7 +1578,7 @@ def dflash_draft_call(cfg: DFlashMKConfig, *, axis_name: str = "model"):
             jax.ShapeDtypeStruct((m_pad, c.hidden), jnp.bfloat16),
         ]
         # 2 SMEM metadata + 3 VMEM step inputs + 3 HBM (smalls/final_norm/head_w)
-        # + 1 VMEM head_s + 6*L HBM per-layer fp8 weights + L HBM KV buffers.
+        # + 1 VMEM head_s + 6*L HBM per-layer K-major weights + L HBM KV buffers.
         in_specs = (
             [smem, smem]
             + [vmem, vmem, vmem]
@@ -1529,6 +1588,17 @@ def dflash_draft_call(cfg: DFlashMKConfig, *, axis_name: str = "model"):
         out_specs = [vmem, vmem, vmem]
         bs_sfx = "" if c.block_size == 4 else f"_bs{c.block_size}"
         tag = f"dflash_draft_mk_r{c.rows}_b{c.n_req}{bs_sfx}_{'slice' if c.conv_slice else 'full'}"
+        if c.weight_dtype != "fp8_e4m3":
+            tag += "_bf16w"
+        weight_dtype = (
+            jnp.float8_e4m3fn if c.weight_dtype == "fp8_e4m3" else jnp.bfloat16
+        )
+        for weight in layer_weights_and_kv[:n_lw]:
+            if weight.dtype != weight_dtype:
+                raise TypeError(
+                    f"dflash_draft_block is built for {c.weight_dtype} weights, "
+                    f"got {weight.dtype}"
+                )
         ids_pad, vals_pad, draft_h_pad = pl.pallas_call(
             kernel,
             out_shape=out_shapes,

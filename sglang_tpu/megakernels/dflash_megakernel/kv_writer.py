@@ -68,6 +68,11 @@ DEFAULT_FC_RING_SLOTS = 6
 # + aux, scales, norms, cos/sin (< 2.0 MiB)
 # = ~30.2 MiB total, leaving > 33 MiB headroom in 64 MiB TPUv7x VMEM.
 _PROJ_VMEM_LIMIT_BYTES = 48 * 1024 * 1024
+# bf16 weights (the draft as it ships) are twice the bytes: a ring of 4 fc tiles
+# (4 x 5.0 MiB = 20.0 MiB) + the K/V weight slices (5 x 4.0 MiB = 20.0 MiB) + the same
+# pads and smalls (~5.2 MiB) = ~45.2 MiB.
+BF16_FC_RING_SLOTS = 4
+_PROJ_VMEM_LIMIT_BYTES_BF16 = 56 * 1024 * 1024
 # Scoped VMEM limit for local span scatter (only stages the <= 160 KiB new_kv).
 _SCATTER_VMEM_LIMIT_BYTES = 8 * 1024 * 1024
 
@@ -89,6 +94,7 @@ class KVWriterSpec(msgspec.Struct, frozen=True):
       fc_tile_n: Column tile width for ``fc`` DMA streaming (512).
       fc_ring_slots: VMEM ring slots for ``fc`` tiles (6 -> 15.0 MiB).
       fc_prefetch: Concurrent ``fc`` DMAs kept in flight (4).
+      weight_bytes: Bytes per weight element as streamed (1: fp8, 2: bf16).
     """
 
     rows: int
@@ -104,14 +110,15 @@ class KVWriterSpec(msgspec.Struct, frozen=True):
     fc_tile_n: int = _FC_TILE_N
     fc_ring_slots: int = DEFAULT_FC_RING_SLOTS
     fc_prefetch: int = DEFAULT_FC_PREFETCH
+    weight_bytes: int = 1
 
     @property
     def fc_ring_bytes(self) -> int:
-        return self.fc_ring_slots * self.k_fc * self.fc_tile_n
+        return self.fc_ring_slots * self.k_fc * self.fc_tile_n * self.weight_bytes
 
     @property
     def kv_weights_bytes(self) -> int:
-        return self.num_layers * self.hidden * (2 * self.kv_size)
+        return self.num_layers * self.hidden * (2 * self.kv_size) * self.weight_bytes
 
 
 def _ceil_div(a: int, b: int) -> int:
@@ -134,8 +141,9 @@ def make_kv_writer_spec(
     head_dim: int,
     tp: int,
     fc_tile_n: int = _FC_TILE_N,
-    fc_ring_slots: int = DEFAULT_FC_RING_SLOTS,
+    fc_ring_slots: int | None = None,
     fc_prefetch: int = DEFAULT_FC_PREFETCH,
+    weight_bytes: int = 1,
 ) -> KVWriterSpec:
     """Validate shapes and build a ``KVWriterSpec``.
 
@@ -152,14 +160,24 @@ def make_kv_writer_spec(
       head_dim: Attention head dimension (multiple of 128).
       tp: Tensor-parallel world size (>= 1).
       fc_tile_n: Column tile width for ``fc`` streaming.
-      fc_ring_slots: VMEM ring slot count for ``fc`` (>= 2).
+      fc_ring_slots: VMEM ring slot count for ``fc`` (>= 2); by default 6 for fp8
+        weights and 4 for bf16.
       fc_prefetch: Concurrent ``fc`` DMAs (>= 1).
+      weight_bytes: Bytes per weight element as streamed (1: fp8, 2: bf16).
 
     Returns:
       Validated ``KVWriterSpec``.
     """
     if rows <= 0:
         raise ValueError(f"rows must be positive, got {rows}")
+    if weight_bytes not in (1, 2):
+        raise ValueError(
+            f"weight_bytes must be 1 (fp8) or 2 (bf16), got {weight_bytes}"
+        )
+    if fc_ring_slots is None:
+        fc_ring_slots = (
+            DEFAULT_FC_RING_SLOTS if weight_bytes == 1 else BF16_FC_RING_SLOTS
+        )
     if k_fc <= 0 or k_fc % 32 != 0:
         raise ValueError(f"k_fc must be a positive multiple of 32, got {k_fc}")
     if hidden <= 0 or hidden % fc_tile_n != 0 or hidden % 32 != 0:
@@ -216,6 +234,7 @@ def make_kv_writer_spec(
         fc_tile_n=fc_tile_n,
         fc_ring_slots=fc_ring_slots,
         fc_prefetch=eff_prefetch,
+        weight_bytes=weight_bytes,
     )
 
 
@@ -282,10 +301,13 @@ def _kv_proj_call(
     kv_heads_packed, kv_packing, padded_head_dim = kv_tail_shape
     use_pair_ag = tp == 8
 
+    # The weights stream in the dtype the draft holds them in: fp8 weight-only copies,
+    # or the bf16 weights as shipped (scales of 1).
+    w_dtype = jnp.bfloat16 if spec.weight_bytes == 2 else jnp.float8_e4m3fn
     scratches: list[Any] = [
-        pltpu.VMEM((ring_slots, k_fc, tile_n), jnp.float8_e4m3fn),
+        pltpu.VMEM((ring_slots, k_fc, tile_n), w_dtype),
         pltpu.SemaphoreType.DMA((ring_slots,)),
-        pltpu.VMEM((num_layers, hidden, kv_width), jnp.float8_e4m3fn),
+        pltpu.VMEM((num_layers, hidden, kv_width), w_dtype),
         pltpu.SemaphoreType.DMA((num_layers,)),
         # Dedicated VMEM staging for normalized ctx [R_pad, H] bf16 (<= 1.0 MiB)
         # so ctx is never spilled across the 5 K/V dot layers.
@@ -418,7 +440,9 @@ def _kv_proj_call(
             # K-chunked dot reads 2.5 MiB fc_ring[slot] once while keeping
             # aux live VREGs <= 24 (48 x 1024 bf16 = 96 KiB) -> 0 spills.
             s_tile = fc_s_vmem[:, pl.ds(c0, tile_n)]
-            kc = 1024 if k_fc % 1024 == 0 else k_fc
+            # The same weight bytes a MXU step for either dtype.
+            kc_max = 1024 // spec.weight_bytes
+            kc = kc_max if k_fc % kc_max == 0 else k_fc
             acc: jax.Array | None = None
             for k0 in range(0, k_fc, kc):
                 part = jnp.dot(
@@ -559,7 +583,8 @@ def _kv_proj_call(
             total_slots = kv_heads_packed * kv_packing
             # K-chunked dot reads 2 MiB kv_w_vmem[layer] once while keeping
             # ctx live VREGs <= 24 (48 x 1024 bf16 = 96 KiB) -> 0 spills.
-            kv_kc = 1024 if hidden % 1024 == 0 else hidden
+            kv_kc_max = 1024 // spec.weight_bytes
+            kv_kc = kv_kc_max if hidden % kv_kc_max == 0 else hidden
             kv_acc: jax.Array | None = None
             for k0 in range(0, hidden, kv_kc):
                 part = jnp.dot(
@@ -643,12 +668,17 @@ def _kv_proj_call(
         out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
         scratch_shapes=scratches,
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=_PROJ_VMEM_LIMIT_BYTES,
+            vmem_limit_bytes=(
+                _PROJ_VMEM_LIMIT_BYTES
+                if spec.weight_bytes == 1
+                else _PROJ_VMEM_LIMIT_BYTES_BF16
+            ),
             collective_id=collective_id if tp > 1 else None,
             disable_bounds_checks=True,
         ),
         interpret=interpret,
-        name=f"dflash_kv_proj_r{r_pad}_l{num_layers}",
+        name=f"dflash_kv_proj_r{r_pad}_l{num_layers}"
+        + ("" if spec.weight_bytes == 1 else "_bf16w"),
     )(aux, fc_w, fc_s, hidden_norm_w, kv_s, k_norm_w, cos2, sin2, *qkv_ws)
 
 
@@ -767,6 +797,19 @@ def _as_layer_list(
     return [arr_or_seq[l] for l in range(num_layers)]
 
 
+def _weight_bytes(fc_w: jax.Array, qkv_ws: Sequence[jax.Array]) -> int:
+    """Bytes per streamed weight element; fc and every qkv must share one dtype."""
+    dtypes = {jnp.dtype(w.dtype) for w in (fc_w, *qkv_ws)}
+    if dtypes == {jnp.dtype(jnp.float8_e4m3fn)}:
+        return 1
+    if dtypes == {jnp.dtype(jnp.bfloat16)}:
+        return 2
+    raise NotImplementedError(
+        "the DFlash KV writer streams fp8 or bf16 K-major weights, one dtype for "
+        f"fc and qkv; got {sorted(str(d) for d in dtypes)}"
+    )
+
+
 def dflash_kv_writer_jax(
     *,
     aux: jax.Array,
@@ -803,8 +846,9 @@ def dflash_kv_writer_jax(
       span_lens: Contiguous token count per span ``[num_spans]`` int32.
       cos: Neox RoPE cosines ``[R, 1, head_dim // 2]`` or ``[R, head_dim // 2]``.
       sin: Neox RoPE sines, same shape as ``cos``.
-      fc_w: Row-parallel ``fc`` FP8 K-major weight ``[K_fc, H]`` ``float8_e4m3fn``.
-      fc_s: Per-column FP8 scale for ``fc`` ``[1, H]`` float32.
+      fc_w: Row-parallel ``fc`` K-major weight ``[K_fc, H]``: ``float8_e4m3fn``
+        (weight-only fp8) or ``bfloat16`` (the weight as shipped).
+      fc_s: Per-column scale for ``fc`` ``[1, H]`` float32 (ones for bf16 weights).
       hidden_norm_w: ``hidden_norm`` weight ``[H]`` or ``[1, H]``.
       qkv_w: Per-layer ``qkv_proj`` FP8 K-major leaf arrays (each ``[H, QKV]``
         or pre-sliced ``[H, 2*kv_size]``), or a stacked ``[L, H, QKV]`` array.
@@ -849,6 +893,7 @@ def dflash_kv_writer_jax(
         head_dim=head_dim,
         tp=tp,
         fc_prefetch=fc_prefetch,
+        weight_bytes=_weight_bytes(fc_w, qkv_w_list),
     )
     r_pad = spec.rows_pad
 

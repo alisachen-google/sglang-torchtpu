@@ -118,6 +118,7 @@ def dflash_draft_block(
             conv_slice=conv_slice,
             tp=tp,
             kv_dtype="fp8_e4m3" if kv[0].dtype == jnp.float8_e4m3fn else "bfloat16",
+            weight_dtype=_weight_dtype(w),
         )
     )
     if isinstance(w, DFlashPackedWeights):
@@ -145,6 +146,17 @@ def dflash_draft_block(
         *kv,
     )
     return outs, list(kv)
+
+
+def _weight_dtype(w: Mapping[str, Any] | DFlashPackedWeights) -> str:
+    """The config name of the dtype the draft's projections are streamed in."""
+    if isinstance(w, DFlashPackedWeights):
+        qkv = w.qkv_w[0]
+    elif "dflash_packed" in w:
+        qkv = w["dflash_packed"].qkv_w[0]
+    else:
+        qkv = w["qkv_w"][0]
+    return "fp8_e4m3" if qkv.dtype == jnp.float8_e4m3fn else "bfloat16"
 
 
 def _ref_rmsnorm(x: jax.Array, w: jax.Array, eps: float) -> jax.Array:
@@ -410,6 +422,7 @@ class DFlashDraftMegakernel:
       conv_slice: Whether to enable Stage 4 column-sliced kernel_projection.
       kv_dtype: Draft KV pool dtype ("fp8_e4m3" or "bfloat16").
       axis_name: Mesh axis name (default "model").
+      weight_dtype: Dtype of the streamed projections ("fp8_e4m3" or "bfloat16").
     """
 
     def __init__(
@@ -421,6 +434,7 @@ class DFlashDraftMegakernel:
         conv_slice: bool = True,
         kv_dtype: str = "fp8_e4m3",
         axis_name: str = "model",
+        weight_dtype: str = "fp8_e4m3",
     ) -> None:
         if tp != 8:
             raise NotImplementedError(
@@ -431,6 +445,7 @@ class DFlashDraftMegakernel:
         self.block_size = block_size
         self.conv_slice = conv_slice
         self.kv_dtype = kv_dtype
+        self.weight_dtype = weight_dtype
         self.axis_name = axis_name
         self._configs: dict[int, DFlashMKConfig] = {}
 
@@ -443,6 +458,7 @@ class DFlashDraftMegakernel:
                 conv_slice=self.conv_slice,
                 tp=self.tp,
                 kv_dtype=self.kv_dtype,
+                weight_dtype=self.weight_dtype,
             )
         return self._configs[b]
 
