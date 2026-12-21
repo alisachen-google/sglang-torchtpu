@@ -40,6 +40,43 @@ class TestOwnedRooms(unittest.TestCase):
         queue = SimpleNamespace(queue=receiving, _deferred_releases=releasing)
         self.assertEqual(hooks._owned_rooms(queue), {7, 8, 9})
 
+    def test_an_offer_closes_when_its_request_left_both_lists(self):
+        """The stage offerer over the real lists: an offer stays open while
+        its request is being received or released, and closes once after."""
+        from sglang.srt.managers.scheduler_components.request_list import (
+            IndexedReqList,
+            ListKind,
+        )
+        from sglang_tpu.disaggregation.decode_dram_offload.decode_stage_branches import (
+            DecodeStageBranchOfferer,
+        )
+
+        req = SimpleNamespace(bootstrap_room=7, owner_list=None, rid="7")
+        entry = SimpleNamespace(req=req)
+        receiving = IndexedReqList(ListKind.PD_RECEIVING, req_of=lambda x: x.req)
+        releasing = IndexedReqList(ListKind.PD_RELEASING, req_of=lambda x: x[0].req)
+        queue = SimpleNamespace(queue=receiving, _deferred_releases=releasing)
+        channel = MagicMock()
+        offerer = DecodeStageBranchOfferer(
+            channel=channel,
+            lockstep=MagicMock(),
+            receiver=MagicMock(),
+            owned_rooms=lambda: hooks._owned_rooms(queue),
+        )
+        offerer.offers[7] = object()
+
+        receiving._join([entry])
+        offerer.close_departed_offers()
+        receiving._leave([req])
+        releasing._join([(entry, 0.0, 1.0, 3, 8)])
+        offerer.close_departed_offers()
+        channel.release_prefix_offer.assert_not_called()
+
+        releasing._leave([req])
+        offerer.close_departed_offers()
+        offerer.close_departed_offers()
+        channel.release_prefix_offer.assert_called_once_with(7)
+
 
 class TestReleaseConsensusStep(unittest.TestCase):
     def _step(self, received, *, decides=False, verdict=None):
