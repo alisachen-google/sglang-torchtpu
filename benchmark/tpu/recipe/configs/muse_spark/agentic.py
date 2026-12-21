@@ -269,6 +269,13 @@ _PP_DRAFT_KV_DTYPE = "bfloat16"
 _PP_PREFILL_HICACHE_GB = 72
 _PP_DECODE_HICACHE_GB = 30
 _PP_STAGE_STORE_GB = 50
+# Full pages the stage store holds for a page of sliding window: one window for 80 pages
+# (20K tokens). A stored session needs one window a resume stride (32K tokens) and one at
+# its end, and half of the replay's sessions are shorter than 13K tokens: one window for
+# 19K tokens over the 338 sessions of an 84-lane replay. Sized by the stride alone (one for
+# 128 pages) the 272 windows of a decode were all taken with 71% of its pages used, and
+# what was evicted for a window was a session's end with everything behind it.
+_PP_STAGE_PAGES_PER_WINDOW_PAGE = 10
 _OFFLOAD_ENV = "SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM"
 # The P/D decode drafts with the fused DFlash2 step kernels: the draft step, its fp8 head
 # with exact top-k, and the draft KV write each run as one program. Verify widths the
@@ -362,6 +369,9 @@ def _apply_pp_prefill(config: dict, mode: str) -> None:
     env[_OFFLOAD_ENV] = "1"
     if mode != "prefill":
         env["SGLANG_PD_OFFLOAD_STAGE_STORE_GB"] = str(_PP_STAGE_STORE_GB)
+        env["SGLANG_PD_OFFLOAD_STAGE_PAGES_PER_WINDOW_PAGE"] = str(
+            _PP_STAGE_PAGES_PER_WINDOW_PAGE
+        )
         args["hicache_size"] = _PP_DECODE_HICACHE_GB
         return
     for key in list(env):

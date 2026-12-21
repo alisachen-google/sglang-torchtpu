@@ -346,6 +346,12 @@ class TestRuntimeEnvironment(unittest.TestCase):
         own_gb = decode["server_args"]["hicache_size"]
         self.assertGreater(own_gb * gib / full_token, 6_614_784)
         self.assertLessEqual(own_gb + store_gb, 84)
+        # The store has a window for every 20K tokens: the replay's sessions need one for 19K
+        # (one a resume stride and one at the end; half of them are shorter than 13K tokens).
+        ratio = int(decode["runtime_env"]["SGLANG_PD_OFFLOAD_STAGE_PAGES_PER_WINDOW_PAGE"])
+        window_tokens, page_tokens = 2048, 256
+        self.assertLessEqual(ratio * window_tokens, 21_000)
+        self.assertGreaterEqual(ratio * window_tokens // page_tokens, 64)
         self.assertNotIn("SGLANG_TPU_DFLASH_DRAFT_MEGAKERNEL", decode["runtime_env"])
         # Overrides written for the TP8 prefill fail at once, not after the model load.
         for mode, bad in (

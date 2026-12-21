@@ -1576,10 +1576,15 @@ class TestStageDoesNotPushWhatTheDecodeWillNotRead(
         self._evict_the_older_sessions_and_the_end_of(longer)
         self.assertEqual(self.ops.pick(), [])
 
-    def test_what_eviction_left_of_a_recalled_branch_is_not_pushed(self):
+    def test_what_eviction_left_of_a_recalled_branch_is_pushed_again(self):
+        """The decode drops first what it offered a request: the request
+        took the branch back, and this host pool holds the only copy that is
+        kept. A push of what the decode still has reads no page and ends
+        with its answer."""
         longer = self._two_node_session(recalled=True)
         self._evict_the_older_sessions_and_the_end_of(longer)
-        self.assertEqual(self.ops.pick(), [])
+        _, candidate = self._coldest()
+        self.assertEqual(candidate.num_tokens, 4)
 
     def test_what_eviction_left_of_an_unpushed_branch_is_pushed(self):
         longer = self._two_node_session(recalled=False)
@@ -1682,7 +1687,7 @@ class TestStagePushesAheadOfEviction(_StagePushOpsFixture, CustomTestCase):
             self.host.alloc(8)
             self.assertEqual(self.ops.pick(4), [])
             self.host.alloc(1)
-            self.assertEqual(len(self.ops.pick(4)), 2)
+            self.assertEqual(len(self.ops.pick(4)), 1)
 
     def test_one_push_may_run_whatever_its_size(self):
         self.ops._max_pinned_tokens = 0
@@ -1727,6 +1732,85 @@ class TestStagePushesAheadOfEviction(_StagePushOpsFixture, CustomTestCase):
             )
         self.cache.evict(EvictParams(num_tokens=12))
         self.assertEqual(len(self.ops.pick(4)), 1)
+
+
+class TestStagePushesWhatIsAboutToLeave(_StagePushOpsFixture, CustomTestCase):
+    """The decode's store extends the stage's host pool and is no copy of it.
+    Pushed as soon as they were cold enough to be looked at, the sessions the
+    prefill still held took the store (seen: 70% of the tokens it offered
+    back were in the prefill's own pools). A stage pushes the cold end of its
+    pool: what host eviction reaches before a quarter of the pool is free."""
+
+    def setUp(self):
+        super().setUp()
+        self.a_leaf = root_node(self.cache, self.a[0])
+        self.b_leaf = root_node(self.cache, self.b[0])
+        patcher = patch.object(prefill_dram_victim_pusher, "_PUSH_FULL_FREE_TOKENS", 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # 7 of 32 tokens free: under the lead of 8.
+        self.host.alloc(9)
+
+    def _leaves(self, picked):
+        return [candidate.leaf for _, candidate in picked]
+
+    def _store(self, candidate, seq):
+        self.assertTrue(self.ops.begin(candidate, seq))
+        self.ops.finish(seq, True)
+
+    def test_the_warm_session_stays_here(self):
+        # The coldest session frees the lead; the other is not about to leave.
+        self.assertEqual(self._leaves(self.ops.pick(4)), [self.a_leaf])
+
+    def test_what_the_decode_holds_of_the_cold_end_is_room(self):
+        ((_, first),) = self.ops.pick(4)
+        self._store(first, 1)
+        self.assertEqual(self.ops.pick(4), [])
+        # A push in flight counts as well: its session is leaving.
+        self.ops._covered.clear()
+        self.ops._pushed_len.clear()
+        ((_, again),) = self.ops.pick(4)
+        self.assertTrue(self.ops.begin(again, 2))
+        self.assertEqual(self.ops.pick(4), [])
+
+    def test_a_longer_lead_reaches_the_next_session(self):
+        ((_, first),) = self.ops.pick(4)
+        self._store(first, 1)
+        with tpu_envs.SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS.override(16):
+            self.assertEqual(self._leaves(self.ops.pick(4)), [self.b_leaf])
+        with tpu_envs.SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS.override(15):
+            self.assertEqual(self.ops.pick(4), [])
+
+    def test_a_session_declined_for_good_is_not_room(self):
+        ((_, first),) = self.ops.pick(4)
+        self.assertTrue(self.ops.begin(first, 1))
+        self.ops._declined[first.leaf] = 99
+        self.ops.finish(1, False)
+        # Eviction takes the first and no push made room of it: the next goes.
+        self.assertEqual(self._leaves(self.ops.pick(4)), [self.b_leaf])
+
+    def test_a_returning_request_takes_its_branch_back(self):
+        """The decode drops first what it offered a request, so the stage
+        no longer counts the branch as held there."""
+        ((_, first),) = self.ops.pick(4)
+        self._store(first, 1)
+        self.assertIn(self.a_leaf, self.ops._covered)
+        self.ops.note_decode_of(pushed_req(room=5, tokens=self.a), recalled=False)
+        self.assertNotIn(self.a_leaf, self.ops._covered)
+        self.assertNotIn(self.a_leaf, self.ops._pushed_len)
+        # Used now, it is the warmer one: the other leaves first, and with
+        # a lead that reaches both the branch is pushed again.
+        self.assertEqual(self._leaves(self.ops.pick(4)), [self.b_leaf])
+        with tpu_envs.SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS.override(32):
+            self.assertEqual(
+                self._leaves(self.ops.pick(4)), [self.b_leaf, self.a_leaf]
+            )
+
+    def test_a_recalled_branch_is_the_stages_again(self):
+        self.ops.note_decode_of(pushed_req(room=5, tokens=self.a), recalled=True)
+        self.assertNotIn(self.a_leaf, self.ops._covered)
+        with tpu_envs.SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS.override(32):
+            self.assertIn(self.a_leaf, self._leaves(self.ops.pick(4)))
 
 
 class TestStagePushesASharedPrefixByItself(_StagePushOpsFixture, CustomTestCase):

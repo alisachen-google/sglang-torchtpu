@@ -325,7 +325,8 @@ class TestEviction(unittest.TestCase):
         store = StageLayoutStore(page_size=PAGE, pages=4)
         _land(store, "s", _tokens(1, 2))
         _land(store, "s", _tokens(3, 4))
-        store.match("s", _tokens(1, 2))
+        # Pushed again by the prefill: used after the other.
+        self.assertTrue(store.retain("s", _tokens(1, 2)))
         _land(store, "s", _tokens(5, 6))
         self.assertIsNone(store.match("s", _tokens(3, 4)))
         self.assertEqual(store.match("s", _tokens(1, 2)).num_pages, 2)
@@ -377,6 +378,199 @@ class TestEviction(unittest.TestCase):
         store.clear()
         self.assertEqual(store.used_pages, 0)
         self.assertEqual(store.reserve("s", _tokens(1)).new_pages, [0])
+
+
+class TestTheStoreExtendsThePrefill(unittest.TestCase):
+    """The store holds what the prefill dropped, not a copy of what it has."""
+
+    def test_a_branch_a_request_took_back_goes_first(self):
+        store = StageLayoutStore(page_size=PAGE, pages=4)
+        _land(store, "s", _tokens(1, 2))
+        _land(store, "s", _tokens(3, 4))
+        # The next turn of the first branch: the prefill holds it from now on.
+        self.assertEqual(store.match("s", _tokens(1, 2, 9)).num_pages, 2)
+        self.assertEqual(store.stats["handed_back"], 1)
+        _land(store, "s", _tokens(5, 6))
+        # The older branch is the only copy of its tokens and stays.
+        self.assertEqual(store.explain("s", _tokens(3, 4))["stored_pages"], 2)
+        self.assertEqual(store.explain("s", _tokens(1, 2))["stored_pages"], 0)
+        _check(self, store)
+
+    def test_of_two_branches_taken_back_the_later_goes_first(self):
+        store = StageLayoutStore(page_size=PAGE, pages=4)
+        _land(store, "s", _tokens(1, 2))
+        _land(store, "s", _tokens(3, 4))
+        store.match("s", _tokens(1, 2, 9))
+        store.match("s", _tokens(3, 4, 9))
+        # The prefill keeps the later one longest: its copy is needed last.
+        _land(store, "s", _tokens(5, 6))
+        self.assertEqual(store.explain("s", _tokens(1, 2))["stored_pages"], 2)
+        self.assertEqual(store.explain("s", _tokens(3, 4))["stored_pages"], 0)
+
+    def test_it_stays_while_there_is_room(self):
+        store = StageLayoutStore(page_size=PAGE, pages=8)
+        _land(store, "s", _tokens(1, 2))
+        store.match("s", _tokens(1, 2, 9))
+        _land(store, "s", _tokens(3, 4))
+        # The next push of the branch brings only its new end.
+        longer = store.reserve("s", _tokens(1, 2, 9))
+        self.assertEqual((longer.first_new_page, len(longer.new_pages)), (2, 1))
+        self.assertEqual(store.stats["evicted_pages"], 0)
+
+    def test_pushed_again_it_is_the_only_copy_again(self):
+        for again in ("held", "longer"):
+            pages = 4 if again == "held" else 5
+            store = StageLayoutStore(page_size=PAGE, pages=pages)
+            _land(store, "s", _tokens(1, 2))
+            _land(store, "s", _tokens(3, 4))
+            store.match("s", _tokens(1, 2, 9))
+            if again == "held":
+                # At the length the store has: nothing to read, used now.
+                self.assertTrue(store.retain("s", _tokens(1, 2)))
+            else:
+                _land(store, "s", _tokens(1, 2, 9))
+            _land(store, "s", _tokens(5, 6))
+            self.assertEqual(
+                store.explain("s", _tokens(1, 2))["stored_pages"], 2, again
+            )
+            self.assertEqual(
+                store.explain("s", _tokens(3, 4))["stored_pages"], 0, again
+            )
+            _check(self, store)
+
+    def test_a_request_that_parts_from_a_longer_branch_takes_nothing_back(self):
+        store = StageLayoutStore(page_size=PAGE, pages=6)
+        _land(store, "s", _tokens(5, 6))
+        _land(store, "s", _tokens(1, 2, 3, 4))
+        # The prefill gets pages 1 and 2; the rest is still only here.
+        self.assertEqual(store.match("s", _tokens(1, 2, 9)).num_pages, 2)
+        self.assertEqual(store.stats["handed_back"], 0)
+        _land(store, "s", _tokens(7, 8))
+        self.assertEqual(store.explain("s", _tokens(1, 2, 3, 4))["stored_pages"], 4)
+        self.assertEqual(store.explain("s", _tokens(5, 6))["stored_pages"], 0)
+
+    def test_another_branch_under_the_same_beginning_keeps_its_age(self):
+        store = StageLayoutStore(page_size=PAGE, pages=5)
+        _land(store, "s", _tokens(1, 2))
+        _land(store, "s", _tokens(1, 3))
+        _land(store, "s", _tokens(7, 8))
+        store.match("s", _tokens(1, 3, 9))
+        _land(store, "s", _tokens(5))
+        # Only the end the request took back went; the shared page stays.
+        self.assertEqual(store.explain("s", _tokens(1, 3))["stored_pages"], 1)
+        self.assertEqual(store.explain("s", _tokens(1, 2))["stored_pages"], 2)
+        self.assertEqual(store.explain("s", _tokens(7, 8))["stored_pages"], 2)
+
+    def test_a_branch_without_a_window_is_taken_back_too(self):
+        store = StageLayoutStore(page_size=PAGE, pages=4, window_pages=1, windows=4)
+        _land(store, "s", _tokens(1, 2))
+        _land(store, "s", _tokens(3, 4), with_window=True)
+        # Nothing to resume from, so the prefill computes it and holds it.
+        self.assertIsNone(store.match("s", _tokens(1, 2, 9)))
+        self.assertEqual(store.stats["miss_no_window"], 1)
+        _land(store, "s", _tokens(5, 6), with_window=True)
+        self.assertEqual(store.explain("s", _tokens(3, 4))["stored_pages"], 2)
+        self.assertEqual(store.explain("s", _tokens(1, 2))["stored_pages"], 0)
+
+    def test_retain_says_whether_the_push_brings_nothing_new(self):
+        store = StageLayoutStore(page_size=PAGE, pages=4, window_pages=1, windows=2)
+        _land(store, "s", _tokens(1, 2))
+        self.assertTrue(store.retain("s", _tokens(1, 2)))
+        self.assertFalse(store.retain("s", _tokens(1, 2), with_window=True))
+        self.assertFalse(store.retain("s", _tokens(1, 2, 3)))
+        self.assertFalse(store.retain("other", _tokens(1, 2)))
+
+
+class TestOneWindowAResumeStride(unittest.TestCase):
+    """Every turn of a conversation is pushed with the window at its end; of
+    those inside one resume stride the store keeps the last."""
+
+    def _store(self, **kwargs):
+        sizes = dict(
+            page_size=PAGE, pages=16, window_pages=1, windows=4, resume_stride_pages=4
+        )
+        sizes.update(kwargs)
+        return StageLayoutStore(**sizes)
+
+    def test_the_next_turn_takes_the_place_of_the_window_before(self):
+        store = self._store()
+        for pages in range(1, 5):
+            _land(store, "s", _tokens(*range(1, pages + 1)), with_window=True)
+            self.assertEqual(store.used_windows, 1, pages)
+        self.assertEqual(store.stats["superseded_windows"], 3)
+        self.assertEqual(store.match("s", _tokens(1, 2, 3, 4, 5)).num_pages, 4)
+        _check(self, store)
+
+    def test_without_a_stride_every_turn_keeps_its_window(self):
+        store = self._store(resume_stride_pages=0)
+        for pages in range(1, 5):
+            _land(store, "s", _tokens(*range(1, pages + 1)), with_window=True)
+        self.assertEqual(store.used_windows, 4)
+        self.assertEqual(store.stats["superseded_windows"], 0)
+
+    def test_many_turns_no_longer_take_the_windows_of_other_branches(self):
+        """Seen live: 272 windows held 71% of the pages, and a conversation of
+        600K tokens lost its windows to the turns of the others."""
+        for stride, kept in ((0, 0), (4, 2)):
+            store = self._store(resume_stride_pages=stride)
+            _land(store, "s", _tokens(*range(50, 58)), with_window=True, window_ends=[4])
+            for pages in range(1, 5):
+                _land(store, "s", _tokens(*range(1, pages + 1)), with_window=True)
+            held = store.explain("s", _tokens(*range(50, 58)))
+            self.assertEqual(held["resumable_pages"], 4 * kept, stride)
+
+    def test_a_stride_keeps_its_last_window(self):
+        store = self._store(windows=8, resume_stride_pages=2)
+        for pages in range(2, 6):
+            _land(store, "s", _tokens(*range(1, pages + 1)), with_window=True)
+        # Depths 2 | 3, 4 | 5: one window in each stride.
+        self.assertEqual(store.used_windows, 3)
+        # A request that parts inside a stride resumes at the stride before.
+        self.assertEqual(store.match("s", _tokens(1, 2, 3, 9)).num_pages, 2)
+        self.assertEqual(store.match("s", _tokens(1, 2, 3, 4, 9)).num_pages, 4)
+        _check(self, store)
+
+    def test_the_windows_a_push_brings_inside_stay(self):
+        store = self._store(windows=8, resume_stride_pages=2)
+        _land(
+            store, "s", _tokens(*range(1, 8)), with_window=True, window_ends=[2, 4, 6]
+        )
+        self.assertEqual(store.used_windows, 4)
+        self.assertEqual(store.stats["superseded_windows"], 0)
+
+    def test_a_window_stays_where_paths_part(self):
+        store = self._store(resume_stride_pages=8)
+        _land(store, "s", _tokens(1, 2, 3), with_window=True)
+        _land(store, "s", _tokens(1, 2), with_window=True)
+        _land(store, "s", _tokens(1, 2, 7), with_window=True)
+        self.assertEqual(store.used_windows, 3)
+        self.assertEqual(store.match("s", _tokens(1, 2, 9)).num_pages, 2)
+
+    def test_a_window_an_offer_holds_stays_until_the_offer_ends(self):
+        store = self._store(resume_stride_pages=8)
+        _land(store, "s", _tokens(1, 2), with_window=True)
+        offered = store.match("s", _tokens(1, 2, 3))
+        store.pin(offered)
+        _land(store, "s", _tokens(1, 2, 3), with_window=True)
+        self.assertEqual(store.used_windows, 2)
+        self.assertEqual(store.match("s", _tokens(1, 2, 9)).window, offered.window)
+        store.unpin(offered)
+        _land(store, "s", _tokens(1, 2, 3, 4), with_window=True)
+        self.assertEqual(store.used_windows, 1)
+        _check(self, store)
+
+    def test_ranks_give_back_the_same_window_ids(self):
+        stores = [self._store(), self._store()]
+        for store in stores:
+            for pages in (2, 3, 4):
+                _land(store, "s", _tokens(*range(1, pages + 1)), with_window=True)
+            _land(store, "s", _tokens(8, 9), with_window=True)
+        ends = [store.match("s", _tokens(8, 9)).window for store in stores]
+        self.assertEqual(ends[0], ends[1])
+
+    def test_a_negative_stride_is_refused(self):
+        with self.assertRaises(ValueError):
+            self._store(resume_stride_pages=-1)
 
 
 class TestRanksHoldTheSameIndex(unittest.TestCase):

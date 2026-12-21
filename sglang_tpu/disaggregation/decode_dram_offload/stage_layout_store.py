@@ -216,12 +216,25 @@ class StageLayoutStore:
     """The index of the branches a decode keeps in stage-layout pools."""
 
     def __init__(
-        self, *, page_size: int, pages: int, window_pages: int = 0, windows: int = 0
+        self,
+        *,
+        page_size: int,
+        pages: int,
+        window_pages: int = 0,
+        windows: int = 0,
+        resume_stride_pages: int = 0,
     ) -> None:
         if page_size < 1 or pages < 0 or window_pages < 0 or windows < 0:
             raise ValueError("sizes of a stage-layout store are not negative")
+        if resume_stride_pages < 0:
+            raise ValueError("the resume stride of a stage-layout store is not negative")
         self.page_size = page_size
         self.window_pages = window_pages
+        # Pages in which one window is enough to resume from: of the windows a
+        # path holds inside one such stretch, only the last is kept. 0 keeps
+        # every window. The prefill keeps its own windows by the same rule
+        # (SGLANG_HICACHE_SWA_RESUME_STRIDE).
+        self.resume_stride_pages = resume_stride_pages
         self._pages = _Ids(pages)
         self._windows = _Ids(windows * window_pages)
         self._roots: Dict[bytes, Dict[bytes, _Page]] = {}
@@ -241,6 +254,12 @@ class StageLayoutStore:
                 "reused_pages",
                 "evicted_pages",
                 "evicted_windows",
+                # Windows given back because a later one on the same path
+                # ends in the same resume stride.
+                "superseded_windows",
+                # Offers: the prefill took the branch back, so the copy here
+                # goes first when room is needed.
+                "handed_back",
                 "no_room",
                 "busy",
                 "aborted",
@@ -402,6 +421,24 @@ class StageLayoutStore:
             level = node.children
         return node is not None and (not with_window or node.window is not None)
 
+    def retain(
+        self, scope: Hashable, tokens: Sequence[int], *, with_window: bool = False
+    ) -> bool:
+        """``holds`` for a push the prefill sent: the prefill is about to drop
+        the branch, so the copy here is the only one from now on and counts
+        as just used, whatever an earlier offer made of it."""
+        level = self._roots.get(_root_digest(scope), {})
+        node = None
+        for digest in self._digests_of(scope, tokens):
+            node = level.get(digest)
+            if node is None or node.landing:
+                return False
+            level = node.children
+        if node is None or (with_window and node.window is None):
+            return False
+        self._touch(node)
+        return True
+
     def commit(self, landing: Landing) -> None:
         """The landing's reads settled on every rank: its pages are offered."""
         for node in landing._new_nodes:
@@ -412,6 +449,7 @@ class StageLayoutStore:
             node.window, node.window_landing = ids, False
         self._unpin(landing.end)
         self._touch(landing.end)
+        self._drop_superseded_windows(landing.end)
         self.stats["landed"] += 1
         self.stats["landed_pages"] += len(landing.new_pages)
         self.stats["reused_pages"] += landing.first_new_page
@@ -444,10 +482,18 @@ class StageLayoutStore:
             level = node.children
         landing = node is not None and node.landing
         stored = bool(path)
+        # The request's prompt holds a stored branch to its end: the prefill
+        # has all of it once the request ran, offered or not.
+        whole = path[-1] if path and not path[-1].children else None
         if self.window_pages:
             while path and path[-1].window is None:
                 path.pop()
         self.stats["matched"] += bool(path)
+        if whole is not None:
+            self._hand_back(whole)
+        elif path:
+            # It parts from a longer branch, whose rest stays the only copy.
+            self._touch(path[-1])
         if not path:
             self.stats[
                 "miss_no_window"
@@ -457,7 +503,6 @@ class StageLayoutStore:
                 else "miss_not_stored"
             ] += 1
             return None
-        self._touch(path[-1])
         return Match(
             end=path[-1],
             pages=[node.page_id for node in path],
@@ -525,6 +570,54 @@ class StageLayoutStore:
         self._clock += 1
         while node is not None:
             node.stamp = self._clock
+            node = node.parent
+
+    def _hand_back(self, leaf: _Page) -> None:
+        """A request takes the branch that ends at ``leaf`` back to the
+        prefill, which holds it from then on (it had it, pulls it or computes
+        it) and pushes it again before it drops it. The store extends the
+        prefill's host RAM and is not a copy of it: when room is needed, what
+        the prefill holds goes first, the branch taken back last before any
+        other, since the prefill keeps that one longest. The pages stay until
+        then, so that the next push of the branch brings only its new end.
+        Up to where another branch shares the path, which keeps its own age;
+        ``retain`` and ``commit`` make the branch the only copy again."""
+        self.stats["handed_back"] += 1
+        self._clock += 1
+        node = leaf
+        while node is not None and len(node.children) <= 1:
+            node.stamp = -self._clock
+            node = node.parent
+
+    def _drop_superseded_windows(self, end: _Page) -> None:
+        """Give back the windows above ``end`` that a later window in the same
+        resume stride of this path supersedes. A request that follows the path
+        resumes at its end; one that leaves it earlier resumes at the last
+        window of an earlier stride, and computes less than a stride again.
+        Every turn of a conversation is pushed with the window at its end, a
+        few pages below the one before: kept, those windows fill the pool
+        with a fraction of its pages used. A window stays where paths part,
+        and while an offer or a landing holds it."""
+        stride = self.resume_stride_pages
+        if not stride or not self.window_pages:
+            return
+        later = None
+        node = end
+        while node is not None:
+            if node.window is not None:
+                index = (node.depth - 1) // stride
+                if (
+                    later == index
+                    and len(node.children) == 1
+                    and not node.pins
+                    and not node.landing
+                    and not node.window_landing
+                ):
+                    self._windows.give(node.window)
+                    node.window = None
+                    self.stats["superseded_windows"] += 1
+                else:
+                    later = index
             node = node.parent
 
     def _drop(self, node: _Page) -> None:

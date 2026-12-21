@@ -193,6 +193,9 @@ _PUSH_LEAD_POOL_FRACTION = 0.25
 # Arbitrary: how many of the coldest host-backed leaves a stage looks at for
 # its proposals of a slot; what eviction left of one session is several.
 _PICK_FROM_COLDEST = 16
+# Arbitrary: how many of the coldest leaves a stage walks to find the ones
+# within its lead; a lead of a quarter of the pool is a few dozen branches.
+_LEAD_FROM_COLDEST = 96
 
 
 class _Candidate(msgspec.Struct):
@@ -386,11 +389,16 @@ class StagePushOps:
                 self._tracer, req, match, recalled=on_decode, peer=peers is not None
             )
         node = leaf_of(self._ctx.cache, node_id)
+        if node is not None and bootstrap:
+            # The request takes its branch back. The decode's store extends
+            # this host pool and is no copy of it: what it offered a request,
+            # recalled or not, it drops first when it needs room. So the branch
+            # counts as held here alone and is pushed again before it leaves;
+            # a push of what the store still has moves only its new end.
+            self._pushed_len.pop(node, None)
+            self._covered.difference_update(path_nodes(self._ctx.cache, node))
         if node is not None and peers is not None:
             self._routes[node] = peers
-            if on_decode:
-                self._pushed_len[node] = path_token_count(self._ctx.cache, node)
-                self._covered.update(path_nodes(self._ctx.cache, node))
 
     def release_all(self) -> None:
         if self._pushes:
@@ -410,17 +418,77 @@ class StagePushOps:
         Begun with ``_PUSH_LEAD_POOL_FRACTION`` of the pool still free, it
         is stored before the pool is full."""
         ctx = self._ctx
-        # Set, the free room at which pushes start; unset, a share of the
-        # pool, or the floor for prompts of a few thousand tokens.
-        lead = tpu_envs.SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS.get() or max(
-            prefill_dram_victim_pusher._PUSH_FULL_FREE_TOKENS,
-            int(_PUSH_LEAD_POOL_FRACTION * ctx.host_pool.size),
-        )
+        lead, _ = self._lead()
         return ctx.host_pool.available_size() < lead or (
             ctx.swa_host_pool is not None
             and ctx.swa_host_pool.available_size()
             < prefill_dram_victim_pusher._PUSH_SWA_FREE_WINDOWS * ctx.window_tokens
         )
+
+    def _lead(self) -> Tuple[int, int]:
+        """(tokens, windows) of the host pools that are kept either free or
+        on the decode already, counted from the cold end."""
+        ctx = self._ctx
+        # Set, the lead in tokens; unset, a share of the pool, or the floor
+        # for prompts of a few thousand tokens.
+        tokens = tpu_envs.SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS.get() or max(
+            prefill_dram_victim_pusher._PUSH_FULL_FREE_TOKENS,
+            int(_PUSH_LEAD_POOL_FRACTION * ctx.host_pool.size),
+        )
+        if ctx.swa_host_pool is None or not ctx.window_tokens:
+            return tokens, 0
+        windows = max(
+            prefill_dram_victim_pusher._PUSH_SWA_FREE_WINDOWS,
+            int(_PUSH_LEAD_POOL_FRACTION * ctx.swa_host_pool.size)
+            // ctx.window_tokens,
+        )
+        return tokens, windows
+
+    def _own_tokens(self, leaf: Any) -> int:
+        """Tokens of the path of ``leaf`` no other branch shares: what host
+        eviction frees with it."""
+        tokens = 0
+        for node in path_nodes(self._ctx.cache, leaf):
+            if len(node.children) > 1:
+                break
+            tokens += len(node.key)
+        return tokens
+
+    def _about_to_leave(self, cold: List[Tuple[Any, bool]]) -> List[Any]:
+        """The leaves to push now, of ``cold`` (coldest first, with whether
+        the decode holds each): those host eviction reaches before the lead
+        (``_lead``) is freed. The decode's store extends this pool and is no
+        copy of it, so a branch is pushed when it is about to leave host RAM
+        and not while it is warm here: pushed warm, the branches the prefill
+        still held took the store (seen: 70% of the tokens the store offered
+        back were in the prefill's own pools, and prompts of 600K tokens
+        left the store within minutes of their push). What the decode
+        already holds of the cold end is room that needs no push."""
+        ctx = self._ctx
+        lead, window_lead = self._lead()
+        room = ctx.host_pool.available_size()
+        windows = (
+            ctx.swa_host_pool.available_size() // ctx.window_tokens
+            if window_lead
+            else 0
+        )
+        stride = getattr(ctx.cache.tree_core, "swa_resume_stride", 0)
+        leaves: List[Any] = []
+        # Every slot walks this list; a lead is a few dozen branches.
+        for node, held in cold[:_LEAD_FROM_COLDEST]:
+            if room >= lead and windows >= window_lead:
+                break
+            tokens = self._own_tokens(node)
+            if not held:
+                whole = self._held_whole(node)
+                if whole is not None and self._pushed_len.get(node) == whole:
+                    # Declined for good at this length: eviction takes it,
+                    # and no push makes room of it.
+                    continue
+                leaves.append(node)
+            room += tokens
+            windows += 1 + (tokens // stride if stride else 0)
+        return leaves
 
     def _pages_of(self, node: Any) -> Optional[Tuple[array, List[int], List[int]]]:
         """(path tokens, host pages, window pages) of a leaf held whole in
@@ -613,12 +681,17 @@ class StagePushOps:
             return []
         busy = {push.leaf for push in self._pushes.values()}
         cache = self._ctx.cache
-        leaves = []
+        # (leaf, whether the decode holds it or is being sent it) of all that
+        # host eviction can take.
+        cold = []
         for node, (ranks, endpoints) in list(self._routes.items()):
             pushable = is_live_host_backed_leaf(cache, node)
             if pushable is None:
                 self._routes.pop(node, None)
-            if not pushable or node in busy or len(endpoints) < ranks:
+            if not pushable or len(endpoints) < ranks:
+                continue
+            if node in busy:
+                cold.append((node, True))
                 continue
             if self._in_use(node):
                 # Its request is still being prefilled or sent. Pushed at this
@@ -629,18 +702,18 @@ class StagePushOps:
                 # request uses, so nothing is lost by waiting.
                 self.stats["skipped_in_use"] += 1
                 continue
-            if node in self._covered:
-                # The decode would read no page of it: the push would only
-                # keep the path host-locked until the unread registration's
-                # native deadline (seen: 120 s for each of 9 such pushes).
-                continue
-            leaves.append(node)
-        leaves.sort(key=lambda node: node.last_access_time)
+            # A leaf the decode holds is not pushed: it would read no page
+            # of it, and the push would only keep the path host-locked until
+            # the unread registration's native deadline (seen: 120 s for each
+            # of 9 such pushes).
+            cold.append((node, node in self._covered))
+        # Coldest first, the order in which eviction takes them.
+        cold.sort(key=lambda entry: entry[0].last_access_time)
         picked: List[Tuple[str, _Candidate]] = []
         short_of_room = 0
         start = 0
         # Every slot walks this list: only the coldest few are looked at.
-        leaves = leaves[:_PICK_FROM_COLDEST]
+        leaves = self._about_to_leave(cold)[:_PICK_FROM_COLDEST]
         while start < len(leaves) and len(picked) < limit:
             # Leaves of one access time are ordered by content, which is the
             # same on every stage.

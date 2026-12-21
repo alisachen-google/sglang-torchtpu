@@ -372,6 +372,7 @@ def _stage_decode_extension(
         page_size=page_size,
         log_stats=lambda stats: _log_nonzero(stats, "stage landing", last_log),
         tracer=_tracer_for(manager),
+        resume_stride_tokens=srt_envs.SGLANG_HICACHE_SWA_RESUME_STRIDE.get(),
     )
 
     return DecodeDramOffloadExtension(
