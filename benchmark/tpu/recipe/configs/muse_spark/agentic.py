@@ -258,6 +258,10 @@ _PP_CHUNK_TARGET_MS = "182"
 # Draft KV crosses from 8 heads on one TensorCore to one head per decode rank; fp8 token-major
 # pages pack two heads into each word, which the transfer cannot split.
 _PP_DRAFT_KV_DTYPE = "bfloat16"
+# Host RAM per decode rank for branches the PP8 prefill pushes: 160 GB of a host
+# whose decode stands at about 690 of 900 GB. A rank holds one stage; the last one,
+# with the bf16 draft window, sizes them all.
+_PP_STAGE_STORE_GB = "20"
 _OFFLOAD_ENV = "SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM"
 # The P/D decode drafts with the fused DFlash2 step kernels: the draft step, its fp8 head
 # with exact top-k, and the draft KV write each run as one program. Verify widths the
@@ -346,9 +350,11 @@ def _apply_pp_prefill(config: dict, mode: str) -> None:
     args, env = config["server_args"], config["runtime_env"]
     args["speculative_draft_kv_cache_dtype"] = _PP_DRAFT_KV_DTYPE
     env["SGLANG_RAIDEN_PIPELINE_TRANSFER"] = "1"
-    # The offload refuses pipeline parallelism.
-    env[_OFFLOAD_ENV] = "0"
+    # The stages extend their host cache into the decode's DRAM, in a store of
+    # their own beside the decode's HiCache.
+    env[_OFFLOAD_ENV] = "1"
     if mode != "prefill":
+        env["SGLANG_PD_OFFLOAD_STAGE_STORE_GB"] = _PP_STAGE_STORE_GB
         return
     for key in list(env):
         if key.startswith(("SGLANG_TPU_MUSE_MK_", "SGLANG_TPU_MK_")):
@@ -386,6 +392,8 @@ def _apply_pp_prefill(config: dict, mode: str) -> None:
         SGLANG_TPU_MUSE_PP_PREFILL="1",
         SGLANG_PP_LAYER_PARTITION="7,8,8,8,8,8,8,7",
         SGLANG_TPU_PP_CHUNK_TARGET_MS=_PP_CHUNK_TARGET_MS,
+        # Keep a window to resume from every 32K tokens; those are pushed too.
+        SGLANG_HICACHE_SWA_HOST_KEEP_CHAINED="1",
         # The expert-sorted gather hides under the first expert dot on SparseCore.
         LIBTPU_INIT_ARGS=" ".join(
             [*flags, "--xla_tpu_offload_gather_to_sparsecore=true"]
@@ -395,12 +403,7 @@ def _apply_pp_prefill(config: dict, mode: str) -> None:
 
 def _check_pp_prefill(config: dict, mode: str) -> None:
     """Fail before the model load on overrides (MUSE_PD_*_JSON) written for a TP8 prefill."""
-    args, env = config["server_args"], config["runtime_env"]
-    if env.get(_OFFLOAD_ENV) == "1" or os.environ.get(_OFFLOAD_ENV) == "1":
-        raise ValueError(
-            f"{_OFFLOAD_ENV}=1 does not run with MUSE_PD_PREFILL=pp: pipeline "
-            "parallelism is refused by the offload"
-        )
+    args = config["server_args"]
     if mode == "prefill":
         shape = tuple(args.get(k) for k in ("tp_size", "ep_size", "pp_size"))
         if shape != (1, 1, 8):

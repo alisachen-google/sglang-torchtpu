@@ -24,6 +24,11 @@ host page ids, so it moves for the same page ids as the window, through its
 own host pool, and settles with it: a window without its draft window is not
 used. Both roles must move it or neither (``draft_window_mismatch``).
 
+A pipeline-parallel prefill's stages hold other block layouts than a
+tensor-parallel decode rank. Such a decode keeps each stage's pages in a pool
+of that stage's layout (``bind_stage_pools``): a stage pushes to and pulls
+from the rank that hosts its pool, with the same messages marked by stage.
+
 A pair that cannot offload fails its requests with the reason instead of
 running without the offload (``peer_switch_mismatch``, ``resharding_refusal``).
 """
@@ -49,9 +54,18 @@ from typing import (
 import msgspec
 import zmq
 
+from sglang_tpu.disaggregation.decode_dram_offload.decode_stage_branches import (
+    StagePush,
+)
 from sglang_tpu.disaggregation.decode_dram_offload.host_page_metadata import (
     HostPageMetadata,
     discard_host_page_metadata,
+)
+from sglang_tpu.disaggregation.decode_dram_offload.stage_layout_store import (
+    StagePoolLayout,
+    hosting_rank,
+    pack_tokens,
+    unpack_tokens,
 )
 from sglang_tpu.disaggregation.raiden import sender as raiden_sender
 from sglang_tpu.disaggregation.raiden.common import _tcp_endpoint, logger
@@ -142,6 +156,8 @@ class PrefixRegistration(msgspec.Struct, frozen=True):
     page_metadata: List[bytes] = msgspec.field(default_factory=list)
     swa_page_metadata: List[bytes] = msgspec.field(default_factory=list)
     draft_swa_uuid: int = 0
+    # Draft sidecars of a pipeline stage, under the same UUIDs and page ids.
+    draft_endpoint: str = ""
     draft_swa_endpoint: str = ""
 
     @property
@@ -181,6 +197,68 @@ class _OfferState(msgspec.Struct):
     advertised_via_bootstrap: bool = False
 
 
+class StagePushPart(msgspec.Struct, frozen=True):
+    """Decode: one stage's share of a pushed branch, as the receiver reads it."""
+
+    seq: int
+    stage: int
+    ack_endpoint: str
+    blocks: List[int]
+    swa_blocks: List[int]
+    uuid: int
+    address: str
+    swa_address: str
+    layout: StagePoolLayout
+    swa_layout: StagePoolLayout
+    # The stage's draft sidecars, None on a stage without draft layers.
+    draft_address: str = ""
+    draft_layout: Optional[StagePoolLayout] = None
+    draft_swa_address: str = ""
+    draft_swa_layout: Optional[StagePoolLayout] = None
+    # The pages each window of ``swa_blocks`` ends after; () for one window,
+    # at the end.
+    window_ends: Tuple[int, ...] = ()
+
+    @classmethod
+    def of(cls, push: VictimPush) -> StagePushPart:
+        def layout(tensors: list, page_bytes: int, window: bool) -> StagePoolLayout:
+            return StagePoolLayout(
+                stage=push.stage,
+                stages=push.stages,
+                tensors=tuple(
+                    (str(d), tuple(int(x) for x in shape)) for d, shape in tensors
+                ),
+                page_bytes=page_bytes,
+                window=window,
+            )
+
+        return cls(
+            seq=push.seq,
+            stage=push.stage,
+            ack_endpoint=push.ack_endpoint,
+            blocks=list(push.blocks),
+            swa_blocks=list(push.swa_blocks),
+            window_ends=tuple(push.window_ends),
+            uuid=push.uuid,
+            address=push.address,
+            swa_address=push.swa_address,
+            layout=layout(push.layout, push.page_bytes, False),
+            swa_layout=layout(push.swa_layout, push.swa_page_bytes, True),
+            draft_address=push.draft_address,
+            draft_layout=(
+                layout(push.draft_layout, push.draft_page_bytes, False)
+                if push.draft_address
+                else None
+            ),
+            draft_swa_address=push.draft_swa_address,
+            draft_swa_layout=(
+                layout(push.draft_swa_layout, push.draft_swa_page_bytes, True)
+                if push.draft_swa_address
+                else None
+            ),
+        )
+
+
 class DramOffloadChannel:
     # Shares the manager's listener socket, state lock and room bookkeeping,
     # so it takes the manager itself. Built early in the manager's __init__:
@@ -202,6 +280,9 @@ class DramOffloadChannel:
         # Set once the L2 extension bound the pools: only then does this
         # engine know whether it moves a draft window.
         self._host_pools_bound = False
+        # A pipeline stage's sidecar of a draft's full-attention KV, addressed
+        # by the page ids of the full pool.
+        self._draft_full_pool: Any = None
         # This engine's native host reads by request id, as source or as
         # destination: None while the transport may still read or write the pages,
         # then whether the read succeeded. A room's reads outlive its cleanup
@@ -221,6 +302,15 @@ class DramOffloadChannel:
         self._prefix_missing: set = set()
         # Push, decode: pushes received and not yet taken, by (prefill, seq).
         self._pushes: Dict[Tuple[str, int], VictimPush] = {}
+        # A pipeline-parallel prefill's pushes, by (prefill, seq), and the
+        # pools in its stages' layouts (decode_stage_branches.StagePoolSet).
+        self._stage_pushes: Dict[Tuple[str, int], StagePush] = {}
+        self._stage_pools: Any = None
+        # Decode: the page ids a room offers out of the stage pools.
+        self._stage_offers: Dict[int, _OfferState] = {}
+        # Pipeline stage: the decode ranks that asked for a room's KV, as
+        # (ranks of the decode, {rank: endpoint}); a push goes to them.
+        self._stage_peers: Dict[int, Tuple[int, Dict[int, str]]] = {}
 
     @property
     def _lock(self) -> Any:
@@ -240,26 +330,36 @@ class DramOffloadChannel:
         self._recalls.pop(room, None)
         self._covered_pages.pop(room, None)
         self._offers.pop(room, None)
-        for req_id in (
-            self.prefix_req_id(room),
-            self.prefix_req_id(room, swa=True),
-            self.prefix_req_id(room, draft=True),
-        ):
-            if self._reads.get(req_id) is not None:
-                del self._reads[req_id]
+        self._stage_offers.pop(room, None)
+        # A leaf's route keeps its own reference to the peers.
+        self._stage_peers.pop(room, None)
+        for req_id in [
+            req_id
+            for req_id, done in self._reads.items()
+            if done is not None and self._is_prefix_read(req_id, room)
+        ]:
+            del self._reads[req_id]
+
+    def _is_prefix_read(self, req_id: str, room: int) -> bool:
+        return req_id.startswith(f"{room}#px")
 
     def _send(self, *, endpoint: str, message: Any) -> bool:
+        return self._send_frames(
+            endpoint, message.to_frames(), what=type(message).__name__
+        )
+
+    def _send_frames(self, endpoint: str, frames: List[bytes], *, what: str) -> bool:
         # A peer that cannot be reached costs only this recall or push; the
         # heartbeat fails the peer's rooms.
         try:
-            self._mgr._send_multipart_locked(endpoint, message.to_frames())
+            self._mgr._send_multipart_locked(endpoint, frames)
         except zmq.ZMQError as exc:
             if exc.errno not in raiden_sender.ROOM_SCOPED_SEND_ERRNOS:
                 raise
             logger.warning(
                 "RaidenKVManager rank%d: %s to %s failed (errno %s): %s",
                 self._mgr.attn_tp_rank,
-                type(message).__name__,
+                what,
                 endpoint,
                 exc.errno,
                 exc,
@@ -275,17 +375,21 @@ class DramOffloadChannel:
         swa: Any = None,
         draft_swa: Any = None,
         *,
+        draft_full: Any = None,
         retain_metadata: bool = True,
     ) -> None:
         """Bind the host pools whose pages move. ``draft_swa`` is the host
         pool of a windowed draft's DRAFT_SWA sidecar, whose pages are the
-        ``swa`` pool's page ids; None without such a draft."""
+        ``swa`` pool's page ids; None without such a draft. ``draft_full`` is
+        a pipeline stage's sidecar of a draft's full-attention KV, whose pages
+        are the ``full`` pool's page ids; only the stages move one."""
         if draft_swa is not None and swa is None:
             raise ValueError(
                 "a draft window sidecar needs the SWA host pool it follows"
             )
         with self._lock:
             self._host_pools = (full, swa, draft_swa)
+            self._draft_full_pool = draft_full
             self._host_metadata = (
                 HostPageMetadata(full, retain=retain_metadata),
                 HostPageMetadata(swa, retain=retain_metadata),
@@ -340,17 +444,25 @@ class DramOffloadChannel:
                 if pool is not None
             )
 
-    def _host_pool(self, swa: bool, draft: bool = False) -> Any:
+    def _host_pool(
+        self, swa: bool, draft: bool = False, draft_full: bool = False
+    ) -> Any:
         """The full host pool, the SWA one with ``swa``, or the draft's window
-        sidecar with ``draft``. The sidecar's pages are the SWA pool's page ids."""
+        sidecar with ``draft``. The sidecar's pages are the SWA pool's page ids.
+        With ``draft_full``, a stage's sidecar of the draft's full KV, at the
+        full pool's page ids."""
+        if draft_full:
+            return self._draft_full_pool
         return self._host_pools[2 if draft else int(swa)]
 
-    def _host_transfer(self, swa: bool, draft: bool = False):
-        return self._host_pool(swa, draft).transfer
+    def _host_transfer(self, swa: bool, draft: bool = False, draft_full: bool = False):
+        return self._host_pool(swa, draft, draft_full).transfer
 
-    def host_control_address(self, *, swa: bool = False, draft: bool = False) -> str:
+    def host_control_address(
+        self, *, swa: bool = False, draft: bool = False, draft_full: bool = False
+    ) -> str:
         """Where a peer reads this engine's registered host pages from."""
-        transfer = self._host_transfer(swa, draft)
+        transfer = self._host_transfer(swa, draft, draft_full)
         return transfer.host_control_address(self._mgr.local_ip)
 
     def register_host_read(
@@ -361,14 +473,16 @@ class DramOffloadChannel:
         *,
         swa: bool = False,
         draft: bool = False,
+        draft_full: bool = False,
     ) -> bool:
         """Register this engine's host ``pages`` (of its SWA pool with ``swa``,
-        of the draft's window sidecar with ``draft``) as the source of a
+        of the draft's window sidecar with ``draft``, of its full-attention
+        one with ``draft_full``) as the source of a
         peer's read. An accepted registration keeps the pages owned by the
         native read until it settles."""
         with self._lock:
             return self._register_host_read_locked(
-                req_id, uuid, pages, swa=swa, draft=draft
+                req_id, uuid, pages, swa=swa, draft=draft, draft_full=draft_full
             )
 
     def _register_host_read_locked(
@@ -379,8 +493,9 @@ class DramOffloadChannel:
         *,
         swa: bool = False,
         draft: bool = False,
+        draft_full: bool = False,
     ) -> bool:
-        transfer = self._host_transfer(swa, draft)
+        transfer = self._host_transfer(swa, draft, draft_full)
         try:
             transfer.register_read(req_id, uuid, pages)
         except Exception as exc:  # noqa: BLE001 - the caller declines the transfer
@@ -400,17 +515,33 @@ class DramOffloadChannel:
         *,
         swa: bool = False,
         draft: bool = False,
+        draft_full: bool = False,
     ) -> bool:
         """Read a peer's registered host pages into this engine's host pages
         (of its SWA pool with ``swa``, of the draft's window sidecar with
-        ``draft``)."""
+        ``draft``, of its full-attention one with ``draft_full``)."""
+        pool = self._host_pool(swa, draft, draft_full)
+        return self._start_read(
+            req_id, uuid, endpoint, remote, local, pool.transfer, pool=pool
+        )
+
+    def _start_read(
+        self,
+        req_id: str,
+        uuid: int,
+        endpoint: str,
+        remote: List[int],
+        local: List[int],
+        transfer: Any,
+        *,
+        pool: Any = None,
+    ) -> bool:
         with self._lock:
             if self._mgr._room_of(req_id) in self._mgr._aborted:
                 return False
-            pool = self._host_pool(swa, draft)
-            transfer = pool.transfer
             try:
-                discard_host_page_metadata(pool, local)
+                if pool is not None:
+                    discard_host_page_metadata(pool, local)
                 transfer.start_read(req_id, uuid, endpoint, remote, local)
             except Exception as exc:  # noqa: BLE001 - the caller gives the read up
                 logger.warning("Cannot start host read %s: %s", req_id, exc)
@@ -423,6 +554,309 @@ class DramOffloadChannel:
         """An optional fast path for a declined push. Raiden registrations drain
         through their native completion or transfer deadline."""
         return
+
+    # ----- stage-layout pools of a pipeline-parallel prefill, decode side -----------
+
+    def bind_stage_pools(self, pools: Any) -> None:
+        with self._lock:
+            self._stage_pools = pools
+
+    def start_stage_read(
+        self,
+        req_id: str,
+        uuid: int,
+        endpoint: str,
+        remote: List[int],
+        local: List[int],
+        *,
+        stage: int,
+        swa: bool = False,
+        draft: bool = False,
+    ) -> bool:
+        """Read a prefill stage's registered host pages into the pool this
+        rank keeps in that stage's layout."""
+        return self._start_read(
+            req_id,
+            uuid,
+            endpoint,
+            remote,
+            local,
+            self._stage_pools.transfer(stage, swa=swa, draft=draft),
+        )
+
+    def received_stage_pushes(self) -> Dict[Tuple[str, int], StagePush]:
+        """A pipeline-parallel prefill's pushes received and not yet taken."""
+        with self._lock:
+            return dict(self._stage_pushes)
+
+    def take_stage_push(self, key: Tuple[str, int]) -> Optional[StagePush]:
+        with self._lock:
+            return self._stage_pushes.pop(key, None)
+
+    def offer_stage_prefix(
+        self, room: int, page_ids: Sequence[int], window_ids: Sequence[int] = ()
+    ) -> None:
+        """Offer the page ids of the room's stored prefix: the same ids in
+        every stage pool, so every stage asks its hosting rank for them."""
+        with self._lock:
+            if page_ids and room not in self._mgr._aborted:
+                self._stage_offers[room] = _OfferState(
+                    pages=[int(x) for x in page_ids],
+                    swa_pages=[int(x) for x in window_ids],
+                )
+
+    def stage_offer_locked(self, room: int) -> Tuple[List[int], List[int]]:
+        """The page ids the room's request for KV names to the stages."""
+        offer = self._stage_offers.get(room)
+        return ([], []) if offer is None else (offer.pages, offer.swa_pages)
+
+    def _on_stage_prefix_pull(self, req: PrefixPull) -> None:
+        """A stage asks for its share of offered pages; any refusal answers
+        with uuid 0, so the stage lets the prefill compute the prompt."""
+        room, stage = req.room, req.stage
+        registration = PrefixRegistration()
+        with self._lock:
+            offer = self._stage_offers.get(room)
+            wanted = (
+                offer.pages[req.first_page : req.first_page + req.num_pages]
+                if offer is not None
+                else []
+            )
+            if room in self._mgr._aborted or len(wanted) != req.num_pages:
+                logger.warning(
+                    "RaidenKVManager rank%d room %s: stage %d PREFIX_PULL for "
+                    "pages [%d, %d) cannot be served, refusing",
+                    self._mgr.attn_tp_rank,
+                    room,
+                    stage,
+                    req.first_page,
+                    req.first_page + req.num_pages,
+                )
+            else:
+                registration = self._register_stage_pull_locked(
+                    room, stage, wanted, offer.swa_pages
+                )
+        self._send(
+            endpoint=req.reply_endpoint,
+            message=PrefixReady(
+                room=room,
+                uuid=registration.uuid,
+                endpoint=registration.endpoint,
+                swa_uuid=registration.swa_uuid,
+                swa_endpoint=registration.swa_endpoint,
+                draft_endpoint=registration.draft_endpoint,
+                draft_swa_endpoint=registration.draft_swa_endpoint,
+            ),
+        )
+
+    def _register_stage_pull_locked(
+        self, room: int, stage: int, pages: List[int], window: List[int]
+    ) -> PrefixRegistration:
+        pools = self._stage_pools
+        if pools is None or not pools.has(stage):
+            # This rank hosts no pool of that stage.
+            return PrefixRegistration()
+        # (window, draft sidecar, pages): a sidecar is registered at the page
+        # ids, and under the UUID, of the pool it follows.
+        wanted = [(False, False, pages)]
+        if window:
+            wanted.append((True, False, window))
+        if pools.has(stage, draft=True):
+            wanted.append((False, True, pages))
+        if window and pools.has(stage, swa=True, draft=True):
+            wanted.append((True, True, window))
+        uuids = {
+            swa: secrets.randbelow((1 << 63) - 1) + 1
+            for swa in {swa for swa, _, _ in wanted}
+        }
+        endpoints = {}
+        for swa, draft, part in wanted:
+            transfer = pools.transfer(stage, swa=swa, draft=draft)
+            req_id = self.stage_prefix_req_id(room, stage, swa=swa, draft=draft)
+            try:
+                transfer.register_read(req_id, uuids[swa], part)
+            except Exception as exc:  # noqa: BLE001 - the stage computes instead
+                logger.warning("Cannot register host read %s: %s", req_id, exc)
+                # An accepted registration stays owned by its native read.
+                return PrefixRegistration()
+            self._reads[req_id] = None
+            self._read_transfers[req_id] = transfer
+            endpoints[(swa, draft)] = transfer.host_control_address(self._mgr.local_ip)
+        return PrefixRegistration(
+            uuid=uuids[False],
+            endpoint=endpoints[(False, False)],
+            swa_uuid=uuids.get(True, 0),
+            swa_endpoint=endpoints.get((True, False), ""),
+            draft_endpoint=endpoints.get((False, True), ""),
+            draft_swa_endpoint=endpoints.get((True, True), ""),
+        )
+
+    @staticmethod
+    def stage_prefix_req_id(
+        room: int, stage: int, *, swa: bool = False, draft: bool = False
+    ) -> str:
+        # Room-shaped, like prefix_req_id; the stage keeps a rank that hosts
+        # several stages apart.
+        return f"{room}#px{'s' * swa}{'d' * draft}.s{stage}"
+
+    # ----- pipeline-parallel prefill, stage side --------------------------------------
+
+    def pipeline_consumer_fields(self, room: int) -> Dict[str, Any]:
+        """Decode: what a room's pipeline request adds for the offload, the
+        same to every stage: the offered page ids name a page in every stage
+        pool."""
+        with self._lock:
+            pages, window = self.stage_offer_locked(room)
+            return dict(kv_offload=True, offer=list(pages), offer_window=list(window))
+
+    def on_pipeline_request(
+        self, room: int, endpoint: str, consumer: Dict[str, Any]
+    ) -> None:
+        """Stage: a decode rank asked for the room's KV. Record the rank, and
+        the prefix it offers before the room can leave bootstrap."""
+        with self._lock:
+            ranks = int(consumer["attn_tp_size"])
+            peers = self._stage_peers.setdefault(room, (ranks, {}))
+            peers[1][int(consumer["attn_tp_rank"])] = endpoint
+            offer = consumer.get("offer")
+            if offer and room not in self._mgr._aborted:
+                self.accept_prefix_offer_locked(
+                    room, offer, consumer.get("offer_window") or []
+                )
+
+    def stage_decode_peers(self, room: int) -> Optional[Tuple[int, Dict[int, str]]]:
+        with self._lock:
+            return self._stage_peers.get(room)
+
+    def ask_stage_prefix_pull(
+        self, room: int, first_page: int, num_pages: int, *, stage: int
+    ) -> bool:
+        """Ask the decode rank that hosts this stage's pool to register the
+        stage's share of offered pages [first_page, +num_pages)."""
+        with self._lock:
+            peers = self._stage_peers.get(room)
+            if room in self._mgr._aborted or peers is None:
+                return False
+            endpoint = peers[1].get(hosting_rank(stage, peers[0]))
+        if endpoint is None:
+            return False
+        return self._send(
+            endpoint=endpoint,
+            message=PrefixPull(
+                room=room,
+                first_page=first_page,
+                num_pages=num_pages,
+                stage=stage,
+                reply_endpoint=_tcp_endpoint(
+                    ip=self._mgr.local_ip, port=self._mgr.rank_port
+                ),
+            ),
+        )
+
+    def send_stage_push(
+        self,
+        *,
+        peers: Tuple[int, Dict[int, str]],
+        prefill: str,
+        seq: int,
+        stage: int,
+        stages: int,
+        tokens: List[int],
+        blocks: List[int],
+        swa_blocks: Sequence[int],
+        uuid: int,
+        extra_key: Optional[str],
+        cache_salt: Optional[str],
+        window_pages: int,
+        layout: StagePoolLayout,
+        swa_layout: Optional[StagePoolLayout],
+        draft_layout: Optional[StagePoolLayout] = None,
+        draft_swa_layout: Optional[StagePoolLayout] = None,
+        window_ends: Sequence[int] = (),
+        announce: bool = False,
+    ) -> bool:
+        """Offer this stage's registered host pages to the decode rank that
+        hosts its pool. Stage zero also sends the branch's tokens to every
+        decode rank, which is what the ranks agree on."""
+        ranks, endpoints = peers
+        host = hosting_rank(stage, ranks)
+        with self._lock:
+            self._replies[seq] = None
+        ack_endpoint = _tcp_endpoint(ip=self._mgr.local_ip, port=self._mgr.rank_port)
+
+        # Packed: a prompt of hundreds of thousands of tokens goes to every
+        # decode rank from the thread that launches the stage's steps.
+        token_bytes = pack_tokens(tokens) if stage == 0 else b""
+
+        def wire(pool_layout: Optional[StagePoolLayout]) -> list:
+            return [
+                [d, list(shape)]
+                for d, shape in (pool_layout.tensors if pool_layout else ())
+            ]
+
+        def message(carries_pages: bool) -> VictimPush:
+            return VictimPush(
+                prefill=prefill,
+                seq=seq,
+                ack_endpoint=ack_endpoint,
+                tokens=[],
+                token_bytes=token_bytes,
+                blocks=list(blocks) if carries_pages else [],
+                uuid=uuid if carries_pages else 0,
+                address=self.host_control_address() if carries_pages else "",
+                swa_blocks=list(swa_blocks) if carries_pages else [],
+                swa_address=(
+                    self.host_control_address(swa=True)
+                    if carries_pages and swa_blocks
+                    else ""
+                ),
+                extra_key=extra_key,
+                cache_salt=cache_salt,
+                window_ends=list(window_ends),
+                announce=announce,
+                stage=stage,
+                stages=stages,
+                window_pages=window_pages,
+                layout=wire(layout) if carries_pages else [],
+                page_bytes=layout.page_bytes if carries_pages else 0,
+                swa_layout=wire(swa_layout) if carries_pages else [],
+                swa_page_bytes=(
+                    swa_layout.page_bytes if carries_pages and swa_layout else 0
+                ),
+                **(
+                    dict(
+                        draft_address=self.host_control_address(draft_full=True),
+                        draft_layout=wire(draft_layout),
+                        draft_page_bytes=draft_layout.page_bytes,
+                    )
+                    if carries_pages and draft_layout is not None
+                    else {}
+                ),
+                **(
+                    dict(
+                        draft_swa_address=self.host_control_address(draft=True),
+                        draft_swa_layout=wire(draft_swa_layout),
+                        draft_swa_page_bytes=draft_swa_layout.page_bytes,
+                    )
+                    if carries_pages and swa_blocks and draft_swa_layout is not None
+                    else {}
+                ),
+            )
+
+        ok = True
+        tokens_only = None
+        for rank in range(ranks) if stage == 0 else (host,):
+            endpoint = endpoints.get(rank)
+            if endpoint is None:
+                return False
+            if rank == host:
+                frames = message(True).to_frames()
+            else:
+                # The same for every other rank: a long prompt is encoded once.
+                tokens_only = tokens_only or message(False).to_frames()
+                frames = tokens_only
+            ok = ok and self._send_frames(endpoint, frames, what="VictimPush")
+        return ok
 
     def poll_host_reads(self, req_ids: Sequence[str]) -> Optional[bool]:
         """None while the transport may still read or write any of the reads' pages,
@@ -453,8 +887,6 @@ class DramOffloadChannel:
             pending = self.pending_host_reads_locked()
             if not pending:
                 return
-            with self._mgr._status_lock:
-                live_rooms = set(self._mgr.request_status)
             for req_id in pending:
                 transfer = self._read_transfers[req_id]
                 try:
@@ -470,12 +902,20 @@ class DramOffloadChannel:
                 transfer.forget_transfer(req_id)
                 del self._read_transfers[req_id]
                 room = self._mgr._room_of(req_id)
-                if room is not None and (status == "sent" or room not in live_rooms):
+                if room is not None and (
+                    status == "sent" or not self._is_live_room(room)
+                ):
                     # Nobody asks for the outcome of a recall's source or of a
                     # cleared room; a failed read fails neither role's room.
                     del self._reads[req_id]
                 else:
                     self._reads[req_id] = status != "failed"
+
+    def _is_live_room(self, room: int) -> bool:
+        # By membership: a pipeline stage's status table is a PPConsensusStore,
+        # which does not iterate.
+        with self._mgr._status_lock:
+            return room in self._mgr.request_status
 
     def _poll_kept_failing(self, req_id: str, exc: Exception) -> Optional[str]:
         """A poll that has raised for longer than the transfer deadline fails
@@ -501,8 +941,12 @@ class DramOffloadChannel:
     # ----- recall, prefill side (prefill_dram_prefix_puller.PrefillDramPrefixPuller) --------------
 
     @staticmethod
-    def prefix_req_id(room: int, *, swa: bool = False, draft: bool = False) -> str:
+    def prefix_req_id(
+        room: int, *, swa: bool = False, draft: bool = False, draft_full: bool = False
+    ) -> str:
         # Shaped like a chunk id so the manager's room bookkeeping covers it.
+        if draft_full:
+            return f"{room}#pxf"
         if draft:
             return f"{room}#pxd"
         return f"{room}#pxs" if swa else f"{room}#px"
@@ -576,6 +1020,16 @@ class DramOffloadChannel:
             if recall is not None:
                 recall.resolved = True
 
+    def publish_settled_rooms(self, rooms: Sequence[int]) -> None:
+        """Pipeline stage: let the rooms whose recall settled, or waited past
+        the bootstrap timeout, count as bootstrapped. Stage zero decides from
+        what every stage published and no stage polls its senders for it, so a
+        room the pipeline request could not publish is published here."""
+        with self._lock:
+            held = [room for room in rooms if room in self._recalls]
+        for room in held:
+            self._mgr.finish_bootstrap_if_decode_requested(room, allow_create=True)
+
     def ask_prefix_pull(
         self, room: int, first_page: int, num_pages: int
     ) -> Optional[str]:
@@ -619,6 +1073,7 @@ class DramOffloadChannel:
                     page_metadata=ready.page_metadata,
                     swa_page_metadata=ready.swa_page_metadata,
                     draft_swa_uuid=ready.draft_swa_uuid,
+                    draft_endpoint=ready.draft_endpoint,
                     draft_swa_endpoint=ready.draft_swa_endpoint,
                 )
 
@@ -641,9 +1096,9 @@ class DramOffloadChannel:
         # A late PREFIX_PULL must not register pages the queue relinquished;
         # it is still answered, with a refusal.
         with self._lock:
-            offer = self._offers.get(room)
-            if offer is not None:
-                offer.pages = offer.swa_pages = []
+            for offer in (self._offers.get(room), self._stage_offers.get(room)):
+                if offer is not None:
+                    offer.pages = offer.swa_pages = []
 
     def resident_prefix(self, room: int) -> Tuple[List[int], List[int]]:
         """Snapshot the pages for a separate bootstrap handshake.
@@ -685,6 +1140,9 @@ class DramOffloadChannel:
         # Any refusal answers with uuid 0, so the prefill computes the prompt
         # at once; a prefix read never fails the decode's own room.
         req = PrefixPull.from_frames(msg)
+        if req.stage >= 0:
+            self._on_stage_prefix_pull(req)
+            return
         room = req.room
         registration = PrefixRegistration()
         with self._lock:
@@ -738,6 +1196,13 @@ class DramOffloadChannel:
             # offer here, and the transfer drops their expiry at the deadline.
             # They can outlive the room's offer, which its cleanup forgets.
             for req_id in dropped:
+                self._withdraw_host_read_locked(req_id)
+
+    def withdraw_host_reads(self, req_ids: Sequence[str]) -> None:
+        """Forget the registrations no peer will read any more, instead of
+        holding them to the native deadline."""
+        with self._lock:
+            for req_id in req_ids:
                 self._withdraw_host_read_locked(req_id)
 
     def _withdraw_host_read_locked(self, req_id: str) -> None:
@@ -891,8 +1356,18 @@ class DramOffloadChannel:
 
     def _on_victim_push(self, msg: List[bytes]) -> None:
         push = VictimPush.from_frames(msg)
+        if push.token_bytes:
+            # On this listener thread, not in the decode's scheduler loop.
+            push.tokens = unpack_tokens(push.token_bytes)
         with self._lock:
-            self._pushes[(push.prefill, push.seq)] = push
+            if push.stages <= 0:
+                self._pushes[(push.prefill, push.seq)] = push
+                return
+            entry = self._stage_pushes.setdefault((push.prefill, push.seq), StagePush())
+            if push.token_bytes or push.tokens or (push.announce and push.stage == 0):
+                entry.header = push
+            if push.uuid:
+                entry.parts[push.stage] = StagePushPart.of(push)
 
     def _on_victim_tail_push(self, msg: List[bytes]) -> None:
         push = VictimTailPush.from_frames(msg)

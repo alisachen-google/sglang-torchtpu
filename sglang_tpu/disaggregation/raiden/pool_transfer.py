@@ -2072,6 +2072,7 @@ class RaidenPoolTransfer:
         record_trace_meta(mgr, str(room), room, len(full))
         endpoint = NetworkAddress(mgr.local_ip, mgr.rank_port).to_tcp()
         page_stripes = self._page_stripes()
+        offload = getattr(mgr, "dram_offload_channel", None)
         consumer = json.dumps(
             dict(
                 attn_tp_size=mgr.attn_tp_size,
@@ -2081,6 +2082,9 @@ class RaidenPoolTransfer:
                 prefix_len=int(prefix_len),
                 pool_count=len(self.pools),
                 **pool_ring_engine.consumer_fields(self),
+                # The KV offload to decode DRAM names the stored prefix it
+                # offers; that is apart from the prefix this decode holds.
+                **(offload.pipeline_consumer_fields(room) if offload else {}),
             )
         ).encode()
         for info in infos:
@@ -2193,6 +2197,11 @@ class RaidenPoolTransfer:
         mgr._require_frames(msg, MessageTag.PIPELINE_REQ, 4)
         if not self.producer:
             raise ValueError("A pipeline request must target a prefill worker")
+        offload = getattr(mgr, "dram_offload_channel", None)
+        if offload is not None:
+            # Before the request counts: an offered prefix holds the room in
+            # bootstrap until its recall settles.
+            offload.on_pipeline_request(room, msg[2].decode(), json.loads(msg[3]))
         is_first = not self.replies.get(room)
         self.replies.setdefault(room, {})[msg[2].decode()] = json.loads(msg[3])
         skip = self._prefix_pages(room)

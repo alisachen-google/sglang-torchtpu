@@ -583,6 +583,21 @@ class TpuEnvs:
     # Raiden: a DP or TP decode receives KV from a pipeline-parallel prefill;
     # on both engines, a tensor-parallel prefill feeds an attention-DP decode.
     SGLANG_RAIDEN_PIPELINE_TRANSFER = EnvBool(False)
+    # KV offload to decode DRAM behind a pipeline-parallel prefill: host RAM per
+    # decode rank for the pools that keep pushed branches in the prefill
+    # stages' layouts. 0 takes the size of the rank's own HiCache host pool.
+    SGLANG_PD_OFFLOAD_STAGE_STORE_GB = EnvFloat(0.0)
+    # The same store: full pages it holds per page of sliding window, i.e. how
+    # many windows long a stored branch is taken to be. 0: from the stride at
+    # which the prefill keeps windows (SGLANG_HICACHE_SWA_RESUME_STRIDE).
+    SGLANG_PD_OFFLOAD_STAGE_PAGES_PER_WINDOW_PAGE = EnvInt(0)
+    # A pipeline prefill starts pushing cold branches once its full-attention
+    # host pool has fewer free tokens than this. 0: a quarter of the pool.
+    SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS = EnvInt(0)
+    # Debugging: a pipeline prefill hashes the bytes of every host page it
+    # pushes to decode DRAM and of every page it recalls, and counts the
+    # recalled pages whose bytes it never pushed.
+    SGLANG_PD_OFFLOAD_VERIFY_PAGES = EnvBool(False)
     # Raiden: stage each transfer (and reshard plan) in its own host-pool pages
     # instead of fixed max-length slots; asymmetric attention TP needs it.
     SGLANG_RAIDEN_DYNAMIC_HOST_STAGING = EnvBoolWithAlias(
@@ -814,6 +829,34 @@ class TpuEnvs:
     # offload does not support are refused at startup
     # (disaggregation/decode_dram_offload/startup_validation.py).
     SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM = EnvBool(False)
+    # Debugging the KV offload to decode DRAM: one "[dram-offload-trace]" log
+    # line per push, recall, host eviction of a session and decode offer, on
+    # one rank of each engine (disaggregation/decode_dram_offload/offload_trace.py).
+    SGLANG_PD_OFFLOAD_TRACE = EnvBool(False)
+    # KV offload to decode DRAM behind a pipeline-parallel prefill, hybrid
+    # sliding-window models: a push also brings the windows that end inside
+    # its branch, where the prefill holds them, so that a request that shares
+    # only the beginning of the branch can resume from it. 0: the window at
+    # the end of the branch alone.
+    SGLANG_PD_OFFLOAD_WINDOW_CHECKPOINTS = EnvBool(True)
+    # KV offload to decode DRAM behind a pipeline-parallel prefill: the share
+    # of a stage's host pool that pushes in flight may keep host-locked
+    # together. Host eviction skips a locked page, so the rest stays free for
+    # the stage's own write-backs. One push may always run, whatever its size.
+    SGLANG_PD_OFFLOAD_PUSH_PIN_FRACTION = EnvFloat(0.5)
+    # Prefill KV offload to decode DRAM, pipeline stages: push with a full
+    # host pool also while no request is being served (the ring steps on an
+    # idle engine too). 0: only while serving, so that what sits in host RAM
+    # when the load stops is pushed when the next request arrives.
+    SGLANG_PD_OFFLOAD_PUSH_WHILE_IDLE = EnvBool(True)
+    # Prefill KV offload to decode DRAM, pipeline stages: an idle engine with
+    # a full host pool, once nothing in host RAM is left to push, also copies
+    # the sessions that are only on the device to host RAM, one at a time,
+    # and pushes them. Without it such a session reaches host RAM when the
+    # load comes back and is evicted from there within a second, before a
+    # push can begin. It costs the host copies of colder sessions, which the
+    # decode holds by then and which return as recalls. 0: off.
+    SGLANG_PD_OFFLOAD_STAGE_IDLE_DEVICE_SESSIONS = EnvBool(True)
     # Muse expert layout for the megakernel: tp | ep | auto
     # (auto: ep when the server's EP size > 1). muse_megakernel/common/moe_mode.py.
     SGLANG_TPU_MUSE_MOE_MODE = EnvStr("auto")

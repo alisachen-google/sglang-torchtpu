@@ -103,6 +103,8 @@ class DramOffloadWorkerContext(msgspec.Struct, frozen=True):
     # addressed by the page ids of ``swa_host_pool``. Every window that moves
     # takes the same pages of this pool with it. None without such a draft.
     draft_swa_host_pool: Any = None
+    # This rank's offload_trace.Tracer; None unless it traces.
+    tracer: Any = None
 
 
 def push_manifest(tokens, extra_key, cache_salt, *geometry):

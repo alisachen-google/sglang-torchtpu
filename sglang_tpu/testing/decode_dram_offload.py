@@ -203,13 +203,25 @@ class FakeRaidenController(TpuDMAHybridCacheController):
         self.ack_write_queue: list = []
         self.ack_load_queue: list = []
         self.extra_host_mem_release_queues: dict = {}
+        # PoolName -> host pool of a component the backups also copy (SWA).
+        self.extra_hosts: dict = {}
 
     def write(
         self, device_indices, priority=None, node_id=-1, extra_pools=None, flush=True
     ):
+        extra = [
+            x for x in extra_pools or () if self.extra_hosts.get(x.name) is not None
+        ]
+        if any(
+            len(x.device_indices) > self.extra_hosts[x.name].available_size()
+            for x in extra
+        ):
+            return None
         host_indices = self.host.alloc(len(device_indices))
         if host_indices is None:
             return None
+        for x in extra:
+            x.host_indices = self.extra_hosts[x.name].alloc(len(x.device_indices))
         self.write_queue.append((host_indices, device_indices, node_id))
         if flush:
             self.start_writing()
@@ -291,7 +303,9 @@ def hybrid_cache(*, window=128):
     allocator.device = torch.device("cpu")
     allocator.page_size = HYBRID_PAGE
     allocator._swa_req_ring = False
+    allocator.hands_out_virtual_ids = False
     allocator.translate_loc_from_full_to_swa.side_effect = lambda indices: indices
+    allocator.translate_swa_indices_for_transfer.side_effect = lambda indices: indices
     cache = UnifiedRadixCache(
         CacheInitParams(
             disable=False,
@@ -315,10 +329,15 @@ def hybrid_cache(*, window=128):
     cache.components[FULL]._full_kv_pool_host = controller.host
     cache.components[ComponentType.SWA]._swa_kv_pool_host = swa
     pools = {PoolName.KV: controller.host, PoolName.SWA: swa}
+    controller.extra_hosts[PoolName.SWA] = swa
     cache.host_pool_group = SimpleNamespace(
         get_pool=pools.get,
         free=lambda indices, pool=PoolName.KV: pools[pool].free(indices),
     )
+    # Window rows carry the ids of the full rows they follow.
+    storage = cache.kv_storage()
+    storage.window_ids.side_effect = lambda sub_pool, full: full
+    storage.rehome_window.side_effect = lambda sub_pool, kept, incoming: incoming
     cache.tree_core.set_hicache_enabled()
     cache.tree_core.has_swa_host_pool = True
     cache.tree_core.is_write_back = cache.is_write_back = True

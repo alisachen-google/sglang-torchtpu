@@ -63,11 +63,6 @@ _UNSUPPORTED = (
         False,
         "--enable-hierarchical-cache",
     ),
-    (
-        "scheduler.server_args.pp_size",
-        2,
-        "pipeline parallelism is not supported (--pp-size 2)",
-    ),
     ("scheduler.server_args.dp_size", 2, "data parallelism"),
     ("scheduler.server_args.attn_dp_size", 2, "data parallelism"),
 )
@@ -212,15 +207,90 @@ class TestEngineRefusals(CustomTestCase):
         ):
             validate_engine_as(engine, role="decode")
 
-    def test_pipeline_transfer_env_is_refused_on_the_decode(self):
+    def test_a_pipeline_prefill_pairs_with_a_tensor_parallel_decode(self):
+        """The prefill may be a pipeline at attention TP 1; its decode opts in
+        to the pipeline transfer and is not itself a pipeline."""
+        engine = supported_engine()
+        engine.scheduler.server_args.pp_size = 8
+        validate_engine_as(engine, role="prefill")
+        with self.assertRaisesRegex(
+            startup_validation.UnsupportedDramOffloadConfig,
+            r"pipeline-parallel decode is not supported \(--pp-size 8\)",
+        ):
+            validate_engine_as(engine, role="decode")
+        engine.parallel.attn_tp_size = 2
+        with self.assertRaisesRegex(
+            startup_validation.UnsupportedDramOffloadConfig,
+            r"pipeline-parallel prefill needs attention TP 1 .*\(--pp-size 8\)",
+        ):
+            validate_engine_as(engine, role="prefill")
         engine = supported_engine()
         with patch.dict("os.environ", {"SGLANG_RAIDEN_PIPELINE_TRANSFER": "1"}):
             validate_engine_as(engine, role="prefill")
+            validate_engine_as(engine, role="decode")
+
+    def _pipeline_prefill(self, worker, sidecars=()):
+        engine = supported_engine()
+        engine.scheduler.spec_algorithm = SimpleNamespace(is_none=lambda: False)
+        engine.scheduler.draft_worker = worker
+        engine.scheduler.server_args.pp_size = 8
+        engine.scheduler.tree_cache.sidecar_pool_specs = [
+            SimpleNamespace(pool_name=name, indices_from_pool=source)
+            for name, source in sidecars
+        ]
+        return engine
+
+    @staticmethod
+    def _worker(plan, runners=1):
+        return SimpleNamespace(
+            hicache_draft_plan=plan, _draft_model_runners=lambda: (None,) * runners
+        )
+
+    def test_a_stage_without_the_draft_has_none_to_move(self):
+        from sglang.srt.speculative.base_spec_worker import HiCacheDraftPlan
+
+        for worker in (None, self._worker(HiCacheDraftPlan(), runners=0)):
+            validate_engine_as(self._pipeline_prefill(worker), role="prefill")
+
+    def test_the_stage_with_the_draft_moves_a_sidecar_or_is_refused(self):
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+        from sglang.srt.speculative.base_spec_worker import (
+            HiCacheDraftMode,
+            HiCacheDraftPlan,
+        )
+
+        pool = SimpleNamespace(layer_router=None)
+        sidecar = self._worker(
+            HiCacheDraftPlan(mode=HiCacheDraftMode.SIDECAR, device_pools=(pool,))
+        )
+        full = [(PoolName.DRAFT.value, PoolName.KV.value)]
+        validate_engine_as(self._pipeline_prefill(sidecar, full), role="prefill")
+        for worker, registered in (
+            (sidecar, []),  # nothing holds its KV in host RAM
+            (self._worker(HiCacheDraftPlan()), []),
+            (
+                self._worker(
+                    HiCacheDraftPlan(mode=HiCacheDraftMode.PACKED, device_pools=(pool,))
+                ),
+                [],
+            ),
+        ):
             with self.assertRaisesRegex(
-                startup_validation.UnsupportedDramOffloadConfig,
-                "SGLANG_RAIDEN_PIPELINE_TRANSFER",
+                startup_validation.UnsupportedDramOffloadConfig, "speculative decoding"
             ):
-                validate_engine_as(engine, role="decode")
+                validate_engine_as(
+                    self._pipeline_prefill(worker, registered), role="prefill"
+                )
+
+    def test_a_decode_of_a_pipeline_prefill_may_run_any_draft(self):
+        """It keeps pushed pages in the stages' layouts and loads none."""
+        engine = self._pipeline_prefill(None)
+        engine.scheduler.server_args.pp_size = 1
+        # Nor does its own host cache need windows.
+        engine.scheduler.model_config.is_hybrid_swa = True
+        engine.scheduler.tree_cache.tree_core.has_swa_host_pool = False
+        with patch.dict("os.environ", {"SGLANG_RAIDEN_PIPELINE_TRANSFER": "1"}):
+            validate_engine_as(engine, role="decode")
 
 
 class TestPatchActivation(CustomTestCase):
@@ -330,9 +400,9 @@ class TestEngineRefusalsExtra(CustomTestCase):
         with self.assertRaises(
             startup_validation.UnsupportedDramOffloadConfig
         ) as raised:
-            validate_engine_as(engine)
+            validate_engine_as(engine, role="decode")
         self.assertIn("--enable-unified-memory", str(raised.exception))
-        self.assertIn("pipeline parallelism", str(raised.exception))
+        self.assertIn("pipeline-parallel decode", str(raised.exception))
 
 
 class TestPairRefusals(CustomTestCase):
@@ -521,9 +591,7 @@ class TestWindowedDraft(CustomTestCase):
 
     def test_pd_draft_hidden_pool_is_refused(self):
         with tpu_envs.SGLANG_TPU_PD_DECODE_DRAFT_PREFILL.override(True):
-            self._refused(
-                windowed_draft_engine(), "SGLANG_TPU_PD_DECODE_DRAFT_PREFILL"
-            )
+            self._refused(windowed_draft_engine(), "SGLANG_TPU_PD_DECODE_DRAFT_PREFILL")
 
     def test_registered_sidecars_must_be_the_window_sidecar_alone(self):
         from sglang.srt.mem_cache.hicache_storage import PoolName, SidecarPoolSpec
@@ -611,8 +679,8 @@ class TestWindowedDraft(CustomTestCase):
             )
             engine = windowed_draft_engine()
             engine.disagg.disaggregation_transfer_backend = "test-transport"
-            engine.scheduler.spec_algorithm.supports_pd_decode_swa_hicache = (
-                lambda: True
+            engine.scheduler.spec_algorithm.supports_pd_decode_swa_hicache = lambda: (
+                True
             )
             for role in self.ROLES:
                 with self.assertRaisesRegex(

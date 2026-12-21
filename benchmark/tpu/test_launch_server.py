@@ -306,7 +306,7 @@ class TestRuntimeEnvironment(unittest.TestCase):
         for config in (prefill, decode):
             args, env = config["server_args"], config["runtime_env"]
             self.assertEqual(env["SGLANG_RAIDEN_PIPELINE_TRANSFER"], "1")
-            self.assertEqual(env[offload], "0")
+            self.assertEqual(env[offload], "1")
             self.assertEqual(env["SGLANG_TPU_USE_SEQ_ALONG_LANE_KV"], "1")
             self.assertEqual(args["kv_cache_dtype"], "fp8_e4m3")
             self.assertEqual(args["speculative_draft_kv_cache_dtype"], "bfloat16")
@@ -321,6 +321,7 @@ class TestRuntimeEnvironment(unittest.TestCase):
         self.assertEqual(args["hicache_write_policy"], "write_through")
         self.assertEqual(args["tpu_compile_tokens"], [1024, 2048, 4096, 8192])
         self.assertEqual(env["SGLANG_TPU_MUSE_PP_PREFILL"], "1")
+        self.assertEqual(env["SGLANG_HICACHE_SWA_HOST_KEEP_CHAINED"], "1")
         self.assertEqual(env["SGLANG_TPU_MUSE_MEGAKERNEL"], "0")
         partition = [int(n) for n in env["SGLANG_PP_LAYER_PARTITION"].split(",")]
         self.assertEqual((len(partition), sum(partition)), (8, 62))
@@ -333,12 +334,12 @@ class TestRuntimeEnvironment(unittest.TestCase):
         self.assertEqual(decode["runtime_env"]["SGLANG_TPU_MUSE_MEGAKERNEL"], "1")
         self.assertEqual(decode["runtime_env"]["SGLANG_TPU_MUSE_MK_QBLOCK"], "256")
         self.assertNotIn("SGLANG_TPU_MUSE_PP_PREFILL", decode["runtime_env"])
+        # The stage store is sized on its own: unset it takes the decode's HiCache size again.
+        self.assertGreater(float(decode["runtime_env"]["SGLANG_PD_OFFLOAD_STAGE_STORE_GB"]), 0)
         self.assertNotIn("SGLANG_TPU_DFLASH_DRAFT_MEGAKERNEL", decode["runtime_env"])
         # Overrides written for the TP8 prefill fail at once, not after the model load.
         for mode, bad in (
             ("prefill", {"MUSE_PD_ARGS_JSON": '{"ep_size": 8}'}),
-            ("prefill", {offload: "1"}),
-            ("decode", {"MUSE_PD_ENV_JSON": '{"%s": "1"}' % offload}),
         ):
             with self.subTest(mode=mode, bad=bad), mock.patch.dict(os.environ, {**pp, **bad}):
                 with contextlib.redirect_stdout(io.StringIO()):

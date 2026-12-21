@@ -24,6 +24,7 @@ from sglang.srt.mem_cache.unified_cache.cache_action import FreeComponentHostSlo
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.components.base import CacheTransferPhase
 from sglang.srt.mem_cache.utils import get_hash_str
+from sglang_tpu.disaggregation.decode_dram_offload import offload_trace
 
 _FULL = ComponentType.FULL
 _SWA = ComponentType.SWA
@@ -52,10 +53,25 @@ def _path_to_root(cache: Any, node: Any) -> Iterator[Any]:
         node = node.parent
 
 
+def path_nodes(cache: Any, leaf: Any) -> List[Any]:
+    """The nodes from ``leaf`` up to, and excluding, the root."""
+    return list(_path_to_root(cache, leaf))
+
+
 def path_tokens(cache: Any, leaf: Any) -> List[int]:
     """The token ids on the path from the root to ``leaf``."""
     path = list(_path_to_root(cache, leaf))
     return [t for node in reversed(path) for t in node.key.token_ids]
+
+
+def path_token_array(cache: Any, leaf: Any) -> array:
+    """``path_tokens`` as an int64 array, joined without touching each token:
+    a pipeline stage takes it in the thread that launches its steps."""
+    tokens = array("q")
+    for node in reversed(list(_path_to_root(cache, leaf))):
+        part = node.key.token_ids
+        tokens.extend(part if isinstance(part, array) else array("q", part))
+    return tokens
 
 
 def path_token_count(cache: Any, leaf: Any) -> int:
@@ -65,6 +81,40 @@ def path_token_count(cache: Any, leaf: Any) -> int:
     raw token-array length to preserve the existing path_tokens contract.
     """
     return sum(len(node.key.token_ids) for node in _path_to_root(cache, leaf))
+
+
+def path_is_host_backed(
+    cache: Any,
+    leaf: Any,
+    *,
+    component: ComponentType = _FULL,
+    tail_tokens: Optional[int] = None,
+) -> bool:
+    """Whether ``host_pages`` would return the path's pages (not None), found
+    by walking the nodes only: a long branch has thousands of pages, and the
+    push side asks this of every tracked leaf in a scheduler loop."""
+    remaining = tail_tokens
+    for node in _path_to_root(cache, leaf):
+        if remaining is not None and remaining <= 0:
+            break
+        data = node.component_data[component]
+        if data.host_value is None or node.write_through_pending_id is not None:
+            return False
+        if remaining is not None:
+            remaining -= min(remaining, len(node.key))
+    return not remaining
+
+
+def traced_path(cache: Any, node: Any) -> Dict[str, Any]:
+    """The trace's name of the session whose path ends at ``node``, and the
+    path's length in tokens (offload_trace.py). The node must be in the tree."""
+    path = list(_path_to_root(cache, node))
+    head: List[int] = []
+    for part in reversed(path):
+        if len(head) >= offload_trace.SID_TOKENS:
+            break
+        head.extend(part.key.token_ids[: offload_trace.SID_TOKENS - len(head)])
+    return {"sid": offload_trace.sid(head), "len": sum(len(n.key) for n in path)}
 
 
 def host_page_ids(host_pool: Any, indices: Any) -> List[int]:
@@ -174,6 +224,20 @@ def lock_host_path(cache: Any, node: Any) -> List[Any]:
 def unlock_host_path(cache: Any, locks: List[Any]) -> None:
     for node_id, receipt in locks:
         cache.dec_host_lock_ref(node_id, receipt)
+
+
+def draft_sidecar_host_pools(cache: Any) -> Tuple[Any, Any]:
+    """HiCache's draft sidecar host pools (draft KV, draft window), None for
+    each this engine does not have. A sidecar has no allocator of its own:
+    its pages are addressed by the host page ids of the full-attention pool
+    and of the SWA pool."""
+    entries = getattr(cache.host_pool_group, "entry_map", None) or {}
+
+    def pool(name: PoolName) -> Any:
+        entry = entries.get(name)
+        return None if entry is None else entry.host_pool
+
+    return pool(PoolName.DRAFT), pool(PoolName.DRAFT_SWA)
 
 
 def anchor_host_pool(cache: Any) -> Any:

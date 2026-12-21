@@ -34,6 +34,7 @@ import torch.distributed as dist
 
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang_tpu.disaggregation.decode_dram_offload import offload_trace
 from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
     host_pages,
     is_live_host_backed_leaf,
@@ -104,6 +105,11 @@ class _PushInFlight(msgspec.Struct):
     no_reply: bool = False
     # Tokens of the draft's window the push registered; 0 without a draft.
     draft_swa_tokens: int = 0
+    # With a trace: the session's name, its path tokens, and why this rank's
+    # share failed.
+    sid: str = ""
+    tokens: int = 0
+    why: str = ""
 
 
 def victim_transfer_id(
@@ -117,6 +123,24 @@ def victim_transfer_id(
 def _transfer_uuid(prefill: str, seq: int) -> int:
     digest = hashlib.blake2b(f"{prefill}:{seq}".encode(), digest_size=8).digest()
     return (int.from_bytes(digest, "little") & ((1 << 63) - 1)) or 1
+
+
+def trace_bootstrap(
+    tracer: Any, req: Any, match: Any, *, recalled: bool, peer: bool
+) -> None:
+    """A request left bootstrap: what the prefill's own tiers hold of its
+    prompt (``match``: the match the pusher made for it, None if it made
+    none), after a recall was inserted."""
+    tracer.emit(
+        "bootstrap",
+        room=req.bootstrap_room,
+        sid=offload_trace.sid(req.origin_input_ids),
+        prompt=len(req.origin_input_ids),
+        device="-" if match is None else match.device_prefix_len,
+        host="-" if match is None else match.host_hit_length,
+        recalled=recalled,
+        decode_known=peer,
+    )
 
 
 class PrefillDramVictimPusher:
@@ -163,6 +187,7 @@ class PrefillDramVictimPusher:
             ),
             0,
         )
+        self._tracer = ctx.tracer
         self._last_log = [0.0]
 
     def note_decode_of(self, req: Any, *, recalled: bool) -> None:
@@ -172,12 +197,15 @@ class PrefillDramVictimPusher:
         peer = self._channel.decode_peer(req.bootstrap_room)
         if peer is not None:
             req._pd_victim_decode_peer = peer
-        self.track_host_leaf(req, on_decode=recalled)
+        self.track_host_leaf(req, on_decode=recalled, bootstrap=True)
 
-    def track_host_leaf(self, req: Any, *, on_decode: bool = False) -> None:
+    def track_host_leaf(
+        self, req: Any, *, on_decode: bool = False, bootstrap: bool = False
+    ) -> None:
         # Set by note_decode_of(); a request that never reached its commit has none.
         peer = getattr(req, "_pd_victim_decode_peer", None)
         node_id = req.last_node
+        match = None
         if node_id is None:
             # Matching can split a node, so every rank matches, with a peer or
             # not: the listener thread can drop a room's peer on one rank.
@@ -188,6 +216,10 @@ class PrefillDramVictimPusher:
             ).page_aligned(self._page_size)
             match = self._cache.match_prefix(MatchPrefixParams(key=key))
             node_id = match.best_match_node
+        if bootstrap and self._tracer is not None:
+            trace_bootstrap(
+                self._tracer, req, match, recalled=on_decode, peer=peer is not None
+            )
         node = leaf_of(self._cache, node_id)
         if node is not None and peer is not None:
             tokens = path_tokens(self._cache, node)
@@ -209,7 +241,11 @@ class PrefillDramVictimPusher:
         self.retire_settled_pushes()
         if serving and selection_agreed:
             self._start_push_if_agreed(serving=serving)
+        elif self._tracer is not None:
+            self._trace_gate("no_host_pressure" if serving else "not_serving")
         log_offload_stats(self.stats, "push", self._last_log)
+        if self._tracer is not None:
+            self._tracer.flush()
 
     def _under_host_pressure(self) -> bool:
         host_free = self._cache.cache_controller.mem_pool_host.available_size()
@@ -244,6 +280,9 @@ class PrefillDramVictimPusher:
                 if push.stored is None and now - push.sent_at > _ACK_TIMEOUT_S:
                     push.stored = False
                     push.no_reply = True
+                    push.why = "ack_timeout"
+                elif push.stored is False:
+                    push.why = "decode_declined"
             if push.stored is False:
                 self._channel.cancel_unposted_sources(push.read_ids)
             # Accepted registrations drain even when another one was refused.
@@ -252,6 +291,7 @@ class PrefillDramVictimPusher:
                 sent = False
             if sent is False:
                 push.stored = False
+                push.why = push.why or "read_failed"
             settled = push.stored is not None and sent is not None
             missing = bool(push.first_page) and self._channel.victim_prefix_missing(
                 push.seq
@@ -304,6 +344,20 @@ class PrefillDramVictimPusher:
             self._pushed_len.pop(push.leaf, None)
         elif push.first_page and no_reply:
             self._no_tail_pushes.add(push.decode)
+        if self._tracer is not None:
+            if stored:
+                self._tracer.stored[push.sid] = max(
+                    push.tokens, self._tracer.stored.get(push.sid, 0)
+                )
+            self._tracer.emit(
+                "push_done",
+                seq=push.seq,
+                sid=push.sid,
+                len=push.tokens,
+                stored=stored,
+                reason="" if stored else push.why or "other_rank",
+                secs=round(time.monotonic() - push.sent_at, 2),
+            )
 
     def _path_nodes(self, node: Any) -> List[Any]:
         """The nodes from the root's child down to ``node``."""
@@ -343,6 +397,17 @@ class PrefillDramVictimPusher:
             node = node.parent
         return 0
 
+    def _trace_gate(self, state: str) -> None:
+        """Why no push starts, once per change."""
+        self._tracer.emit_on_change(
+            "push",
+            state,
+            "push_gate",
+            state=state,
+            host_free=self._cache.cache_controller.mem_pool_host.available_size(),
+            pushes_inflight=len(self._pushes),
+        )
+
     def _start_push_if_agreed(self, *, serving: bool) -> None:
         """Start a push in a step where every rank serves requests, is under
         host pressure, picked the same leaf and holds it whole in host RAM."""
@@ -368,7 +433,21 @@ class PrefillDramVictimPusher:
             ]
         low, high = self._lockstep.min_max(row)
         # Every rank leaves out the shortest held prefix of any rank.
-        if not low[0] or low[:-1] != high[:-1]:
+        agreed = bool(low[0]) and low[:-1] == high[:-1]
+        if self._tracer is not None and not agreed:
+            state = (
+                "not_serving"
+                if not serving
+                else "max_inflight"
+                if len(self._pushes) >= MAX_INFLIGHT
+                else "no_host_pressure"
+                if not self._under_host_pressure()
+                else "ranks_disagree"
+                if picked is not None
+                else "nothing_pushable"
+            )
+            self._trace_gate(state)
+        if not agreed:
             return
         first_page = low[-1]
         pages = pages[first_page:]
@@ -387,6 +466,18 @@ class PrefillDramVictimPusher:
         )
         self._pushes[seq] = push
         self.stats["started"] += 1
+        if self._tracer is not None:
+            push.sid = offload_trace.sid(path)
+            push.tokens = len(path)
+            self._tracer.emit(
+                "push_begun",
+                seq=seq,
+                sid=push.sid,
+                len=len(path),
+                pages=len(pages),
+                swa_pages=len(swa_pages),
+                pushes_inflight=len(self._pushes),
+            )
         if first_page:
             self.stats["tail_pushes"] += 1
             self.stats["tail_pages_skipped"] += first_page
@@ -419,6 +510,7 @@ class PrefillDramVictimPusher:
             )
         ):
             push.stored = False
+            push.why = "registration_or_send_failed"
 
     def _register_leaf_pages(
         self, push: _PushInFlight, uuid: int, pages: List[int], swa_pages: List[int]

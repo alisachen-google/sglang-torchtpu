@@ -31,6 +31,7 @@ import torch.distributed as dist
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang_tpu.disaggregation.decode_dram_offload import offload_trace
 from sglang_tpu.disaggregation.decode_dram_offload.prefill_dram_victim_pusher import (
     MAX_INFLIGHT,
     log_offload_stats,
@@ -88,6 +89,7 @@ class DecodeDramVictimReceiver:
         self._draft_swa_host_pool = ctx.draft_swa_host_pool
         self._window_tokens = ctx.window_tokens
         self._lockstep = ctx.lockstep
+        self._tracer = ctx.tracer
         self._iterations = 0
         self._rounds = 0
         # Round a received push was first seen in, by (prefill, seq).
@@ -170,6 +172,7 @@ class DecodeDramVictimReceiver:
             )
             if outcome != "granted":
                 self.stats[outcome] += 1
+                self._trace_push(push, "declined", outcome)
                 self._ack_prefill(
                     push, stored=False, prefix_missing=outcome == "prefix_missing"
                 )
@@ -178,6 +181,19 @@ class DecodeDramVictimReceiver:
                 self._first_seen.pop(key)
                 if self._channel.take_push(key) is not None:
                     self.stats["dropped"] += 1
+
+    def _trace_push(self, push: Any, result: str, reason: str = "") -> None:
+        if self._tracer is not None:
+            self._tracer.emit(
+                "store_push",
+                prefill=push.prefill,
+                seq=push.seq,
+                sid=offload_trace.sid(push.tokens),
+                len=len(push.tokens),
+                result=result,
+                reason=reason,
+                host_free=self._host_pool.available_size(),
+            )
 
     def _ack_prefill(
         self, push: Any, *, stored: bool, prefix_missing: bool = False
@@ -387,6 +403,11 @@ class DecodeDramVictimReceiver:
                 self.stats["failed"] += 1
                 stored = False
             unlock_host_path(self._cache, landing.locks)
+            self._trace_push(
+                landing.push,
+                "stored" if stored else "failed",
+                "" if stored else "read_failed" if not received else "tree_dropped_it",
+            )
             self._ack_prefill(landing.push, stored=stored)
 
     def _free_landing(self, landing: _DramLanding) -> None:

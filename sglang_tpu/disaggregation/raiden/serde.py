@@ -120,6 +120,11 @@ class PrefixPull(WireMessage):
     room: int
     first_page: int
     num_pages: int
+    # A pipeline-parallel prefill: the stage that asks, for its own share of
+    # the pages in the pool the decode keeps in that stage's layout, and the
+    # stage's endpoint for the reply. -1 from a tensor-parallel prefill.
+    stage: int = -1
+    reply_endpoint: str = ""
 
     def __post_init__(self) -> None:
         require_non_negative(self.room, "room")
@@ -148,6 +153,9 @@ class PrefixReady(WireMessage, omit_defaults=True):
     # the decode's DRAFT_SWA sidecar host pool, for the same page ids as the
     # window pages; uuid 0 without such a draft and on a refusal.
     draft_swa_uuid: int = 0
+    # A pipeline stage with a draft: where its draft sidecar pages are
+    # registered, under ``uuid`` and ``swa_uuid`` and at the same page ids.
+    draft_endpoint: str = ""
     draft_swa_endpoint: str = ""
 
     def __post_init__(self) -> None:
@@ -209,6 +217,39 @@ class VictimPush(WireMessage, omit_defaults=True):
     # addressed by the window's host pages). Empty: the push carries no draft
     # window.
     draft_swa_address: str = ""
+    # A pipeline stage can bring more windows than the trailing one:
+    # ``swa_blocks`` then holds one window after the other, and
+    # ``window_ends`` the pages of the branch each ends after, ascending,
+    # the last being the whole branch. Empty: the trailing window alone.
+    window_ends: list[int] = msgspec.field(default_factory=list)
+    # A pipeline stage tells its decode the layout of its pools ahead of its
+    # first push, with no tokens and no pages, so that the decode builds the
+    # pools then and not while a push waits.
+    announce: bool = False
+    # ``tokens`` of a stage's push as little-endian int64: ``tokens`` is empty
+    # on the wire then.
+    token_bytes: bytes = b""
+    # A pipeline-parallel prefill (``stages`` > 0) pushes a branch as one
+    # message per stage to the decode rank that hosts the stage's pool, plus
+    # stage zero's to every rank. ``tokens`` come from stage zero only;
+    # ``uuid`` 0 carries no pages. ``layout`` is the stage's host block
+    # layout, per tensor of a page [dtype, page shape], and ``window_pages``
+    # the model's sliding window in pages.
+    stage: int = -1
+    stages: int = 0
+    window_pages: int = 0
+    layout: list = msgspec.field(default_factory=list)
+    page_bytes: int = 0
+    swa_layout: list = msgspec.field(default_factory=list)
+    swa_page_bytes: int = 0
+    # A stage that runs draft layers: its draft sidecar pools, registered
+    # under the same UUID at the same page ids as ``blocks`` (the draft KV)
+    # and ``swa_blocks`` (the draft's window).
+    draft_address: str = ""
+    draft_layout: list = msgspec.field(default_factory=list)
+    draft_page_bytes: int = 0
+    draft_swa_layout: list = msgspec.field(default_factory=list)
+    draft_swa_page_bytes: int = 0
 
     def __post_init__(self) -> None:
         require_non_negative(self.first_page, "first_page")

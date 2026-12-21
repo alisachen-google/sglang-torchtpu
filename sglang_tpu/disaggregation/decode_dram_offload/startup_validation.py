@@ -286,8 +286,7 @@ def _speculation_problem(
             supports_host_speculation(backend, io_backend, algorithm.name)
             and algorithm.supports_pd_decode_swa_hicache()
             and scheduler.draft_worker is not None
-            and scheduler.draft_worker.hicache_draft_plan.mode
-            == HiCacheDraftMode.NONE
+            and scheduler.draft_worker.hicache_draft_plan.mode == HiCacheDraftMode.NONE
         ):
             return None
         return (
@@ -303,6 +302,39 @@ def _speculation_problem(
     if problem is None and python_tree:
         problem = _draft_sidecar_problem(scheduler.tree_cache)
     return problem
+
+
+def _pipeline_speculation_problem(
+    *, role: str, scheduler: Any, python_tree: bool
+) -> Optional[str]:
+    """Why speculative decoding is refused between a pipeline prefill and its
+    tensor-parallel decode. The decode keeps pushed pages in pools of the
+    stages' layouts and never loads them, so its own draft cache decides
+    nothing. A stage without a draft has none to move; the stage that runs the
+    draft moves its HiCache sidecars (DRAFT, DRAFT_SWA), which must hold all
+    of the draft's KV at the page ids of the pools they follow."""
+    from sglang.srt.mem_cache.hicache_storage import PoolName
+    from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode
+
+    if role == "decode" or scheduler.spec_algorithm.is_none():
+        return None
+    if _PD_DRAFT_PREFILL.get():
+        return draft_plan_problem(None)
+    worker = scheduler.draft_worker
+    if worker is None or not worker._draft_model_runners():
+        return None
+    plan = worker.hicache_draft_plan
+    if plan.mode != HiCacheDraftMode.SIDECAR or len(plan.device_pools) != 1:
+        return draft_plan_problem(plan, worker)
+    if not python_tree:
+        return None  # refused on its own
+    if _window_sidecar_pool_problem(plan.device_pools[0]) is None:
+        return _draft_sidecar_problem(scheduler.tree_cache)
+    # A full-attention draft: its one sidecar follows the full pool.
+    specs = list(scheduler.tree_cache.sidecar_pool_specs)
+    if [str(spec.pool_name) for spec in specs] != [PoolName.DRAFT.value]:
+        return draft_plan_problem(plan, worker)
+    return None
 
 
 def _missing_tpu_sync_host_api() -> List[str]:
@@ -361,12 +393,24 @@ def _problems(*, role: str, scheduler: Any) -> List[str]:
     check_raiden = (
         backend == TPU_DISAGG_TRANSFER_BACKEND or backend not in _host_transports
     )
-    speculation_problem = _speculation_problem(
-        scheduler=scheduler,
-        backend=backend,
-        io_backend=memory.hicache_io_backend,
-        check_raiden=check_raiden,
-        python_tree=python_tree,
+    # A pipeline prefill and the tensor-parallel decode it feeds.
+    pipeline_pairing = check_raiden and (
+        server_args.pp_size > 1
+        if role == "prefill"
+        else tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
+    )
+    speculation_problem = (
+        _pipeline_speculation_problem(
+            role=role, scheduler=scheduler, python_tree=python_tree
+        )
+        if pipeline_pairing
+        else _speculation_problem(
+            scheduler=scheduler,
+            backend=backend,
+            io_backend=memory.hicache_io_backend,
+            check_raiden=check_raiden,
+            python_tree=python_tree,
+        )
     )
     requirements = [
         (
@@ -416,16 +460,26 @@ def _problems(*, role: str, scheduler: Any) -> List[str]:
             "the Python unified radix tree is required (the Rust tree core is not supported)",
         ),
         (
-            server_args.pp_size == 1,
-            f"pipeline parallelism is not supported (--pp-size {server_args.pp_size})",
+            # A pipeline prefill pushes to a tensor-parallel decode, which
+            # keeps each stage's pages in that stage's layout
+            # (stage_layout_store.py); a decode pipeline has no such store.
+            role != "decode" or server_args.pp_size == 1,
+            "a pipeline-parallel decode is not supported "
+            f"(--pp-size {server_args.pp_size})",
         ),
         (
-            # A decode opts in to consume from a pipeline prefill with the env.
-            not check_raiden
-            or role != "decode"
-            or not tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get(),
-            "the Raiden pipeline transfer is not supported "
-            f"({tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.name} is set)",
+            # The stages agree through the pipeline's ring, the ranks of a
+            # stage would need a second agreement inside it.
+            server_args.pp_size == 1
+            or int(getattr(get_parallel(), "attn_tp_size", 1)) == 1,
+            "a pipeline-parallel prefill needs attention TP 1 (--tp-size 1) "
+            f"(--pp-size {server_args.pp_size})",
+        ),
+        (
+            # Only raiden has the stage pushes and pulls.
+            check_raiden or server_args.pp_size == 1,
+            f"a pipeline-parallel prefill needs the {TPU_DISAGG_TRANSFER_BACKEND} "
+            f"transfer backend (--pp-size {server_args.pp_size})",
         ),
         (
             server_args.dp_size == 1 and server_args.attn_dp_size == 1,
@@ -453,7 +507,11 @@ def _problems(*, role: str, scheduler: Any) -> List[str]:
             "a hybrid sliding-window model needs --page-size > 1",
         ),
         (
-            not hybrid_swa or not python_tree or tree_cache.tree_core.has_swa_host_pool,
+            not hybrid_swa
+            or not python_tree
+            or tree_cache.tree_core.has_swa_host_pool
+            # Its own cache holds no pushed window.
+            or (role == "decode" and pipeline_pairing),
             "a hybrid sliding-window model needs a host tier of SWA windows, "
             "which this cache was built without",
         ),

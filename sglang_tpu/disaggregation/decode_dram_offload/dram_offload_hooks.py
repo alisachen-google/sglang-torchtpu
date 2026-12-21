@@ -21,42 +21,93 @@ from __future__ import annotations
 
 import functools
 import time
+import weakref
 from typing import Any, Callable, Optional, Union
 
 import msgspec
 
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeTransferQueue
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.environ import envs as srt_envs
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang_tpu.disaggregation.decode_dram_offload import offload_trace
 from sglang_tpu.disaggregation.decode_dram_offload.decode_dram_prefix_offerer import (
     DecodeDramPrefixOfferer,
 )
 from sglang_tpu.disaggregation.decode_dram_offload.decode_dram_victim_receiver import (
     DecodeDramVictimReceiver,
 )
+from sglang_tpu.disaggregation.decode_dram_offload.decode_stage_branches import (
+    DecodeStageBranchOfferer,
+    DecodeStageBranchReceiver,
+    StagePoolSet,
+)
 from sglang_tpu.disaggregation.decode_dram_offload.prefill_dram_prefix_puller import (
     PrefillDramPrefixPuller,
 )
 from sglang_tpu.disaggregation.decode_dram_offload.prefill_dram_victim_pusher import (
     PrefillDramVictimPusher,
+    log_offload_stats,
 )
 from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
     anchor_host_pool,
     deletion_orphans_host_only_child,
     draft_swa_host_pool,
+    draft_sidecar_host_pools,
+    offer_limit,
     swa_host_pool,
+    traced_path,
     window_tokens,
 )
 from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
     DramOffloadWorkerContext,
     RankLockstep,
 )
+from sglang_tpu.disaggregation.decode_dram_offload.stage_agreement import (
+    StageBallot,
+    Verdict,
+)
+from sglang_tpu.disaggregation.decode_dram_offload.stage_layout_store import (
+    DEFAULT_PAGES_PER_WINDOW_PAGE,
+)
+from sglang_tpu.disaggregation.decode_dram_offload.stage_prefill_workers import (
+    StagePrefillWorkers,
+    StagePushCore,
+    StageRecallCore,
+)
 from sglang_tpu.disaggregation.decode_dram_offload.startup_validation import (
     validate_engine_args,
 )
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.tpu_dma_hybrid_cache_controller import TpuDMAHybridCacheController
 
 _is_installed = False
+
+# With SGLANG_PD_OFFLOAD_TRACE, on the one rank of a prefill that traces:
+# (cache, its pusher, its tracer), for the wrappers of core's evictions.
+_traced_prefills: list = []
+
+# Tree core -> the push side of the pipeline stage it belongs to, for the count
+# of what host eviction takes.
+_stage_pushes = weakref.WeakKeyDictionary()
+
+
+def _tracer_for(manager: Any) -> Optional[offload_trace.Tracer]:
+    """A tracer on stage zero of a pipeline prefill and on rank zero of any
+    other engine, with the trace switched on; else None."""
+    if not tpu_envs.SGLANG_PD_OFFLOAD_TRACE.get():
+        return None
+    for name in ("pp_rank", "attn_tp_rank"):
+        rank = getattr(manager, name, 0)
+        if isinstance(rank, int) and rank:
+            return None
+    return offload_trace.Tracer()
+
+
+def _trace_prefill_evictions(cache: Any, push: Any, tracer: Any) -> None:
+    if tracer is not None:
+        _traced_prefills[:] = [t for t in _traced_prefills if t[0] is not cache]
+        _traced_prefills.append((cache, push, tracer))
 
 
 class PrefillDramOffloadExtension(msgspec.Struct, frozen=True):
@@ -75,7 +126,23 @@ class DecodeDramOffloadExtension(msgspec.Struct, frozen=True):
     source: DecodeDramPrefixOfferer
 
 
-DramOffloadExtension = Union[PrefillDramOffloadExtension, DecodeDramOffloadExtension]
+class PipelinePrefillOffloadExtension(msgspec.Struct, frozen=True):
+    """One stage of a pipeline-parallel prefill: the decisions the stages
+    vote on (stage_prefill_workers.py) and what they do (stage_prefill_ops.py).
+    Its decode is tensor-parallel and uses DecodeDramOffloadExtension over the
+    stage-layout workers (decode_stage_branches.py)."""
+
+    workers: StagePrefillWorkers
+    push: Any
+    recall: Any
+    ballot: StageBallot
+
+
+DramOffloadExtension = Union[
+    PrefillDramOffloadExtension,
+    DecodeDramOffloadExtension,
+    PipelinePrefillOffloadExtension,
+]
 
 
 def attach_dram_offload_extension(
@@ -83,7 +150,17 @@ def attach_dram_offload_extension(
 ) -> DramOffloadExtension:
     """Extend the L2 controller to peer DRAM over the P/D backend's channel.
     A decode passes its transfer queue."""
-    host_pool, swa_pool = anchor_host_pool(cache), swa_host_pool(cache)
+    host_pool = anchor_host_pool(cache)
+    page_size = int(scheduler.token_to_kv_pool_allocator.page_size)
+    if decode_queue is not None and tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get():
+        # This decode's own host cache has no windows and takes no pushed page.
+        channel.bind_host_pools(host_pool)
+        extension = _stage_decode_extension(
+            cache, channel, scheduler, host_pool, page_size, decode_queue
+        )
+        cache.cache_controller.decode_dram_extension = extension
+        return extension
+    swa_pool = swa_host_pool(cache)
     # A windowed draft's sidecar, which startup validation accepted; None
     # (and the two-pool binding as before) without one.
     draft_pool = draft_swa_host_pool(cache)
@@ -95,7 +172,16 @@ def attach_dram_offload_extension(
         channel.bind_host_pools(
             host_pool, swa_pool, draft_pool, retain_metadata=decode_queue is not None
         )
-    page_size = int(scheduler.token_to_kv_pool_allocator.page_size)
+    manager = getattr(channel, "_mgr", None)
+    pp_size = getattr(manager, "pp_size", 1)
+    if decode_queue is None and isinstance(pp_size, int) and pp_size > 1:
+        extension = _pipeline_prefill_extension(
+            cache, channel, scheduler, host_pool, swa_pool, page_size
+        )
+        cache.cache_controller.decode_dram_extension = extension
+        _trace_prefill_evictions(cache, extension.push, extension.push._tracer)
+        return extension
+    tracer = _tracer_for(manager)
     ctx = DramOffloadWorkerContext(
         cache=cache,
         host_pool=host_pool,
@@ -105,6 +191,7 @@ def attach_dram_offload_extension(
         swa_host_pool=swa_pool,
         window_tokens=window_tokens(cache, page_size),
         draft_swa_host_pool=draft_pool,
+        tracer=tracer,
     )
     extension = (
         PrefillDramOffloadExtension(
@@ -117,7 +204,183 @@ def attach_dram_offload_extension(
         )
     )
     cache.cache_controller.decode_dram_extension = extension
+    if decode_queue is None:
+        _trace_prefill_evictions(cache, extension.push, tracer)
     return extension
+
+
+def _pipeline_prefill_extension(
+    cache: Any,
+    channel: Any,
+    scheduler: Any,
+    host_pool: Any,
+    swa_pool: Any,
+    page_size: int,
+) -> PipelinePrefillOffloadExtension:
+    # Imported here: torch-bound glue only a pipeline prefill needs.
+    from sglang_tpu.disaggregation.decode_dram_offload.stage_prefill_ops import (
+        PageByteCheck,
+        StagePushOps,
+        StageRecallOps,
+    )
+
+    manager = channel._mgr
+    tracer = _tracer_for(manager)
+    ctx = DramOffloadWorkerContext(
+        cache=cache,
+        host_pool=host_pool,
+        page_size=page_size,
+        channel=channel,
+        # Each stage is one attention-TP rank (startup_validation.py).
+        lockstep=RankLockstep(None),
+        swa_host_pool=swa_pool,
+        window_tokens=window_tokens(cache, page_size),
+        tracer=tracer,
+    )
+
+    # The extension is attached while the bootstrap queue is being built, so
+    # the scheduler does not hold it yet: read it when asked.
+    def queued() -> list:
+        return scheduler.disagg_prefill_bootstrap_queue.queue
+
+    def serving() -> bool:
+        return (
+            bool(queued() or scheduler.waiting_queue)
+            or not scheduler.running_batch.is_empty()
+        )
+
+    def recompute_s(prefix: int, tokens: int) -> Optional[float]:
+        # Fitted at startup, the same on every stage; read when asked, the
+        # scheduler extension is attached after this.
+        cost = getattr(
+            getattr(scheduler, "scheduler_extension", None), "chunk_cost", None
+        )
+        if cost is None:
+            return None
+        return cost.prefill_ms(prefix, tokens, manager.pp_size) / 1e3
+
+    # The draft's KV lives in the sidecar pools of the stage that runs it, and
+    # moves with the pages of that stage; the other stages have none.
+    draft_pools = draft_sidecar_host_pools(cache)
+    channel.bind_host_pools(
+        host_pool,
+        swa_pool,
+        draft_pools[1],
+        draft_full=draft_pools[0],
+        retain_metadata=False,
+    )
+    byte_check = (
+        PageByteCheck(page_size)
+        if tpu_envs.SGLANG_PD_OFFLOAD_VERIFY_PAGES.get()
+        else None
+    )
+    push = StagePushOps(
+        ctx,
+        stage=manager.pp_rank,
+        stages=manager.pp_size,
+        serving=serving,
+        byte_check=byte_check,
+        draft_pools=draft_pools,
+    )
+    recall = StageRecallOps(
+        ctx,
+        stage=manager.pp_rank,
+        queued=queued,
+        byte_check=byte_check,
+        draft_pools=draft_pools,
+        recompute_s=recompute_s,
+    )
+    _stage_pushes[cache.tree_core] = push
+    return PipelinePrefillOffloadExtension(
+        workers=StagePrefillWorkers(
+            StagePushCore(push, tracer=tracer),
+            StageRecallCore(
+                recall, max_inflight_pages=recall.max_inflight_pages(), tracer=tracer
+            ),
+        ),
+        push=push,
+        recall=recall,
+        ballot=StageBallot(
+            _stage_votes(manager), stage=manager.pp_rank, stages=manager.pp_size
+        ),
+    )
+
+
+def _stage_votes(manager: Any) -> Any:
+    """The stages' vote store. Building it is a collective of the pipeline
+    group, as the manager's own status store is; every stage builds its
+    bootstrap queue, and so this, at the same point of its start."""
+    from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
+
+    return PPConsensusStore(manager.pp_size, manager.pp_rank, manager.pp_group)
+
+
+def _stage_pages_per_window_page(cache: Any, page_size: int) -> int:
+    """Full pages the stage store holds per page of sliding window. The
+    prefill keeps, and pushes, one window every resume stride of a branch."""
+    configured = tpu_envs.SGLANG_PD_OFFLOAD_STAGE_PAGES_PER_WINDOW_PAGE.get()
+    if configured:
+        return configured
+    window = window_tokens(cache, page_size)
+    stride = srt_envs.SGLANG_HICACHE_SWA_RESUME_STRIDE.get()
+    return max(DEFAULT_PAGES_PER_WINDOW_PAGE, stride // window if window else 0)
+
+
+def _stage_decode_extension(
+    cache: Any,
+    channel: Any,
+    scheduler: Any,
+    host_pool: Any,
+    page_size: int,
+    decode_queue: Any,
+) -> DecodeDramOffloadExtension:
+    """The decode of a pipeline-parallel prefill: pushed branches go to pools
+    in the prefill stages' layouts, outside this decode's radix cache."""
+    from sglang_tpu.disaggregation.decode_dram_offload.stage_pool_builder import (
+        build_stage_pool,
+        stage_pool_layout,
+    )
+
+    manager = channel._mgr
+    own = stage_pool_layout(host_pool, stage=0, stages=1)
+    budget = int(tpu_envs.SGLANG_PD_OFFLOAD_STAGE_STORE_GB.get() * 2**30) or (
+        own.page_bytes * int(host_pool.transfer.num_host_pages)
+    )
+    device = host_pool.transfer._device_tensors[0][0].device
+    pools = StagePoolSet(
+        rank=manager.attn_tp_rank,
+        decode_ranks=manager.attn_tp_size,
+        budget_bytes=budget,
+        build_pool=functools.partial(build_stage_pool, device=device),
+        pages_per_window_page=_stage_pages_per_window_page(cache, page_size),
+    )
+    channel.bind_stage_pools(pools)
+    last_log = [0.0]
+    landing = DecodeStageBranchReceiver(
+        channel=channel,
+        lockstep=RankLockstep.of(scheduler),
+        pools=pools,
+        page_size=page_size,
+        log_stats=lambda stats: _log_nonzero(stats, "stage landing", last_log),
+        tracer=_tracer_for(manager),
+    )
+
+    def owned_rooms():
+        rooms = {dr.req.bootstrap_room for dr in decode_queue.queue}
+        rooms.update(
+            entry[0].req.bootstrap_room for entry in decode_queue._deferred_releases
+        )
+        return rooms
+
+    return DecodeDramOffloadExtension(
+        landing=landing,
+        source=DecodeStageBranchOfferer(
+            channel=channel,
+            lockstep=RankLockstep.of(scheduler),
+            receiver=landing,
+            owned_rooms=owned_rooms,
+        ),
+    )
 
 
 def _extension(cache: Any) -> Optional[DramOffloadExtension]:
@@ -131,7 +394,11 @@ def _settle_host_transfers(extension: DramOffloadExtension) -> None:
     """A tick that does not step the P/D queues (a paused engine, a memory
     release) must still retire the transfers in flight, or the engine never
     goes idle."""
-    if isinstance(extension, PrefillDramOffloadExtension):
+    if isinstance(extension, PipelinePrefillOffloadExtension):
+        # Its transfers settle on a verdict of the ring, which a tick that
+        # does not step the pipeline cannot give; keep the native reports read.
+        extension.push._ctx.channel.drain_host_reads()
+    elif isinstance(extension, PrefillDramOffloadExtension):
         extension.recall.free_settled_host_landings()
         extension.push.retire_settled_pushes()
     else:
@@ -140,6 +407,8 @@ def _settle_host_transfers(extension: DramOffloadExtension) -> None:
 
 
 def _holds_host_pages_outside_tree(extension: DramOffloadExtension) -> bool:
+    if isinstance(extension, PipelinePrefillOffloadExtension):
+        return extension.workers.busy() or extension.recall.holds_host_landing_pages()
     if isinstance(extension, PrefillDramOffloadExtension):
         return (
             extension.recall.holds_host_landing_pages()
@@ -149,9 +418,13 @@ def _holds_host_pages_outside_tree(extension: DramOffloadExtension) -> bool:
 
 
 def _release_all(extension: DramOffloadExtension) -> None:
-    if isinstance(extension, PrefillDramOffloadExtension):
+    if isinstance(
+        extension, (PrefillDramOffloadExtension, PipelinePrefillOffloadExtension)
+    ):
         extension.push.release_all()
         extension.recall.release_all()
+        if isinstance(extension, PipelinePrefillOffloadExtension):
+            extension.workers.push.reset()
     else:
         extension.landing.release_all()
         extension.source.release_all()
@@ -160,8 +433,11 @@ def _release_all(extension: DramOffloadExtension) -> None:
 def _decode_add(
     upstream: Callable, queue: DecodePreallocQueue, req: Any, *args, **kwargs
 ):
-    """Wraps ``DecodePreallocQueue.add``: the decode caches only pushed sessions."""
-    req.skip_radix_cache_insert = True
+    """Wraps ``DecodePreallocQueue.add``: the decode caches only pushed
+    sessions. Behind a pipeline prefill the pushed sessions are outside the
+    radix cache, which then caches the decode's own requests as upstream."""
+    if not tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get():
+        req.skip_radix_cache_insert = True
     return upstream(queue, req, *args, **kwargs)
 
 
@@ -197,6 +473,10 @@ def _move_bootstrapped(upstream: Callable, queue: Any, *args, **kwargs) -> Any:
     end before the step, settle the requests that left bootstrap after it."""
     scheduler = queue.scheduler
     extension = _extension(scheduler.tree_cache)
+    if isinstance(extension, PipelinePrefillOffloadExtension):
+        return _move_bootstrapped_on_a_stage(
+            upstream, queue, extension, *args, **kwargs
+        )
     serving = (
         bool(queue.queue or scheduler.waiting_queue)
         or not scheduler.running_batch.is_empty()
@@ -225,6 +505,77 @@ def _move_bootstrapped(upstream: Callable, queue: Any, *args, **kwargs) -> Any:
     return bootstrapped
 
 
+def _move_bootstrapped_on_a_stage(
+    upstream: Callable,
+    queue: Any,
+    extension: PipelinePrefillOffloadExtension,
+    *args,
+    **kwargs,
+) -> Any:
+    """A pipeline stage's bootstrap step. Stage zero decides which requests
+    leave bootstrap and every stage moves the same ones in the same iteration.
+    The offload's verdict of the iteration comes after this step
+    (``_get_prefill_transferred_ids``)."""
+    scheduler = queue.scheduler
+    if extension.push._tracer is not None:
+        extension.push._tracer.flush()
+    extension.recall.unpin_departed([*queue.queue, *scheduler.waiting_queue])
+    bootstrapped = upstream(queue, *args, **kwargs)
+    for req in bootstrapped:
+        extension.push.note_decode_of(
+            req, recalled=req.bootstrap_room in extension.recall.recalled
+        )
+    extension.recall.drop_departed(queue.queue)
+    return bootstrapped
+
+
+def _get_prefill_transferred_ids(upstream: Callable, scheduler: Any) -> Any:
+    """Wraps ``Scheduler._pp_pd_get_prefill_transferred_ids``, where a stage
+    learns the iteration's release consensus: decided by stage zero, passed
+    down the pipeline, and applied by every stage in this same iteration. The
+    offload's verdict rides in it under marked keys (stage_agreement.py)."""
+    extension = _extension(scheduler.tree_cache)
+    if not isinstance(extension, PipelinePrefillOffloadExtension):
+        return upstream(scheduler)
+    rooms = [
+        req.bootstrap_room for req in scheduler.disagg_prefill_bootstrap_queue.queue
+    ]
+    # Before the release consensus is taken or received: stage zero decides
+    # from what the stages have published by then.
+    extension.recall.publish_settled_rooms(rooms)
+    extension.ballot.cast(extension.workers.cast(rooms))
+    consensus = upstream(scheduler)
+    if extension.ballot.decides:
+        consensus = {**consensus, **extension.ballot.decide()}
+    extension.workers.apply(Verdict.of(consensus))
+    _log_stage_counters(extension)
+    return consensus
+
+
+def _log_stage_counters(extension: PipelinePrefillOffloadExtension) -> None:
+    byte_check = extension.recall._byte_check
+    _log_nonzero(
+        {
+            **extension.workers.counters(),
+            **{f"push_{k}": v for k, v in extension.push.stats.items()},
+            # Why a recall was given up before any read: no host room.
+            **{f"recall_{k}": v for k, v in extension.recall.stats.items()},
+            **(byte_check.stats if byte_check is not None else {}),
+        },
+        "stage",
+        _STAGE_LOG,
+    )
+
+
+_STAGE_LOG = [0.0]
+
+
+def _log_nonzero(stats: dict, what: str, last: list) -> None:
+    """The periodic counters line, once there is something to count."""
+    if any(stats.values()):
+        log_offload_stats(stats, what, last)
+
+
 def _release_memory_occupation(upstream: Callable, queue: Any) -> Any:
     """Wraps ``PrefillBootstrapQueue.release_memory_occupation``: let go of
     the pages the prefill's end holds first."""
@@ -250,13 +601,37 @@ def _send_kv_metadata(
     *args,
     **kwargs,
 ) -> Any:
-    """Wraps ``DecodePreallocQueue._send_kv_metadata``: pin and offer the
+    """Behind a pipeline prefill the stored prefix is matched in the
+    stage-layout index, whatever this decode holds in its own radix cache.
+
+    Wraps ``DecodePreallocQueue._send_kv_metadata``: pin and offer the
     pushed prefix this decode holds for the request first, so that its
     PULL_REQ names the pages. Every rank pre-allocates the same requests in the
     same order in a step, so the host pins agree; a request the decode holds no
     page of (a host receive included) offers nothing."""
-    if kwargs["decode_prefix_len"] >= page_size:
+    if tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get():
+        source = _extension(queue.tree_cache).source
+        req = decode_req.req
+        limit = offer_limit(req=req, page_size=page_size)
+        source.offer_stage_prefix(
+            room=req.bootstrap_room,
+            tokens=list(req.origin_input_ids[:limit]),
+            scope=(req.extra_key, req.cache_salt),
+        )
+    elif kwargs["decode_prefix_len"] >= page_size:
         _extension(queue.tree_cache).source.offer_host_prefix(decode_req)
+    elif tpu_envs.SGLANG_PD_OFFLOAD_TRACE.get():
+        tracer = _extension(queue.tree_cache).source._ctx.tracer
+        if tracer is not None:
+            req = decode_req.req
+            tracer.emit(
+                "store_offer",
+                room=req.bootstrap_room,
+                sid=offload_trace.sid(req.origin_input_ids),
+                prompt=len(req.origin_input_ids),
+                offered_pages=0,
+                reason="not_stored",
+            )
     return upstream(queue, decode_req, kv_indices, page_size, *args, **kwargs)
 
 
@@ -348,8 +723,30 @@ def _checkpoint(upstream, cache, req, **kwargs):
     the decode that served it."""
     result = upstream(cache, req, **kwargs)
     extension = _extension(cache)
-    if isinstance(extension, PrefillDramOffloadExtension):
+    if isinstance(
+        extension, (PrefillDramOffloadExtension, PipelinePrefillOffloadExtension)
+    ):
         extension.push.track_host_leaf(req)
+        if isinstance(extension, PipelinePrefillOffloadExtension):
+            extension.recall.note_admitted(req)
+        tracer = extension.push._tracer
+        if isinstance(tracer, offload_trace.Tracer) and not getattr(
+            req, "_pd_offload_admit_traced", False
+        ):
+            # The first checkpoint of an admitted request: what it was served
+            # from, which is what the engine's cached-token metric counts. A
+            # prefix can arrive between bootstrap and admission (a request of
+            # the same document that ran first), and a request can be
+            # aborted in between.
+            req._pd_offload_admit_traced = True
+            tracer.emit(
+                "admit",
+                room=req.bootstrap_room,
+                sid=offload_trace.sid(req.origin_input_ids),
+                prompt=len(req.origin_input_ids),
+                device=req.cached_tokens_device,
+                host=req.cached_tokens_host,
+            )
     return result
 
 
@@ -359,12 +756,88 @@ def _reset_cache(upstream, cache):
     extension = _extension(cache)
     if extension is not None:
         _release_all(extension)
+        for traced_cache, _, tracer in _traced_prefills:
+            if traced_cache is cache:
+                tracer.reset()
     return upstream(cache)
+
+
+def _evict_host_leaf(upstream: Callable, core: Any, node: Any, *args, **kwargs):
+    """Wraps ``UnifiedTreeCore._evict_host_leaf``: count, on a pipeline stage,
+    whether the decode holds what host eviction takes."""
+    push = _stage_pushes.get(core)
+    if push is not None:
+        push.note_host_eviction(node)
+    return upstream(core, node, *args, **kwargs)
+
+
+def _traced_prefill(core: Any) -> Optional[tuple]:
+    for traced in _traced_prefills:
+        if traced[0].tree_core is core:
+            return traced
+    return None
+
+
+def _trace_evict_host_leaf(upstream: Callable, core: Any, node: Any, *args, **kwargs):
+    """Wraps ``UnifiedTreeCore._evict_host_leaf``, with the trace only: host
+    eviction takes the end of a path, the sole copy of those tokens here."""
+    traced = _traced_prefill(core)
+    if traced is None:
+        return upstream(core, node, *args, **kwargs)
+    cache, push, tracer = traced
+    path = traced_path(cache, node)
+    result = upstream(core, node, *args, **kwargs)
+    tracer.host_evicted(
+        sid=path["sid"],
+        before=path["len"],
+        after=path["len"] - len(node.key),
+        # Whether a decode is known for the session, and how much of it that
+        # decode stored, so whether these tokens can come back.
+        tracked=node in push._routes,
+        stored_len=tracer.stored.get(path["sid"], 0),
+        # Host eviction skips the paths the pushes in flight keep locked.
+        pushes_inflight=len(push._pushes),
+        pinned=sum(p.tokens for p in push._pushes.values()),
+    )
+    return result
+
+
+def _trace_drop_subtree_no_host(
+    upstream: Callable, cache: Any, node_id: Any, *args, **kwargs
+):
+    """Wraps ``UnifiedRadixCache._drop_subtree_no_host``, with the trace
+    only: a write-back found no host room for a device leaf."""
+    traced = _traced_prefill(cache.tree_core)
+    if traced is None:
+        return upstream(cache, node_id, *args, **kwargs)
+    _, push, tracer = traced
+    path = traced_path(cache, cache.tree_core.node_by_id(node_id))
+    dropped = upstream(cache, node_id, *args, **kwargs)
+    tracer.emit(
+        "device_drop" if dropped else "device_drop_declined",
+        **path,
+        stored_len=tracer.stored.get(path["sid"], 0),
+        host_free=cache.cache_controller.mem_pool_host.available_size(),
+        pushes_inflight=len(push._pushes),
+        pinned=sum(p.tokens for p in push._pushes.values()),
+    )
+    return dropped
+
+
+def trace_patch_targets() -> tuple[tuple[Any, str, Callable], ...]:
+    """The wrappers of core the trace adds; installed with the trace only."""
+    from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
+
+    return (
+        (UnifiedTreeCore, "_evict_host_leaf", _trace_evict_host_leaf),
+        (UnifiedRadixCache, "_drop_subtree_no_host", _trace_drop_subtree_no_host),
+    )
 
 
 def _patch_targets() -> tuple[tuple[Any, str, Callable], ...]:
     # Imported here: these modules are heavy and installs run early.
     from sglang.srt.disaggregation.prefill import PrefillBootstrapQueue
+    from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.managers.scheduler_components.weight_updater import (
         SchedulerWeightUpdaterManager,
@@ -374,11 +847,17 @@ def _patch_targets() -> tuple[tuple[Any, str, Callable], ...]:
         (UnifiedRadixCache, "reset", _reset_cache),
         (UnifiedRadixCache, "checkpoint", _checkpoint),
         (UnifiedRadixCache, "_evict_device_leaf", _evict_device_leaf),
+        (UnifiedTreeCore, "_evict_host_leaf", _evict_host_leaf),
         (DecodePreallocQueue, "add", _decode_add),
         (DecodePreallocQueue, "_init_kv_manager", _decode_init_kv_manager),
         (DecodePreallocQueue, "_send_kv_metadata", _send_kv_metadata),
         (PrefillBootstrapQueue, "_init_kv_manager", _prefill_init_kv_manager),
         (PrefillBootstrapQueue, "move_bootstrapped", _move_bootstrapped),
+        (
+            Scheduler,
+            "_pp_pd_get_prefill_transferred_ids",
+            _get_prefill_transferred_ids,
+        ),
         (
             PrefillBootstrapQueue,
             "release_memory_occupation",
@@ -424,5 +903,8 @@ def install() -> None:
     if _is_installed:
         return
     _is_installed = True
-    for owner, name, impl in _patch_targets():
+    targets = _patch_targets()
+    if tpu_envs.SGLANG_PD_OFFLOAD_TRACE.get():
+        targets += trace_patch_targets()
+    for owner, name, impl in targets:
         _wrap(owner, name, impl)
