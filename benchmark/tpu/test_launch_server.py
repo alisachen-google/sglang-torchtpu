@@ -334,8 +334,18 @@ class TestRuntimeEnvironment(unittest.TestCase):
         self.assertEqual(decode["runtime_env"]["SGLANG_TPU_MUSE_MEGAKERNEL"], "1")
         self.assertEqual(decode["runtime_env"]["SGLANG_TPU_MUSE_MK_QBLOCK"], "256")
         self.assertNotIn("SGLANG_TPU_MUSE_PP_PREFILL", decode["runtime_env"])
-        # The stage store is sized on its own: unset it takes the decode's HiCache size again.
-        self.assertGreater(float(decode["runtime_env"]["SGLANG_PD_OFFLOAD_STAGE_STORE_GB"]), 0)
+        # The prefill's host pool and the stage store together must hold the first turns of a
+        # replay (17M tokens at 84 lanes); short of that queued prompts evict each other.
+        gib = 2**30
+        full_token = 42.0 * gib / 10_254_080  # a stage's full KV, measured
+        host = 0.7 * args["hicache_size"] * gib / full_token
+        store_gb = float(decode["runtime_env"]["SGLANG_PD_OFFLOAD_STAGE_STORE_GB"])
+        store = 0.67 * store_gb * gib / full_token  # the rest: windows and the draft
+        self.assertGreater(host + store, 17e6)
+        # The decode's own HiCache still exceeds its device pool, and both fit the host.
+        own_gb = decode["server_args"]["hicache_size"]
+        self.assertGreater(own_gb * gib / full_token, 6_614_784)
+        self.assertLessEqual(own_gb + store_gb, 84)
         self.assertNotIn("SGLANG_TPU_DFLASH_DRAFT_MEGAKERNEL", decode["runtime_env"])
         # Overrides written for the TP8 prefill fail at once, not after the model load.
         for mode, bad in (

@@ -258,10 +258,17 @@ _PP_CHUNK_TARGET_MS = "182"
 # Draft KV crosses from 8 heads on one TensorCore to one head per decode rank; fp8 token-major
 # pages pack two heads into each word, which the transfer cannot split.
 _PP_DRAFT_KV_DTYPE = "bfloat16"
-# Host RAM per decode rank for branches the PP8 prefill pushes: 160 GB of a host
-# whose decode stands at about 690 of 900 GB. A rank holds one stage; the last one,
-# with the bf16 draft window, sizes them all.
-_PP_STAGE_STORE_GB = "20"
+# Host RAM behind a PP8 prefill, GB per rank. A stage's device pool holds 2.8M tokens and
+# write_through keeps the same tokens in host RAM, so the prefill reaches only its host pool
+# (72 GB: about 12.3M tokens); a TP8 prefill reaches 18.5M and the decode's DRAM. A replay's
+# first turns alone are 17M tokens at 84 lanes, and what does not fit is computed again, each
+# recompute evicting a prompt a queued turn still needs. So most of the decode's host RAM goes
+# to the branches the stages push (50 GB a rank: about 8M tokens a decode) and the decode's own
+# HiCache keeps a little more than its device pool (30 GB: 7.3M against 6.6M tokens). A decode
+# host stands at about 150 of 900 GB without either.
+_PP_PREFILL_HICACHE_GB = 72
+_PP_DECODE_HICACHE_GB = 30
+_PP_STAGE_STORE_GB = 50
 _OFFLOAD_ENV = "SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM"
 # The P/D decode drafts with the fused DFlash2 step kernels: the draft step, its fp8 head
 # with exact top-k, and the draft KV write each run as one program. Verify widths the
@@ -354,7 +361,8 @@ def _apply_pp_prefill(config: dict, mode: str) -> None:
     # their own beside the decode's HiCache.
     env[_OFFLOAD_ENV] = "1"
     if mode != "prefill":
-        env["SGLANG_PD_OFFLOAD_STAGE_STORE_GB"] = _PP_STAGE_STORE_GB
+        env["SGLANG_PD_OFFLOAD_STAGE_STORE_GB"] = str(_PP_STAGE_STORE_GB)
+        args["hicache_size"] = _PP_DECODE_HICACHE_GB
         return
     for key in list(env):
         if key.startswith(("SGLANG_TPU_MUSE_MK_", "SGLANG_TPU_MK_")):
@@ -378,6 +386,7 @@ def _apply_pp_prefill(config: dict, mode: str) -> None:
         # The write policy served under pipeline parallelism (the PP8 + HiCache nightly);
         # write_back's copy-ahead window does not run there, so it would stall on evictions.
         hicache_write_policy="write_through",
+        hicache_size=_PP_PREFILL_HICACHE_GB,
         pp_max_micro_batch_size=16,
         torch_compile_max_bs=16,
         tpu_compile_bs=[*range(1, 13), 16],
