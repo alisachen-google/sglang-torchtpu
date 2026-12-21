@@ -544,7 +544,9 @@ def _get_prefill_transferred_ids(upstream: Callable, scheduler: Any) -> Any:
     # from what the stages have published by then.
     extension.recall.publish_settled_rooms(rooms)
     extension.ballot.cast(extension.workers.cast(rooms))
-    consensus = upstream(scheduler)
+    # An empty consensus reaches the later stages as [], the empty message of
+    # point_to_point_pyobj.
+    consensus = upstream(scheduler) or {}
     if extension.ballot.decides:
         consensus = {**consensus, **extension.ballot.decide()}
     extension.workers.apply(Verdict.of(consensus))
