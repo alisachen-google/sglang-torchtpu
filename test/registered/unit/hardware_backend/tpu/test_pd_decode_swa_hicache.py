@@ -587,7 +587,7 @@ class TestCacheConstruction(CustomTestCase):
                 "python",
                 "sidecar",
             ),
-            ({}, {"hicache_io_backend": "direct"}, {}, "python", "raiden"),
+            ({}, {"hicache_io_backend": "direct"}, {}, "python", "tpu-sync"),
             (
                 {},
                 {"hicache_host_memory_mode": "buffer_only"},

@@ -137,6 +137,11 @@ def poll_and_all_reduce_prefill_pp(
     return polls
 
 
+# PP prefill release consensus: {vote id: failed}. A transfer and a held
+# sender's drain each get a fresh vote id, assigned alike on every stage.
+PPReleaseConsensus = Dict[int, bool]
+
+
 def get_dsa_seed_metadata_dim(hf_config) -> int:
     """Return the model-defined PD seed width, independent of local spec mode."""
     if not getattr(hf_config, "index_share_for_mtp_iteration", False):

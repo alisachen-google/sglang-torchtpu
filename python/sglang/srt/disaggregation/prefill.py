@@ -25,7 +25,7 @@ import time
 from array import array
 from collections import deque
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Dict, List, Optional
+from typing import TYPE_CHECKING, List, Optional
 
 import numpy as np
 import torch
@@ -38,7 +38,7 @@ from sglang.srt.disaggregation.checksum import (
     page_indices_for_request,
     state_indices_for_request,
 )
-from sglang.srt.disaggregation.common.conn import CommonKVManager
+from sglang.srt.disaggregation.common.conn import CommonKVManager, KVTransferError
 from sglang.srt.disaggregation.common.staging_buffer import (
     compute_grid_segments,
     staging_grid_tokens,
@@ -50,6 +50,7 @@ from sglang.srt.disaggregation.utils import (
     KVClassType,
     MetadataBuffers,
     NetworkTransferWaiter,
+    PPReleaseConsensus,
     ReqToMetadataIdxAllocator,
     TransferBackend,
     build_kv_layer_ids,
@@ -730,7 +731,22 @@ class SchedulerDisaggregationPrefillMixin:
             # ones the tree also holds; release_kv_cache inserts them later.
             return
 
-        checkpoint_kv_cache(req, cache)
+        # A newly computed chunk before the prompt end is mid-prefill, so a
+        # chunk-insert stride can keep it request-owned; its KV is then sent once a
+        # later insert protects it. A call that computed nothing (the bootstrap
+        # finalize) publishes every chunk the request still holds. A deferred chunk
+        # must free its own SWA below the window or it stays out of eviction's
+        # reach, so no chunk is deferred when out-of-window freeing is off or
+        # prefill chunk windows are kept: either stops that free during prefill.
+        end = req.extend_end
+        mid_prefill = (
+            end is not None
+            and end < len(req.origin_input_ids)
+            and req.prefix_len < end
+            and envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
+            and not envs.SGLANG_OPT_SWA_KEEP_PREFILL_CHUNK_WINDOWS.get()
+        )
+        checkpoint_kv_cache(req, cache, mid_prefill=mid_prefill)
 
     def release_prefill_sender(
         self: Scheduler, req: Req, *, abort_sender: bool
@@ -1416,18 +1432,25 @@ class SchedulerDisaggregationPrefillMixin:
         for req in self.disagg_prefill_transfer_queue:
             if recv_req.matches(req.rid):
                 logger.debug(f"Abort transfer queue request. {req.rid=}")
+                # A client that leaves after its KV arrived (the decode answered)
+                # does not fail the finished transfer; the queue releases it.
+                if req.disagg_kv_sender.poll() == KVPoll.Success:
+                    continue
                 if hasattr(req.disagg_kv_sender, "abort"):
                     req.disagg_kv_sender.abort()
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     def process_disagg_prefill_transfer_queue(
-        self: Scheduler, rids_to_check: Optional[Dict[str, bool]] = None
+        self: Scheduler,
+        rids_to_check: Optional[PPReleaseConsensus] = None,
     ) -> List[Req]:
         """
         Poll the requests in the middle of transfer. If done, return the request.
-        rids_to_check: For PP, the PP consensus of concluded transfers as {rid: failed}.
-        Only these rids are concluded, and a rid failed on any stage is concluded as
-        failed on every stage, whatever this stage's own sender reports.
+        rids_to_check: For PP, the PP consensus of concluded transfers as
+        {req.pp_transfer_vote_id: failed}. Only these transfers are concluded,
+        and one failed on any stage is concluded as failed on every stage, whatever
+        this stage's own sender reports. It also carries the drain votes of held
+        aborts (req.pp_drain_vote_id).
         """
         if rids_to_check is not None:
             self._release_consensus_sender_aborts(rids_to_check)
@@ -1446,32 +1469,43 @@ class SchedulerDisaggregationPrefillMixin:
 
         # Check .poll() for the reqs in disagg_prefill_transfer_queue. If Success, respond to the client and remove it from the queue
         for req, poll in zip(transfer_queue, polls):
+            hold_pages = failed_elsewhere = False
             if rids_to_check is not None:
-                if req.rid not in rids_to_check:
+                vote_id = req.pp_transfer_vote_id
+                if vote_id is None or vote_id not in rids_to_check:
                     continue
-
-                # In PP mode, the previous rank may have reached a terminal
-                # state (Success/Failed) while this rank's local poll is still
-                # in a transient state due to clock skew or propagation delay.
-                # Treat non-terminal states as undone instead of crashing.
-                if poll not in (
-                    KVPoll.Success,
-                    KVPoll.Failed,
-                ):
-                    logger.warning_once(
-                        f"PP rank {get_parallel().pp_rank}: unexpected poll state {poll} for rid {req.rid} "
-                        f"from consensus; treating as undone",
-                    )
-                    continue
-                # Conclude with the stage-consensus outcome: another stage may have
-                # failed this transfer (e.g. aborted after this stage finished).
-                if rids_to_check[req.rid]:
-                    poll = KVPoll.Failed
+                # Every stage reported this transfer terminal; release it the way
+                # the consensus says, whatever this stage's sender reports since.
+                failed = rids_to_check[vote_id]
+                # Every stage must take the same release path below; with no
+                # optimistic prefill under PP, none is still pending bootstrap.
                 rank_consensus_checker.assert_same(
-                    "pp disagg prefill transfer concluded rid=%s failed=%s",
+                    "pp disagg prefill transfer concluded rid=%s bootstrap_room=%s "
+                    "failed=%s pending_bootstrap=%s",
                     req.rid,
-                    poll == KVPoll.Failed,
+                    req.bootstrap_room,
+                    failed,
+                    req.pending_bootstrap,
                 )
+                if failed and poll not in (KVPoll.Success, KVPoll.Failed):
+                    # Another stage failed it; stop this stage's sender first.
+                    req.disagg_kv_sender.abort()
+                elif not failed and poll != KVPoll.Success:
+                    logger.warning_once(
+                        "PP prefill: a sender reports a non-success poll after "
+                        "every stage concluded its transfer as transferred; "
+                        "releasing it as transferred"
+                    )
+                    logger.debug(
+                        f"PP rank {get_parallel().pp_rank}: sender of {req.rid=} "
+                        f"reports {poll} after a transferred consensus"
+                    )
+                if failed:
+                    # Decided alike on every stage: an aborted sender may still be
+                    # read, so every stage holds the pages until all have drained.
+                    hold_pages = self._defer_aborted_page_release(req.disagg_kv_sender)
+                    failed_elsewhere = poll != KVPoll.Failed
+                poll = KVPoll.Failed if failed else KVPoll.Success
 
             if req.pending_bootstrap:
                 # Parked: prefill finished before bootstrap completed.
@@ -1518,7 +1552,9 @@ class SchedulerDisaggregationPrefillMixin:
                 done_reqs.append(req)
                 req.time_stats.set_prefill_kv_transfer_finish_time()
             elif poll == KVPoll.Failed:
-                self.handle_inflight_transfer_failure(req)
+                self.handle_inflight_transfer_failure(
+                    req, hold_pages=hold_pages, failed_elsewhere=failed_elsewhere
+                )
                 done_reqs.append(req)
             else:
                 raise RuntimeError(
@@ -1563,19 +1599,38 @@ class SchedulerDisaggregationPrefillMixin:
         return done_reqs
 
     def handle_inflight_transfer_failure(
-        self: Scheduler, req: Req
+        self: Scheduler,
+        req: Req,
+        *,
+        hold_pages: bool = False,
+        failed_elsewhere: bool = False,
     ) -> Optional[Exception]:
-        """Conclude an inflight request whose KV transfer failed."""
+        """Conclude an inflight request whose KV transfer failed. With
+        ``hold_pages`` its KV pages and sender stay held until the sender drains;
+        ``failed_elsewhere`` means another pipeline stage's transfer failed it."""
         error_message = (
             f"Prefill transfer failed for request rank={get_parallel().tp_rank} "
             f"{req.rid=} {req.bootstrap_room=}"
         )
         exc: Optional[Exception] = None
-        try:
-            req.disagg_kv_sender.failure_exception()
-        except Exception as e:
-            exc = e
-            error_message += f" with exception {e}"
+        if not hold_pages:
+            try:
+                req.disagg_kv_sender.failure_exception()
+            except Exception as e:
+                exc = e
+        if failed_elsewhere:
+            # This stage's sender records at most the abort that followed.
+            exc = KVTransferError(
+                req.bootstrap_room,
+                "Failed on another pipeline stage",
+                is_from_another_rank=True,
+            )
+        elif hold_pages:
+            # failure_exception may clear the sender, which a held one keeps
+            # until it drains.
+            exc = req.disagg_kv_sender.peek_failure_exception()
+        if exc is not None:
+            error_message += f" with exception {exc}"
         # Mute error message for propagated exceptions to avoid duplicate logging
         if getattr(exc, "is_from_another_rank", False):
             logger.debug(error_message)
@@ -1586,7 +1641,9 @@ class SchedulerDisaggregationPrefillMixin:
             prepare_abort(
                 req, error_message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR
             )
-        self.request_retirer.release(req, checkpoint=False)
+        self.request_retirer.release(req, checkpoint=False, defer_kv_release=hold_pages)
+        if hold_pages:
+            self._deferred_chunked_sender_aborts.append(req)
         if self.metrics_reporter.enable_metrics:
             self.metrics_collector.increment_transfer_failed_reqs()
         return exc

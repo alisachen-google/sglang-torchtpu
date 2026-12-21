@@ -168,6 +168,8 @@ def make(mode, pp_rank, pp_size, controller, bus, name, heads, stage_parts=False
         swa_layer_ids=[2 * pp_rank if mode == DisaggregationMode.PREFILL else 0],
         num_draft_full=0,
         num_hidden_full=0,
+        target_seq_along_lane=False,
+        draft_seq_along_lane=None,
         num_draft_swa=0,
     )
     if mode == DisaggregationMode.DECODE:  # the decode owns every layer
@@ -1009,12 +1011,15 @@ def test_result_point_abort_keeps_pages_a_claimed_stage_group_transfer_reads(
     sched.scheduler_stage_metrics = None
     req = SimpleNamespace(
         rid="r",
+        bootstrap_room=ROOM,
         kv=SimpleNamespace(holds_kv=True, holds_mamba=False),
         metadata_buffer_index=-1,
         disagg_kv_sender=sender,
         to_finish=None,
         pending_bootstrap=False,
         cache_request_handle=None,
+        pp_transfer_vote_id=0,
+        pp_drain_vote_id=1,
     )
     assert sched._retire_aborted_prefill_result(req)
     assert released == [] and sched._deferred_chunked_sender_aborts == [req]
@@ -1026,7 +1031,10 @@ def test_result_point_abort_keeps_pages_a_claimed_stage_group_transfer_reads(
     sched._drain_deferred_chunked_sender_aborts()
     sched.process_disagg_prefill_transfer_queue({})
     assert released == []
-    sched.process_disagg_prefill_transfer_queue({req.rid: False})
+    # A vote on the transfer itself is not a drain vote.
+    sched.process_disagg_prefill_transfer_queue({req.pp_transfer_vote_id: False})
+    assert released == []
+    sched.process_disagg_prefill_transfer_queue({req.pp_drain_vote_id: False})
     assert released == [req] and not sched._deferred_chunked_sender_aborts
 
 

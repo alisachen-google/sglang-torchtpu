@@ -1085,9 +1085,8 @@ class TestPPLoopWiring(CustomTestCase):
             return_value=(None, None, Mock())
         )
         scheduler._pp_pd_send_control = Mock(return_value=None)
-        scheduler._pp_pd_consensus_turn = Mock(return_value=False)
         scheduler._pp_pd_get_bootstrapped_ids = Mock(return_value=None)
-        scheduler._pp_pd_get_prefill_transferred_ids = Mock(return_value=None)
+        scheduler._pp_pd_get_prefill_transferred_ids = Mock(return_value={})
         scheduler.ingest_requests = Mock(return_value=[])
         for name in (
             "_pp_pd_begin_control_step",
@@ -1102,12 +1101,17 @@ class TestPPLoopWiring(CustomTestCase):
             "_pp_send_proxy",
             "_pp_process_freeze_gc",
             "process_bootstrapped_queue",
+            "process_disagg_prefill_transfer_queue",
+            "_pp_pd_create_transfer_votes",
             "on_idle",
             "increment_scheduler_iterations",
         ):
             setattr(scheduler, name, Mock())
+        scheduler.process_disagg_prefill_transfer_queue.return_value = []
 
-        with get_parallel().override(pp_size=2, pp_async_batch_depth=0):
+        with get_parallel().override(
+            pp_size=2, pp_async_batch_depth=0, attn_tp_size=1, attn_cp_size=1
+        ):
             with self.assertRaises(_StopLoop):
                 Scheduler.event_loop_pp_disagg_prefill(scheduler)
         # Chunk 1 is still running at the second checkpoint; the poll ahead of
@@ -1121,20 +1125,57 @@ class TestPPFenceGate(CustomTestCase):
     """The PP fence is installed only on TPU, under PP, in the loops that drive
     it, with a TPU DMA HiCache backend; every other server keeps none."""
 
-    def _scheduler(self, *, device="tpu", mode="prefill", dma=True):
+    def _scheduler(self, *, device="tpu", mode="prefill"):
         from sglang.srt.disaggregation.mode import DisaggregationMode
+        from sglang.srt.managers.scheduler_components.backend_extension import (
+            SchedulerExtension,
+        )
+        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
 
         scheduler = Scheduler.__new__(Scheduler)
-        scheduler.device = device
+        scheduler.scheduler_extension = (
+            TpuSchedulerExtension() if device == "tpu" else SchedulerExtension()
+        )
         scheduler.enable_overlap = False
+        scheduler.enable_hierarchical_cache = True
         scheduler.disaggregation_mode = DisaggregationMode(mode)
-        scheduler._uses_tpu_dma_hicache = lambda: dma
         return scheduler
 
+    @staticmethod
+    def _hicache_io_backend(name):
+        return patch(
+            "sglang_tpu.scheduler_extension.get_memory",
+            return_value=SimpleNamespace(hicache_io_backend=name),
+        )
+
     def test_gate(self):
-        def needs(pp_size=2, **kwargs):
-            with get_parallel().override(pp_size=pp_size):
-                return self._scheduler(**kwargs)._needs_kv_free_fence()
+        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
+
+        def needs(pp_size=2, dma=True, **kwargs):
+            with (
+                get_parallel().override(pp_size=pp_size),
+                self._hicache_io_backend("raiden" if dma else "kernel"),
+            ):
+                scheduler = self._scheduler(**kwargs)
+                inputs = dict(
+                    forward_may_outlive_scheduling=(
+                        scheduler._forward_may_outlive_scheduling()
+                    ),
+                    disaggregation_mode=scheduler.disaggregation_mode,
+                    enable_hierarchical_cache=scheduler.enable_hierarchical_cache,
+                )
+                ext = scheduler.scheduler_extension
+                if isinstance(ext, TpuSchedulerExtension):
+                    return ext._needs_kv_free_fence(**inputs)
+                # Other platforms' extensions never build the fence.
+                fence = ext.create_kv_free_fence(
+                    allocator=None,
+                    device_module=None,
+                    spec_algorithm=None,
+                    tree_cache=None,
+                    **inputs,
+                )
+                return fence is not None
 
         self.assertTrue(needs(mode="prefill"))
         self.assertTrue(needs(mode="null"))
@@ -1171,14 +1212,9 @@ class TestPPFenceGate(CustomTestCase):
         scheduler = self._scheduler(mode=mode)
         scheduler.token_to_kv_pool_allocator = allocator
         scheduler.spec_algorithm = spec_algorithm
-        scheduler.tpu_async_copy_worker = None
         scheduler.device_module = SimpleNamespace(synchronize=_no_device_sync)
         scheduler.tree_cache = SimpleNamespace(cache_controller=None)
-        memory = SimpleNamespace(hicache_io_backend="raiden")
-        with (
-            patch("sglang.srt.managers.scheduler.get_memory", return_value=memory),
-            get_parallel().override(pp_size=2),
-        ):
+        with self._hicache_io_backend("raiden"), get_parallel().override(pp_size=2):
             scheduler.maybe_init_kv_free_fence()
         return scheduler, allocator
 

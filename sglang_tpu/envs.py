@@ -273,6 +273,10 @@ class TpuEnvs:
     # of MB.
     SGLANG_TPU_ENABLE_PROFILE_AUTO = EnvBool(False)
     SGLANG_TPU_PROFILE_AUTO_STEPS = EnvInt(5)
+    # Custom and advanced TPU profiler options as "key:value;key:value": tracer
+    # levels (e.g. "host_tracer_level:3") and libtpu experimental options (e.g.
+    # "tpu_trace_mode:TRACE_COMPUTE;tpu_perf_counters:true").
+    SGLANG_TPU_PROFILE_OPTIONS = EnvStr("")
     # MiniMax-H3 video VAE decode on TPU (multimodal_gen/minimax_h3/vae_opt.py),
     # off by default; taken by requests whose quality tier allows the VAE fast
     # path ("lossless", the default, and "high"; "exact" keeps the module
@@ -352,6 +356,10 @@ class TpuEnvs:
     # TpuPagedTokenToKVPoolAllocator.alloc_decode: when no request crosses a
     # page boundary, out_cache_loc = last_loc + 1 without the full host formula.
     SGLANG_TPU_ALLOC_DECODE_FAST_PATH = EnvBool(False)
+    # TpuPagedTokenToKVPoolAllocator: two-ended contiguous page allocation
+    # (>=4-page allocs prefer contiguous runs from the low end; smaller allocs
+    # and decode pop from the high end). False restores legacy front-pop.
+    SGLANG_TPU_CONTIGUOUS_ALLOC = EnvBool(True)
     # Two-level one-shot Pallas all-reduce for single-token TP decode tensors
     # (twolevel_allreduce.py): host-local exchange, then cross-host. Applies
     # when TP spans the whole world; everything else keeps XLA's all-reduce.
@@ -769,6 +777,10 @@ class TpuEnvs:
     # and the step runs more blocks than it needs. Rounded up to a page
     # multiple. Unset (None) means the wrapper's own search decides.
     SGLANG_TPU_FORCE_RPA_PREFILL_BKV = EnvInt(None)
+    # RPA v3: sum the softmax row on the MXU through a ones column in V's last
+    # padding lane instead of on the vector ALU. Only applies when head_dim is
+    # not a multiple of 128 (e.g. 64).
+    SGLANG_TPU_ENABLE_RPA_PAD_LANE_ROWSUM = EnvBool(False)
     # Hack to workaround libtpu bug in 0.0.46 and 0.0.47 causing performance
     # regression in fused MoE with reduce scatter.
     # TODO: Remove once the issue gets resolved in libtpu version > 0.0.47
@@ -851,6 +863,10 @@ class TpuEnvs:
     # and tpu_compile_tokens in multiples of 128: the model load refuses anything else (the
     # pool dtype on the first extend step).
     SGLANG_TPU_MUSE_MK_PREFILL = EnvBool(False)
+    # Muse PP prefill (tp 1 per stage, pp > 1): extend steps run each stage's layers as one JAX
+    # program (muse_megakernel/prefill/pp/). Needs fp8 SEQ_ALONG_LANE pools,
+    # pallas_tpu_rpa_batched and tpu_compile_tokens in multiples of 1024.
+    SGLANG_TPU_MUSE_PP_PREFILL = EnvBool(False)
     # Prefill program: the expert-input and post-expert-projection all-gathers in e4m3, one
     # scale per block: half their ICI bytes, ~2^-4 relative error per element.
     SGLANG_TPU_MUSE_MK_PREFILL_FP8_GATHER = EnvBool(False)
@@ -879,6 +895,21 @@ class TpuEnvs:
     # fp8 q; not bit-exact with the default tile. Mixed/prefill, SEQ_ALONG_LANE,
     # head_dim <= 64, no sink / LSE / soft cap / q scale / DCP attention scopes.
     SGLANG_TPU_RPA_TRANSPOSED = EnvBool(False)
+    # Softmax without the running row max (no sink / LSE); transposed tiles stream key
+    # chunks with no alpha rescale. Only for bounded scores: Muse's weightless per-head
+    # RMS-normed q and k keep |s| small enough that exp(s) cannot overflow.
+    SGLANG_TPU_RPA_NO_MAX = EnvBool(False)
+    # With RPA_NO_MAX, transposed tiles skip a partial q block's padded queries by a loop
+    # over groups of SKIP_PAD_Q_GROUP tokens, taken only when a whole group is padding. Exact.
+    SGLANG_TPU_RPA_SKIP_PAD_Q = EnvBool(False)
+    SGLANG_TPU_RPA_SKIP_PAD_Q_GROUP = EnvInt(256)
+    # "bq:bkv" batched-RPA prefill q / k blocks for full-attention and sliding-window
+    # layers, overriding the search (a q block dividing the chunk leaves no padding).
+    SGLANG_TPU_RPA_PREFILL_BLOCKS = EnvStr(None)
+    SGLANG_TPU_RPA_SWA_PREFILL_BLOCKS = EnvStr(None)
+    # Batched RPA backend returns each head's output RMS-normalized (weightless, this
+    # eps); Muse Spark's attention then skips its own output head norm.
+    SGLANG_TPU_RPA_OUT_HEAD_NORM_EPS = EnvFloat(None)
     # Kernel-sweep knobs (anvil --env), read here so the compile cache keys them; unset = the
     # tuned default (dev_int). Muse megakernel tile / plan knobs (ops.py).
     SGLANG_TPU_MUSE_MK_DEV_ROW_TILE = EnvInt(None)
@@ -933,6 +964,18 @@ class TpuEnvs:
     # sc_prepush=2, tc_exchange=True).
     SGLANG_TPU_MOE_FUSED_EP_PUSH_SC_PREPUSH = EnvInt(None)
     SGLANG_TPU_MOE_FUSED_EP_PUSH_TC_EXCHANGE = EnvBool(None)
+    # INT4 MoE kernel mode (moe/int4_mode.py). Unset: W4A16 group dots.
+    # "vmem-bf16": dequantize in VMEM, one bf16 dot per tile. "vmem-fp8": fp8
+    # weight tiles and activations.
+    SGLANG_TPU_INT4_MOE_MODE = EnvStr(None)
+
+    # Diffusion ring attention
+    # Run ring attention on the Pallas paths (ICI-DMA kernel, short-shard 2D ring);
+    # off keeps the K/V all-gather ring (multimodal_gen/tpu_splash_attn.py).
+    SGLANG_TPU_ENABLE_DIFFUSION_RING_KERNEL = EnvBool(True)
+    # Use the fixed-m softmax on heads whose logit bound allows it,
+    # the online one elsewhere (multimodal_gen/diffusion_ring_attention.py).
+    SGLANG_TPU_ENABLE_DIFFUSION_RING_FIXED_M = EnvBool(True)
 
     @classmethod
     def names(cls) -> list[str]:

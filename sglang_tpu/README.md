@@ -16,6 +16,10 @@ pip install --no-deps -e .        # this plugin (dist "sglang-tpu")
 `--no-deps` keeps pip from re-resolving the fork's dependency tree; the editable
 fork already satisfies the plugin's `sglang` requirement.
 
+Both TPU platform entry points live in this distribution, so a TPU host needs
+it installed for either mode. Entry points are read from the install metadata:
+after pulling a change to them, re-run both commands above.
+
 ## Two platform identities, one code base
 
 | Mode | Select with | Platform class | `is_out_of_tree()` | Status |
@@ -23,6 +27,8 @@ fork already satisfies the plugin's `sglang` requirement.
 | A (default) | `SGLANG_PLATFORM=tpu` or unset | `sglang_tpu.tpu_platform.TpuSRTPlatform` (`PlatformEnum.TPU`) | False | the shipped path |
 | B | `SGLANG_PLATFORM=tpu_oot` | `sglang_tpu.platform.TpuOOTPlatform` (`PlatformEnum.OOT`, `is_tpu()` True) | True | what the PR gate and the single-host nightly run; opt-in for users until the divergences below close |
 
+Both identities are entry points of this distribution (`pyproject.toml`):
+`tpu = sglang_tpu:activate_intree` and `tpu_oot = sglang_tpu:activate`.
 `tpu_oot` only activates when named: with `SGLANG_PLATFORM` unset the loader
 calls every installed `activate()` and errors when two answer.
 
@@ -50,8 +56,9 @@ Different arm, same outcome for every configuration that runs:
   needs the fa3/fa4 prefill backend).
 - DFLASH draft backend: mode B falls back to `pallas_tpu_rpa_v3` for a backend
   `speculative/draft_utils.py` cannot build on TPU; mode A fails at construction.
-- `SGLANG_PROFILE_V2=1` with the `"TPU"` activity: mode B also records a torch
-  `PrivateUse1` trace, mode A records none; neither reaches xprof on that path.
+- `SGLANG_PROFILE_V2=1` with the `"TPU"` activity: mode B records a torch
+  `PrivateUse1` trace (which reaches xprof through torch_tpu's Kineto plugin
+  on torch >= 2.12), while mode A records none.
 
 Unreachable today: MLA with hybrid SWA or an FP4 KV cache takes the plain OOT
 MLA builder in mode B and the generic builders in mode A; no TPU model uses
@@ -61,7 +68,7 @@ either.
 
 ```
 sglang_tpu/
-  __init__.py            activate() for the tpu_oot entry point
+  __init__.py            activate_intree() / activate() for the tpu / tpu_oot entry points
   platform.py            TpuOOTPlatform (identity + the gate-required methods)
   tpu_platform.py        TpuSRTPlatform, the in-tree identity (moved here as-is)
   envs.py  hooks/  compat/
@@ -98,10 +105,13 @@ of the migration. The TPU Plugin Scoreboard workflow publishes both daily.
 
 ## Hooks
 
-`core_hooks.register` is declared by both distributions (`tpu_hooks` in `python/`,
-`tpu_oot_hooks` here): `SGLANG_PLATFORM=tpu` skips every general plugin of
-`sglang-tpu`, so mode A needs its own entry point. `register()` runs once per
-process and only on TPU, since every host installs the plugin.
+`core_hooks.register` is the `tpu_oot_hooks` entry point of this distribution.
+The loader skips the general plugins of a platform distribution only when it
+provides none of the selected platform, so the hooks load with `SGLANG_PLATFORM`
+set to `tpu`, set to `tpu_oot`, or unset. Deployments that restrict general
+plugins with `SGLANG_PLUGINS` must list `tpu_oot_hooks` rather than the retired
+`tpu_hooks` name (including in mode A with `SGLANG_PLATFORM=tpu`). `register()`
+runs once per process and only on TPU, since every host installs the plugin.
 
 ## Tests
 
@@ -125,7 +135,7 @@ role, and both HiCache write policies are supported. The decode keeps pushed
 branches only; it does not cache its own generation requests.
 
 Enable HiCache on both roles with `--enable-hierarchical-cache
---hicache-io-backend raiden` and decode radix caching with
+--hicache-io-backend tpu-sync` and decode radix caching with
 `--disaggregation-decode-enable-radix-cache`, then set one switch on both
 roles:
 
@@ -138,7 +148,7 @@ stops at start, naming the setting, with: a GDN/Mamba model, the unified KV
 pool, pipeline parallelism (`--pp-size` above 1) or the Raiden pipeline
 transfer, context or data parallelism,
 speculative decoding other than a windowed draft (below), `--sleep-on-idle`,
-a transfer or HiCache I/O backend other than raiden, an
+a transfer or HiCache I/O backend other than `tpu-sync`, an
 L3 storage backend, HiCache or the radix cache off, the Rust radix tree, or a
 tpu-sync build without the host-to-host read API
 ([google/tpu-sync@32568d35](https://github.com/google/tpu-sync/commit/32568d35)
@@ -331,6 +341,9 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
 - Runtime patches applied at worker init (`multimodal_gen/worker.py`), each with
   the debt header: `rope.py` (RoPE without stride-2 lane access), `noise.py`
   (bfloat16/float16 `torch.randn` on TPU devices drawn in float32 and rounded),
+  `tpu_splash_attn.py` (unmasked `USPAttention` ring calls routed to
+  `TpuSplashAttentionImpl.forward_ring` for the Pallas ring kernels, falling
+  back to K/V all-gather; off with `SGLANG_TPU_ENABLE_DIFFUSION_RING_KERNEL=0`),
   `qwen_image21.py` (Qwen-Image 2.1 prefix padded to 512 rows with its real
   length and image rows on device, prefix-then-target resumable attention,
   pair-swap RoPE, prompt tokens padded to 256, spmd-safe regional blocks; the

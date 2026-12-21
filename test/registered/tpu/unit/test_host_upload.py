@@ -24,6 +24,10 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
+    ScheduleBatchDisaggregationDecodeMixin,
+)
+from sglang.srt.utils.device import async_h2d, async_h2d_stack
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -142,101 +146,65 @@ class TestHostUploadDoesNotWait(CustomTestCase):
         expected[rows] = src.cpu()
         self.assertTrue(torch.equal(dest.cpu(), expected))
 
-    def test_decode_prebuilt_first_token(self):
-        """Bug regression: a P/D decode uploaded an arriving request's first
-        token blocking, so every admission waited out the forward in flight
-        and the next step was issued to an idle TPU."""
-        from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
-            ScheduleBatchDisaggregationDecodeMixin,
+    def test_async_h2d_does_not_wait(self):
+        """Bug regression: without pinned memory (TPU) async_h2d copied blocking,
+        so every caller waited for the TPU work already queued."""
+        out = self._assert_no_wait(
+            "async_h2d", lambda: async_h2d([7, 9, 11], dtype=torch.int64, device=DEV)
         )
+        self.assertEqual(out.cpu().tolist(), [7, 9, 11])
 
-        mixin = "sglang.srt.disaggregation.decode_schedule_batch_mixin"
-        seeded = []
+    def test_async_h2d_stack_does_not_wait(self):
+        """Bug regression: async_h2d_stack copied its stacked host tensors
+        blocking without pinned memory, as async_h2d did."""
+        rows = [torch.full((4,), i, dtype=torch.int32) for i in range(3)]
+        out = self._assert_no_wait(
+            "async_h2d_stack", lambda: async_h2d_stack(rows, device=DEV)
+        )
+        self.assertEqual(out.cpu().tolist(), [[i] * 4 for i in range(3)])
 
-        def seed(batch, last_tokens, future_map):
-            seeded.append(last_tokens)
-            return last_tokens
+    def test_process_prebuilt_does_not_wait(self):
+        """Bug regression: a PD decode prebuilt batch's last tokens went through
+        a blocking upload, so process_prebuilt waited for the decode step in
+        flight, with the TPU idle behind it (about 30 ms per admitted batch on a
+        PD decode server before async_h2d became non-blocking on TPU). Also
+        catches process_prebuilt moving to another blocking upload."""
 
-        class Batch(ScheduleBatchDisaggregationDecodeMixin):
-            def __init__(self):
-                self.device = DEV
-                self.tree_cache = None
-                self.reqs = [
+        def call():
+            # The batch fields process_prebuilt and the TPU platform's input
+            # placement read. A speculative batch, so the last tokens become
+            # its draft input (the draft builder hands them back).
+            batch = SimpleNamespace(
+                reqs=[
                     SimpleNamespace(
-                        output_ids=[7, token], swa_branching_seqlen=None, grammar=None
+                        output_ids=[token],
+                        swa_branching_seqlen=None,
+                        grammar=None,
+                        finished=lambda: False,
+                        skip_radix_cache_insert=True,  # no tree to checkpoint into
+                        prefix_len=4,
+                        extend_end=4,
                     )
-                    for token in (11, 22)
-                ]
-                self.spec_algorithm = SimpleNamespace(build_disagg_draft_input=seed)
-
-        def call():
-            Batch().process_prebuilt(MagicMock())
-            return seeded[-1]
-
-        with (
-            patch(f"{mixin}.checkpoint_kv_cache"),
-            # No host staging: the token goes to the batch's device, as on a
-            # speculative P/D decode.
-            patch(
-                f"{mixin}.current_platform",
-                SimpleNamespace(get_batch_input_device=lambda batch: None),
-            ),
-        ):
-            out = self._assert_no_wait("process_prebuilt", call)
-        self.assertEqual(out.device.type, DEV.type)
-        self.assertEqual(out.cpu().tolist(), [11, 22])
-
-    def test_decode_prealloc_request_table_write(self):
-        """Bug regression: a P/D decode uploaded an arriving request's page
-        indices and read them back to write its host request table, so every
-        preallocation waited out the forward in flight."""
-        from sglang.srt.disaggregation.decode import (
-            DecodeReqToTokenPool,
-            alloc_for_decode_prealloc,
-        )
-        from sglang.srt.managers.schedule_batch import ReqKvInfo
-        from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
-        from sglang_tpu.allocator_tpu import TpuPagedTokenToKVPoolAllocator
-
-        page_size, fill_len = 16, 64
-        allocator = TpuPagedTokenToKVPoolAllocator(
-            size=64 * page_size,
-            page_size=page_size,
-            dtype=torch.bfloat16,
-            device=DEV,
-            kvcache=None,
-            need_sort=False,
-        )
-        storage = StaticKVStorage(None, allocator)
-        table = DecodeReqToTokenPool(
-            size=2,
-            max_context_len=fill_len,
-            device=str(DEV),
-            enable_memory_saver=False,
-            pre_alloc_size=2,
-        )
-        self.assertEqual(table.req_to_token.device.type, "cpu")
-
-        def call():
-            kv_loc = alloc_for_decode_prealloc(
-                storage,
-                allocator,
-                req=SimpleNamespace(kv=ReqKvInfo()),
-                fill_len=fill_len,
-                delta_len=fill_len,
-                prefix_len=0,
-                total_prefix_len=0,
-                prefix_indices=None,
-                uses_swa_tail=False,
-                window_tails={},
-                req_to_token_pool=table,
+                    for token in (7, 9)
+                ],
+                tree_cache=None,
+                device=DEV,
+                spec_algorithm=SimpleNamespace(
+                    is_none=lambda: False,
+                    build_disagg_draft_input=lambda batch, last, future_map: last,
+                ),
+                token_to_kv_pool_allocator=SimpleNamespace(page_size=4),
+                req_to_token_pool=SimpleNamespace(
+                    req_to_token=torch.zeros(1, 16, dtype=torch.int32, device=DEV)
+                ),
             )
-            # The write DecodePreallocQueue._pre_alloc does with them.
-            table.write((1, slice(0, fill_len)), kv_loc)
-            return kv_loc
+            ScheduleBatchDisaggregationDecodeMixin.process_prebuilt(batch, None)
+            return batch.spec_info
 
-        kv_loc = self._assert_no_wait("decode preallocation", call)
-        self.assertEqual(table.req_to_token[1, :fill_len].tolist(), kv_loc.tolist())
+        out = self._assert_no_wait("process_prebuilt", call)
+        self.assertEqual(out.device.type, DEV.type)
+        self.assertEqual(out.dtype, torch.int64)
+        self.assertEqual(out.cpu().tolist(), [7, 9])
 
     def test_upload_copies_host_bytes_at_call_time(self):
         from sglang_tpu.host_upload import upload

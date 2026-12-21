@@ -25,6 +25,8 @@ from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 from sglang_tpu import dp_replicas, shared_slice
 from sglang_tpu._logging import get_logger
 from sglang_tpu.tpu_dma_hicache import (
+    TPU_HICACHE_IO_BACKEND,
+    canonical_tpu_dma_hicache_backend,
     is_tpu_dma_hicache_backend,
     tpu_dma_hicache_backends,
 )
@@ -45,8 +47,11 @@ _ReplicaGroupCoordinator = LazyImport(
 )
 # The resolving view imports the platform registry, which is still discovering us.
 _resolving_view = LazyImport("sglang.srt.arg_groups.overrides", "resolving_view")
+# The published device bag, read by the launch hooks after publish.
+_launch_device = LazyImport("sglang.srt.runtime_context", "get_device")
 
 _TPU_DISAGG_BACKEND_RESOLUTION_SOURCE = "tpu.disaggregation_transfer_backend"
+_TPU_HICACHE_IO_BACKEND_RESOLUTION_SOURCE = "tpu.hicache_io_backend"
 
 
 def _resolve_tpu_disagg_transfer_backend(server_args: ServerArgs) -> None:
@@ -132,6 +137,75 @@ def _resolve_tpu_pd_transfer_backend_hook(server_args, previous):
     previous(server_args)
 
 
+def _resolve_tpu_hicache_io_backend(server_args: ServerArgs) -> None:
+    """Resolve ``hicache_io_backend`` to ``tpu-sync`` on TPU.
+
+    - ``tpu-sync``, ``torch_tpu``, and custom registered TPU DMA backends run
+      without a warning.
+    - ``raiden`` is a deprecated alias that warns and maps to ``tpu-sync``.
+    - ``tpu`` is not a valid TPU HiCache IO backend and raises ``ValueError``.
+    - When HiCache or a TPU host pool is active, SGLang's global ``kernel``
+      default (when the flag is omitted) logs a warning and defaults to
+      ``tpu-sync``.
+    - Any other explicit or custom backend is preserved untouched.
+    """
+    from sglang.srt.arg_groups.overrides import (
+        declare_resolution,
+        resolving_view,
+    )
+
+    cfg = resolving_view(server_args)
+    backend = cfg.hicache_io_backend
+    if backend == TPU_HICACHE_IO_BACKEND:
+        return
+    if backend == "raiden":
+        logger.warning(
+            "--hicache-io-backend 'raiden' is deprecated; use "
+            "'--hicache-io-backend %s' instead.",
+            TPU_HICACHE_IO_BACKEND,
+        )
+        declare_resolution(
+            server_args,
+            _TPU_HICACHE_IO_BACKEND_RESOLUTION_SOURCE,
+            hicache_io_backend=TPU_HICACHE_IO_BACKEND,
+        )
+        return
+    if backend == "tpu":
+        raise ValueError(
+            "--hicache-io-backend 'tpu' is not supported on TPU; use "
+            f"'--hicache-io-backend {TPU_HICACHE_IO_BACKEND}' or 'torch_tpu'."
+        )
+    if backend == "torch_tpu" or is_tpu_dma_hicache_backend(backend):
+        return
+    hicache_active = (
+        getattr(cfg, "enable_hierarchical_cache", False)
+        or getattr(cfg, "disaggregation_decode_enable_offload_kvcache", False)
+        or getattr(cfg, "disaggregation_decode_retraction_backup", None) == "host_pool"
+    )
+    if not hicache_active or backend != "kernel":
+        return
+    logger.warning(
+        "--hicache-io-backend %r is not supported on TPU; defaulting to '%s'. "
+        "Pass '--hicache-io-backend %s' explicitly.",
+        backend,
+        TPU_HICACHE_IO_BACKEND,
+        TPU_HICACHE_IO_BACKEND,
+    )
+    declare_resolution(
+        server_args,
+        _TPU_HICACHE_IO_BACKEND_RESOLUTION_SOURCE,
+        hicache_io_backend=TPU_HICACHE_IO_BACKEND,
+    )
+
+
+@register_resolution_hook("handle_hicache")
+def _resolve_tpu_hicache_io_backend_hook(server_args, previous):
+    cfg = _resolving_view(server_args)
+    if cfg.device == "tpu":
+        _resolve_tpu_hicache_io_backend(server_args)
+    previous(server_args)
+
+
 @register_resolution_hook("handle_other_validations")
 def _validate_startup_cleanup_control(server_args, previous):
     previous(server_args)
@@ -154,6 +228,24 @@ def _validate_startup_cleanup_control(server_args, previous):
             "Disable --enable-dp-attention-local-control-broadcast and elastic EP "
             "scaling, which can enable local control automatically."
         )
+
+
+@register_resolution_hook("handle_pd_disaggregation")
+def _default_free_swa_slots_on_tpu(server_args, previous):
+    """Keep out-of-window SWA slot freeing on for TPU.
+
+    Why: upstream muse_spark_hook sets FREE_OUT_OF_WINDOW_SLOTS=False when unset;
+    on TPU, long chunked prefills then hold out-of-window SWA slots until the next
+    stride checkpoint and stall tight --swa-full-tokens-ratio budgets.
+    How: handle_pd_disaggregation runs directly before apply_muse_spark_env_defaults,
+    which only writes unset fields; setting True here keeps the EnvBool(True)
+    default for TPU without affecting non-Muse readers or explicit overrides.
+    Remove when: upstream scopes that Muse Spark default by platform.
+    """
+    previous(server_args)
+    field = envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS
+    if _resolving_view(server_args).device == "tpu" and not field.is_set():
+        field.set(True)
 
 
 # Default size for libtpu's premapped (pinned, DMA-mapped) host staging pool.
@@ -269,7 +361,7 @@ def _check_block_major_supported(server_args) -> None:
         _check_block_major_disaggregation(cfg)
     if cfg.enable_hierarchical_cache and cfg.hicache_io_backend == "torch_tpu":
         raise ValueError(
-            "SGLANG_TPU_USE_BLOCK_MAJOR_KV supports KV offload over the raiden "
+            "SGLANG_TPU_USE_BLOCK_MAJOR_KV supports KV offload over the tpu-sync "
             "HiCache backend only; got --hicache-io-backend "
             f"{cfg.hicache_io_backend!r}."
         )
@@ -591,7 +683,11 @@ def validate_kv_offload_pools(
         )
 
     pool_cls = _mha_kv_pool_cls(attention_backend)
-    if io_backend not in getattr(pool_cls, "kv_offload_io_backends", ()):
+    pool_io_backends = {
+        canonical_tpu_dma_hicache_backend(b)
+        for b in getattr(pool_cls, "kv_offload_io_backends", ())
+    }
+    if canonical_tpu_dma_hicache_backend(io_backend) not in pool_io_backends:
         raise ValueError(
             f"{io_backend} KV offloading does not support the "
             f"{pool_cls.__name__} KV pool of attention backend "
@@ -1109,6 +1205,33 @@ def _register_attention_backends() -> None:
         vision_attention_cls = VisionTpuSplashAttention
     register_vision_attention_backend("tpu", vision_attention_cls)
 
+    # Linear attention: the Pallas GDN and KDA backends replace core's classes
+    # (keyed by their qualified names) for hybrid GDN and KDA models.
+    from sglang.srt.layers.attention.attention_registry import (
+        register_oot_linear_attention_backend,
+    )
+
+    def create_tpu_gdn_backend(runner):
+        from sglang_tpu.attention_gdn_pallas import TpuGDNAttnBackend
+
+        return TpuGDNAttnBackend(runner)
+
+    def create_tpu_kda_backend(runner):
+        from sglang_tpu.attention_kda_pallas import TpuKDAAttnBackend
+
+        return TpuKDAAttnBackend(runner)
+
+    register_oot_linear_attention_backend(
+        "sglang.srt.layers.attention.linear.gdn_backend.GDNAttnBackend",
+        create_tpu_gdn_backend,
+        "tpu",
+    )
+    register_oot_linear_attention_backend(
+        "sglang.srt.layers.attention.linear.kda_backend.KDAAttnBackend",
+        create_tpu_kda_backend,
+        "tpu",
+    )
+
 
 def _register_models() -> None:
     """Register this package's models over core's same-named ones (e.g. Muse Spark)."""
@@ -1430,6 +1553,60 @@ class TpuSRTPlatform(SRTPlatform):
 
         return rewrites_host_order(resolving_view(server_args))
 
+    # Launch hooks: each keeps the resolved --device gate core applied before
+    # the seam, so a launch whose device is not "tpu" gets the core defaults.
+
+    def prepare_launch(self, server_args: ServerArgs) -> None:
+        if _resolving_view(server_args).device != "tpu":
+            return super().prepare_launch(server_args)
+        from sglang_tpu.node_normalization import prepare_tpu_environment
+
+        prepare_tpu_environment(server_args)
+
+    def get_follower_serving_context(
+        self, server_args: ServerArgs
+    ) -> AbstractContextManager[bool]:
+        if _launch_device().device != "tpu":
+            return super().get_follower_serving_context(server_args)
+        from sglang_tpu.leader_forwarding import forward_normalized_leader
+
+        return forward_normalized_leader(server_args)
+
+    def get_ray_device_key(self) -> str:
+        if _launch_device().device != "tpu":
+            return super().get_ray_device_key()
+        # Ray advertises TPU hosts as the custom resource "TPU" (and 0 GPU).
+        return "TPU"
+
+    def get_ray_actor_options(self, server_args: ServerArgs) -> dict[str, Any]:
+        if _launch_device().device != "tpu":
+            return super().get_ray_actor_options(server_args)
+        from sglang_tpu.ray_utils import tpu_actor_runtime_env
+
+        return tpu_actor_runtime_env(server_args)
+
+    def prepare_ray_launch(
+        self, server_args: ServerArgs, *, nnodes: int
+    ) -> tuple[ServerArgs, int]:
+        device = _launch_device()
+        if not (device.use_ray and device.device == "tpu"):
+            return super().prepare_ray_launch(server_args, nnodes=nnodes)
+        from sglang_tpu.ray_utils import prepare_tpu_ray_launch
+
+        return prepare_tpu_ray_launch(server_args, nnodes)
+
+    def get_ray_bundle_order(
+        self, placement_group, nnodes: int
+    ) -> Optional[tuple[list[int], str]]:
+        device = _launch_device()
+        if not (device.use_ray and device.device == "tpu" and nnodes > 1):
+            return super().get_ray_bundle_order(placement_group, nnodes)
+        # Slicebuilder endpoints and MASTER_ADDR follow physical TPU_WORKER_ID
+        # order, which Ray bundle indices do not; probe and order by it.
+        from sglang_tpu.ray_utils import order_tpu_bundles_by_worker_id
+
+        return order_tpu_bundles_by_worker_id(placement_group, nnodes)
+
     def apply_server_args_defaults(self, server_args: ServerArgs) -> None:
         # Pre-publish resolution declares rather than writes, so every read below goes
         # through the live declaration view, this hook's own declarations included.
@@ -1588,6 +1765,9 @@ class TpuSRTPlatform(SRTPlatform):
                 server_args, "tpu.apply_server_args_defaults", mem_fraction_static=0.40
             )
 
+        # Resolve --hicache-io-backend before pinning req_to_token on host so
+        # defaulted or aliased TPU HiCache configs still pin it.
+        _resolve_tpu_hicache_io_backend(server_args)
         # A TPU DMA backend's load-back keeps the reloaded prefix's slot indices
         # on CPU (TpuDMAHiCacheController.load), so req_to_token must stay
         # host-resident: a device-resident req_to_token would put the other
@@ -1702,6 +1882,11 @@ class TpuSRTPlatform(SRTPlatform):
     def get_default_vision_attention_backend(self) -> str:
         # Registered by _register_attention_backends().
         return "tpu"
+
+    def get_scheduler_extension_cls(self) -> type:
+        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
+
+        return TpuSchedulerExtension
 
     def get_graph_runner_cls(self) -> type:
         from sglang_tpu.graph_runner.tpu_graph_runner import TpuGraphRunner
@@ -1884,6 +2069,21 @@ class TpuSRTPlatform(SRTPlatform):
             return host_cls
         return None
 
+    def get_hicache_controller_cls(
+        self, io_backend: str, *, default: type
+    ) -> Optional[type]:
+        # torch_tpu and the TPU DMA backends have no per-layer device streams;
+        # their controllers gate the whole forward on one reload event.
+        if io_backend == "torch_tpu":
+            from sglang_tpu.tpu_cache_controller import TpuHiCacheController
+
+            return TpuHiCacheController
+        if is_tpu_dma_hicache_backend(io_backend):
+            from sglang_tpu.tpu_dma_cache_controller import TpuDMAHiCacheController
+
+            return TpuDMAHiCacheController
+        return None
+
     def get_hybrid_cache_controller_cls(self, io_backend: str) -> Optional[type]:
         # A TPU DMA backend has no device streams and drives per-pool
         # all-layer DMAs, so it needs its own hybrid controller.
@@ -2051,6 +2251,10 @@ class TpuSRTPlatform(SRTPlatform):
     def supports_fp8(self) -> bool:
         return False
 
+    def uses_gpu_deepseek_dsa_defaults(self) -> bool:
+        # TPU resolves DeepSeek DSA in apply_server_args_defaults.
+        return False
+
     def supports_speculative_dp_attention(self, algorithm: str) -> bool:
         # Every experimental TpuSpecWorker serves DP attention; core's DFlash worker does not.
         # Lazy: sglang_tpu.experimental imports spec_info, which loads after the platform.
@@ -2061,6 +2265,12 @@ class TpuSRTPlatform(SRTPlatform):
 
     def is_pin_memory_available(self, device=None) -> bool:
         return False
+
+    def supports_async_h2d_without_pinned_memory(self) -> bool:
+        # torch_tpu copies a non-blocking upload's host bytes during the call
+        # (test_host_upload.py::test_upload_copies_host_bytes_at_call_time),
+        # while a blocking one waits for every program already queued.
+        return True
 
     def supports_async_d2h_without_pinned_memory(self) -> bool:
         # torch_tpu as pinned in python/pyproject_tpu.toml keeps an async D2H
@@ -2152,7 +2362,26 @@ class TpuSRTPlatform(SRTPlatform):
     def prepare_worker(
         self, server_args, tp_rank: int, pp_rank: int, dp_rank: Optional[int]
     ) -> None:
+        """Bootstrap TorchTPU in this worker: its engine DP replica session, then
+        the per-rank environment PJRT reads, then the backend."""
         cfg = _resolving_view(server_args)
+        if cfg.device != "tpu":
+            return
+        from sglang_tpu.worker_env import (
+            monkey_patch_torch_tpu_env,
+            scope_aot_cache_by_dp_rank,
+        )
+
+        # The replica session drops the engine-local device binding the
+        # environment would otherwise set.
+        self._prepare_dp_replica_session(cfg, tp_rank, pp_rank, dp_rank)
+        monkey_patch_torch_tpu_env(server_args, tp_rank, pp_rank, dp_rank=dp_rank)
+        self.init_backend()
+        scope_aot_cache_by_dp_rank()
+
+    def _prepare_dp_replica_session(
+        self, cfg, tp_rank: int, pp_rank: int, dp_rank: Optional[int]
+    ) -> None:
         if cfg.dp_size <= 1:
             return
         dp_replicas.validate_dp_replicas(cfg)
@@ -2446,3 +2675,13 @@ class TpuSRTPlatform(SRTPlatform):
             np.random.seed(seed)
             torch.manual_seed(seed)
             torch.tpu.manual_seed_all(seed)
+
+    def get_lm_head_row_bucket_fn(self):
+        # Eager TPU ops compile per shape: power-of-two LM-head rows.
+        from sglang_tpu.row_pad import row_bucket
+
+        return row_bucket
+
+
+# Imported for its side effect: registers the TPU server-argument resolution hooks.
+import sglang_tpu.server_args_resolution  # noqa: E402, F401

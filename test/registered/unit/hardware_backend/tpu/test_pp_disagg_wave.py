@@ -17,6 +17,7 @@ from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin  # noqa: E40
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang_tpu.pp_buffered import PPBufferedHandoff, Transport  # noqa: E402
+from sglang_tpu.pp_scheduler import TpuPipelineTransport  # noqa: E402
 from sglang_tpu.pp_wave import PPWave  # noqa: E402
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -129,7 +130,10 @@ def run_loop(
         return end_iteration(tensors)
 
     wave.end_iteration = Mock(side_effect=hand_off)
-    scheduler._pp_init_wave = Mock(return_value=wave)
+    # Without a platform transport the stages keep the host channel.
+    scheduler._pp_init_wave = Mock(
+        return_value=TpuPipelineTransport(wave, 4 + depth) if use_wave else None
+    )
 
     def recv_requests(**kwargs):
         step[0] += 1
@@ -158,9 +162,10 @@ def run_loop(
     scheduler.get_new_batch_prefill = plan
     scheduler.get_next_disagg_decode_batch_to_run = plan
     scheduler._pp_pd_stage_ready = Mock()
+    scheduler._pp_pd_create_transfer_votes = Mock()
+    scheduler._pp_pd_get_prefill_transferred_ids = Mock(return_value={})
     for name in (
         "_pp_pd_get_bootstrapped_ids",
-        "_pp_pd_get_prefill_transferred_ids",
         "_pp_pd_get_retract_ids",
         "_pp_pd_get_prealloc_ids",
         "_pp_pd_get_decode_transferred_ids",
@@ -217,12 +222,13 @@ def run_loop(
         pp_rank=rank,
         pp_async_batch_depth=depth,
         enable_dsa_prefill_context_parallel=False,
+        attn_tp_size=1,
+        attn_cp_size=1,
     )
     with (
         # The PP loop fences on torch.accelerator.current_stream(); CPU CI has
         # no accelerator, so stub it like the mocked device_module events.
         patch.object(torch.accelerator, "current_stream"),
-        patch.object(scheduler_pp_mixin, "_is_tpu", use_wave),
         patch.object(scheduler_pp_mixin, "get_parallel", return_value=parallel),
         patch.object(
             scheduler_pp_mixin,
@@ -405,7 +411,7 @@ class TestDisaggregatedWave(unittest.TestCase):
                 scheduler, _, copied, events = run_loop(
                     mode, [batch(forward)] + [None] * 9, 1, use_wave=False
                 )
-                scheduler._pp_init_wave.assert_not_called()
+                scheduler._pp_init_wave.assert_called_once()
                 scheduler._pp_recv_proxy_tensors.assert_called_once()
                 scheduler._pp_send_dict_to_next_stage.assert_called_once()
                 copied.synchronize.assert_called_once()

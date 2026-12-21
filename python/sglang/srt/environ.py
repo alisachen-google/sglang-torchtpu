@@ -797,6 +797,9 @@ class Envs:
     # Run PP tensor communication on a dedicated stream so asynchronous sends
     # do not fence the next forward through the scheduler stream.
     SGLANG_PP_COMM_OVERLAP = EnvBool(False)
+    # PP disaggregated prefill: one log line per released request on the first
+    # stage with its row-hold phases (launch, result, transfer done, release).
+    SGLANG_PP_PREFILL_ROW_TRACE = EnvBool(True)
     # PP rank 0 posts its output recv only after its own forward. Enable it if PP
     # hangs or stalls on kernels that need every SM (e.g. flashinfer MLA).
     SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD = EnvBool(False)
@@ -2768,9 +2771,6 @@ class Envs:
     # structural, so the VL wrappers undo the slice in _restore_full_rope_cache
     # (the config cannot tell -- the text checkpoint carries mrope_section too).
     SGLANG_TPU_ENABLE_ROPE_CACHE_SLICE = EnvBool(False)
-    # INT4 MoE kernel mode. Unset: W4A16 group dots. "vmem-bf16": dequantize in
-    # VMEM, one bf16 dot per tile. "vmem-fp8": fp8 weight tiles and activations.
-    SGLANG_TPU_INT4_MOE_MODE = EnvStr(None)
     SGLANG_TPU_REQ_TO_TOKEN_ON_HOST = EnvBool(True)
 
     # Workaround for a TPU v7 warmup crash; disable to debug the root cause.

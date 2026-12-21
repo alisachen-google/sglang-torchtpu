@@ -11,7 +11,11 @@ import torch
 import torch.distributed
 
 from sglang.srt.disaggregation.base.conn import KVPoll
-from sglang.srt.disaggregation.utils import poll_and_all_reduce_attn_cp_tp_group
+from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
+from sglang.srt.disaggregation.utils import (
+    PPReleaseConsensus,
+    poll_and_all_reduce_attn_cp_tp_group,
+)
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.distributed.parallel_state import GroupCoordinator, P2PWork
 from sglang.srt.environ import InvariantCheckLevel, envs
@@ -44,13 +48,12 @@ from sglang.srt.state_capturer.routed_experts import (
     returned_routed_experts_output,
 )
 from sglang.srt.utils import DynamicGradMode, point_to_point_pyobj
-from sglang.srt.utils.device import is_npu, is_tpu
+from sglang.srt.utils.device import is_npu
 from sglang.srt.utils.invariants import expect_host, resolve_level
 
 _is_npu = is_npu()
 logger = logging.getLogger(__name__)
 
-_is_tpu = is_tpu()
 _PP_PD_CONSENSUS_TAG = 0x5050
 # Keeps verdicts apart from the untagged objects the stages exchange.
 _RELEASE_VERDICT_TAG = 1
@@ -61,9 +64,11 @@ if TYPE_CHECKING:
         ReleaseMemoryOccupationReqOutput,
     )
     from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.managers.scheduler_components.backend_extension import (
+        PipelineTransferStatus,
+    )
     from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardLaunch
     from sglang.srt.observability.forward_pass_metrics import FpmTiming
-    from sglang_tpu.pp_scheduler import PPDecodeTransferStatus
 
 
 class _PPLaunchedForward(msgspec.Struct, frozen=True):
@@ -144,8 +149,8 @@ class SchedulerPPMixin:
     # ran init_pp_loop_state (plain TP, unit-test doubles) read False;
     # init_pp_loop_state overwrites it per instance.
     _pp_spec_relay: bool = False
-    # The TPU stage hand-off (the ICI wave, or the buffered hand-off);
-    # init_pp_loop_state builds it on TPU only.
+    # The platform's pipeline transport (on TPU, the ICI wave or the buffered
+    # hand-off); init_pp_loop_state builds it when the platform has one.
     _pp_wave = None
     # Side stream of `_pp_result_done_event`; made on first use.
     _pp_skip_output_stream = None
@@ -296,11 +301,17 @@ class SchedulerPPMixin:
     # otherwise over the host channel. Each helper dispatches once; the wait
     # on the output copy event is the same on both.
     def _pp_init_wave(self: Scheduler):
-        from sglang_tpu.pp_scheduler import (
-            build_scheduler_pp_wave,
+        transport = self.scheduler_extension.create_pipeline_transport(
+            model_runner=self.tp_worker.model_runner,
+            pp_group=self.pp_group,
+            stage_group=self.tp_group,
+            world_group=self.world_group,
+            depth=self.pp_loop_size,
         )
-
-        return build_scheduler_pp_wave(self)
+        if transport is not None and transport.comm_stream is not None:
+            self.pp_comm_stream = transport.comm_stream
+            self.pp_comm_stream_ctx = self.device_module.stream(self.pp_comm_stream)
+        return transport
 
     def _pp_begin_iteration(self: Scheduler, has_forward: bool) -> None:
         if self._pp_wave is not None:
@@ -391,33 +402,32 @@ class SchedulerPPMixin:
         Stage P
         recv ith req from previous stage
         pop bootstrapped reqs (PPConsensusStore + pp_sync polls)
-        recv ith transferred req from previous stage
+        recv ith release consensus from previous stage (decided by stage 0)
+        release the ith release consensus
         recv ith proxy from previous stage
         run ith batch
-        recv prev (i+1) % mb_size th release req from previous stage
-        local consensus on release req
         recv prev (i+1) % mb_size th outputs
         process batch result of prev (i+1)% mb_size th batch (can be run in parallel with the curr batch GPU computation)
         send ith req to next stage
-        send ith transferred req to next stage
+        send ith release consensus to next stage
         send ith proxy to next stage
         send current stage's outputs to next stage (can be stashed and delayed to send later)
 
         the above order can be optimized and reordered to minimize communication-related CPU stall and overhead bubbles.
         ====================================================================
 
-        Release Requests still use the two-pass PP consensus. Bootstrap uses
-        PPConsensusStore instead of the legacy two-round RID sync.
+        Bootstrap and release both decide on stage 0 from a PPConsensusStore, in
+        one pipeline pass; a request leaves the running cap at its result point,
+        and its row stays in the transfer reserve until the release.
 
         """
         self.init_pp_loop_state()
 
         # PD additional state initialization
-        tmbs = [None] * self.pp_loop_size
-        transferred_rids: Dict[str, bool] = {}
-        release_rids: Optional[Dict[str, bool]] = None
+        self._pp_transfer_votes = self._pp_pd_create_transfer_votes()
+        self._pp_next_vote_id = 0
+        transferred_rids: PPReleaseConsensus = {}
         send_transfer_work = []
-        send_release_work = []
 
         while True:
             server_is_idle = True
@@ -431,7 +441,6 @@ class SchedulerPPMixin:
                 next_mb_id = (mb_id + 1) % self.pp_loop_size
 
                 next_pp_outputs = None
-                next_release_rids = None
                 d2h_event = None
                 next_batch_result = None
 
@@ -451,19 +460,18 @@ class SchedulerPPMixin:
 
                 transferred_rids = self._pp_pd_get_prefill_transferred_ids()
                 self._pp_commit_comm_work(send_transfer_work)
-                tmbs[mb_id] = transferred_rids
 
                 control = self._pp_pd_send_control(
                     recv_reqs, [transferred_rids], before_forward=True
                 )
                 if control is not None:
                     self.send_req_work, send_transfer_work = control
-                if self._pp_pd_consensus_turn(before_forward=True):
-                    send_release_work, release_rids = (
-                        self._pp_pd_send_consensus_release_ids(
-                            tmbs, next_first_rank_mb_id, release_rids, transferred_rids
-                        )
-                    )
+                # Release before admission so this iteration may reuse the rows,
+                # and after the control send: a release may wait on the device,
+                # which the next stage's launch unblocks.
+                released = self.process_disagg_prefill_transfer_queue(transferred_rids)
+                self._pp_pd_forget_transfer_votes(transferred_rids)
+                self._pp_pd_trace_released_rows(released)
 
                 self.process_pending_chunked_abort()
                 self.process_prefill_chunk(
@@ -520,16 +528,6 @@ class SchedulerPPMixin:
                             next_mb_id,
                         )
                     )
-                if self._pp_pd_consensus_turn(before_forward=False):
-                    send_release_work, release_rids = (
-                        self._pp_pd_send_consensus_release_ids(
-                            tmbs, next_first_rank_mb_id, release_rids, transferred_rids
-                        )
-                    )
-
-                if tmbs[next_mb_id] is not None:
-                    next_release_rids = self._pp_pd_recv_consensus_from_prev_stage()
-                self._pp_commit_comm_work(send_release_work)
                 # post-process the coming microbatch
                 if self.mbs[next_mb_id] is not None:
                     d2h_event.synchronize()
@@ -539,8 +537,6 @@ class SchedulerPPMixin:
                     )
                     self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
 
-                if tmbs[next_mb_id] is not None:
-                    self.process_disagg_prefill_transfer_queue(next_release_rids)
                 control = self._pp_pd_send_control(
                     recv_reqs, [transferred_rids], before_forward=False
                 )
@@ -552,7 +548,6 @@ class SchedulerPPMixin:
                 self._pp_answer_release_requests()
 
                 self.pp_outputs = next_pp_outputs
-                release_rids = next_release_rids
                 if cur_batch:
                     self._pp_apply_war_barrier()
 
@@ -576,8 +571,8 @@ class SchedulerPPMixin:
         tmbs = [None] * self.pp_loop_size
         consensus_retract_rids: Optional[List[str]] = None
         consensus_prealloc_rids: Optional[List[str]] = None
-        # consensus {rid: failed}; the TPU wave carries a PPDecodeTransferStatus
-        release_rids: Optional[Dict[str, bool] | PPDecodeTransferStatus] = None
+        # consensus {rid: failed}; a platform transport carries a PipelineTransferStatus
+        release_rids: Optional[Dict[str, bool] | PipelineTransferStatus] = None
         send_retract_work = []
         send_prealloc_work = []
         send_transfer_work = []
@@ -873,10 +868,6 @@ class SchedulerPPMixin:
             and not self.spec_algorithm.is_none()
         )
 
-        self._pp_pd_control_work: List[List[P2PWork]] = [
-            [] for _ in range(self.pp_loop_size)
-        ]
-        self._pp_pd_control_slot = 0
         self.send_req_work = []
         self.send_proxy_work = []
         self.send_output_work = []
@@ -909,7 +900,7 @@ class SchedulerPPMixin:
         self._pp_capacity_send_work: List[P2PWork] = []
         self._pp_release_verdict_send_work: List[P2PWork] = []
         self._pp_init_stage_capacity()
-        self._pp_wave = self._pp_init_wave() if _is_tpu else None
+        self._pp_wave = self._pp_init_wave()
 
     def _pp_init_stage_capacity(self: Scheduler) -> None:
         """Under unified memory, share the stages' geometry (sized after capture) so
@@ -998,47 +989,114 @@ class SchedulerPPMixin:
     def process_bootstrapped_queue(self: Scheduler):
         self.disagg_prefill_bootstrap_queue.move_bootstrapped(self.waiting_queue)
 
-    def _pp_pd_get_prefill_transferred_ids(self: Scheduler) -> Dict[str, bool]:
-        """Return {rid: failed} for the transfers every stage so far has concluded.
+    def _pp_pd_get_prefill_transferred_ids(
+        self: Scheduler,
+    ) -> PPReleaseConsensus:
+        """Return this iteration's release consensus: {req.pp_transfer_vote_id:
+        failed} for the transfers every stage has concluded, and
+        {req.pp_drain_vote_id: failed} for the held aborts every stage drained.
 
-        Each stage sends the KV of its own layers, so the stages can conclude the
-        same request differently: a client abort that lands after the first stage
-        finished sending fails the later stages only. The outcome travels with the
-        consensus (failed on any stage = failed on every stage) so every stage
-        releases the request through the same path and keeps its prefix cache in
-        step with the others.
+        Each stage publishes its own conclusions to the first stage's vote store;
+        the first stage decides from all of them and the decision reaches every
+        stage in this same iteration over the pipeline, so each stage releases it
+        here. Each stage sends the KV of its own layers, so the stages can conclude
+        the same request differently (a client abort after the first stage sent
+        fails only later stages): failed on any stage is failed on every stage, so
+        every stage releases it the same way and keeps its prefix cache in step.
+        A stage votes only on what it queued, after its result point, so a
+        failure there is never hidden behind an earlier success.
         """
         # Aborts holding pages until their senders drain vote here too, so
         # every stage frees them in the same iteration.
-        reqs = [
-            *self.disagg_prefill_transfer_queue,
-            *self._deferred_chunked_sender_aborts,
-        ]
-        succeeded, failed = self.get_rids(
-            reqs,
-            True,
-            [KVPoll.Success],
-            [KVPoll.Failed],
+        transfer_queue = list(self.disagg_prefill_transfer_queue)
+        held = list(self._deferred_chunked_sender_aborts)
+        # Reduced across attention TP/CP, so every rank of a stage agrees.
+        polls = poll_and_all_reduce_attn_cp_tp_group(
+            [req.disagg_kv_sender for req in (*transfer_queue, *held)],
+            self.attn_cp_cpu_group,
+            self.attn_tp_cpu_group,
         )
-        curr_transferred = dict.fromkeys(succeeded, False)
-        curr_transferred.update(dict.fromkeys(failed, True))
-        if self.pp_group.is_first_rank:
-            return curr_transferred
-        # Intersect with the previous stage's consensus; a failure anywhere wins.
-        prev_transferred = self._pp_recv_pyobj_from_prev_stage()
-        return {
-            rid: prev_transferred[rid] or rid_failed
-            for rid, rid_failed in curr_transferred.items()
-            if rid in prev_transferred
-        }
+        # Every stage holds the same queues in the same order, so ids assigned
+        # here on first sight match across stages. A fresh id per transfer and
+        # per drain keeps a retry reusing the rid off stale votes.
+        keys: List[int] = []
+        for req in transfer_queue:
+            if req.pp_transfer_vote_id is None:
+                req.pp_transfer_vote_id = self._pp_take_vote_id()
+            keys.append(req.pp_transfer_vote_id)
+        for req in held:
+            if req.pp_drain_vote_id is None:
+                req.pp_drain_vote_id = self._pp_take_vote_id()
+            keys.append(req.pp_drain_vote_id)
+        votes = self._pp_transfer_votes
+        if votes is not None:
+            for key, poll in zip(keys, polls, strict=True):
+                # A failure after a success vote (an abort) still wins.
+                if poll == KVPoll.Failed and votes.get(key) != 1:
+                    votes[key] = 1
+                elif poll == KVPoll.Success and key not in votes:
+                    votes[key] = 0
+        if not self.pp_group.is_first_rank:
+            return self._pp_recv_pyobj_from_prev_stage()
+        consensus: PPReleaseConsensus = {}
+        if votes is not None:
+            for key in keys:
+                stage_votes = votes.collect(key)
+                if None not in stage_votes:
+                    consensus[key] = any(stage_votes)
+        if get_parallel().attn_tp_size * get_parallel().attn_cp_size > 1:
+            consensus = attn_cp_tp_broadcast_pyobj(consensus)
+        return consensus
+
+    def _pp_pd_trace_released_rows(self: Scheduler, released: List[Req]) -> None:
+        """Log each released request's row-hold phases on the first stage."""
+        if not released or not envs.SGLANG_PP_PREFILL_ROW_TRACE.get():
+            return
+        if not self.pp_group.is_first_rank:
+            return
+        for req in released:
+            ts = req.time_stats
+            outcome = (
+                "aborted" if isinstance(req.finished_reason, FINISH_ABORT) else "ok"
+            )
+            logger.info(
+                "PP prefill row released rid=%s %s: launch->result %.1f ms, "
+                "result->release %.1f ms, hold %.1f ms",
+                req.rid,
+                outcome,
+                1e3 * (ts.prefill_transfer_queue_entry_time - ts.forward_entry_time),
+                1e3 * (ts.completion_time - ts.prefill_transfer_queue_entry_time),
+                1e3 * (ts.completion_time - ts.forward_entry_time),
+            )
+
+    def _pp_take_vote_id(self: Scheduler) -> int:
+        vote_id = self._pp_next_vote_id
+        self._pp_next_vote_id += 1
+        return vote_id
+
+    def _pp_pd_create_transfer_votes(self: Scheduler) -> Optional[PPConsensusStore]:
+        """The stage's vote store, on its attention TP/CP rank 0 only: the polls
+        are reduced across those ranks, and the decision is broadcast to them."""
+        parallel = get_parallel()
+        if parallel.attn_tp_rank != 0 or parallel.attn_cp_rank != 0:
+            return None
+        return PPConsensusStore(parallel.pp_size, parallel.pp_rank, self.pp_group)
+
+    def _pp_pd_forget_transfer_votes(
+        self: Scheduler, released: PPReleaseConsensus
+    ) -> None:
+        """Drop this stage's votes on transfers the consensus released here."""
+        if self._pp_transfer_votes is None:
+            return
+        for key in released:
+            self._pp_transfer_votes.pop(key)
 
     def _pp_pd_begin_control_step(self: Scheduler, mb_id: int) -> None:
         """Retire the wave's control sends only when their microbatch slot is
         reused; no-op over the host channel."""
         if self._pp_wave is None:
             return
-        self._pp_commit_comm_work(self._pp_pd_control_work[mb_id])
-        self._pp_pd_control_slot = mb_id
+        self._pp_wave.begin_control_step(mb_id, self._pp_commit_comm_work)
 
     def _pp_pd_send_control(
         self: Scheduler,
@@ -1076,11 +1134,7 @@ class SchedulerPPMixin:
         return (self._pp_wave is not None) == before_forward
 
     def _pp_pd_retain_control_work(self: Scheduler, work: List[P2PWork]):
-        # The ring owns the serialized buffers until their real sends complete.
-        # One-step acknowledgments prevent trailing ranks from launching ICI
-        # when a drained pipeline starts another wave.
-        self._pp_pd_control_work[self._pp_pd_control_slot].extend(work)
-        return []
+        return self._pp_wave.retain_control_work(work)
 
     def _pp_pd_send_control_to_next_stage(
         self: Scheduler, data, async_send: bool = False
@@ -1139,10 +1193,10 @@ class SchedulerPPMixin:
 
     def _pp_pd_send_consensus_release_ids(
         self: Scheduler,
-        tmbs: List[List[str] | PPDecodeTransferStatus],
+        tmbs: List[List[str] | PipelineTransferStatus],
         next_first_rank_mb_id: int,
-        release_rids: List[str] | PPDecodeTransferStatus,
-        transferred_rids: List[str] | PPDecodeTransferStatus,
+        release_rids: List[str] | PipelineTransferStatus,
+        transferred_rids: List[str] | PipelineTransferStatus,
     ):
         send_release_work = []
         if self.pp_group.is_last_rank:
@@ -2439,7 +2493,7 @@ class SchedulerPPMixin:
 
     def _pp_pd_get_decode_transferred_ids(
         self: Scheduler,
-    ) -> Dict[str, bool] | PPDecodeTransferStatus:
+    ) -> Dict[str, bool] | PipelineTransferStatus:
         """Return {rid: failed} for the transfers every stage so far has concluded.
 
         Each stage receives the KV of its own layers, so the stages can conclude
@@ -2452,11 +2506,7 @@ class SchedulerPPMixin:
         if self._pp_wave is not None:
             # Over the wave every stage polls its own receivers and the status
             # carries the failures seen by any stage.
-            from sglang_tpu.pp_scheduler import (
-                decode_transfer_status,
-            )
-
-            return decode_transfer_status(
+            return self._pp_wave.decode_transfer_status(
                 self.disagg_decode_transfer_queue,
                 (
                     None
@@ -2516,8 +2566,8 @@ class SchedulerPPMixin:
 
     def process_decode_transfer_queue(
         self: Scheduler,
-        release_rids: Optional[Dict[str, bool] | PPDecodeTransferStatus],
-    ) -> Optional[Dict[str, bool] | PPDecodeTransferStatus]:
+        release_rids: Optional[Dict[str, bool] | PipelineTransferStatus],
+    ) -> Optional[Dict[str, bool] | PipelineTransferStatus]:
         """Retire the consensus transfers and return {rid: failed} for the ones
         this stage concluded; the next stage retires exactly those, failed ones
         through the failure path whatever its own receiver reports."""
@@ -2527,18 +2577,10 @@ class SchedulerPPMixin:
         if release_rids is not None:
             wave_status = None
             if self._pp_wave is not None:
-                from sglang_tpu.pp_scheduler import (
-                    abort_failed_receivers,
-                )
-
                 wave_status = release_rids
-                abort_failed_receivers(
-                    self.disagg_decode_transfer_queue, wave_status.failed_rids
+                release_rids = self._pp_wave.release_transfer_status(
+                    self.disagg_decode_transfer_queue, wave_status
                 )
-                failed_rids = set(wave_status.failed_rids)
-                release_rids = {
-                    rid: rid in failed_rids for rid in wave_status.terminal_rids
-                }
             released_reqs, outcomes = (
                 self.disagg_decode_transfer_queue.move_transferred_with_outcomes(
                     self.waiting_queue, release_rids

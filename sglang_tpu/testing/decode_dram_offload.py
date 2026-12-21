@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import torch
 
+from sglang.srt.disaggregation import decode as srt_decode
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.cache_controller import HiCacheAck
 from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
@@ -103,6 +104,7 @@ class FakeHostTransfer:
         self.results: dict[str, str | None] = {}
         self.registrations: dict[str, tuple[int, list[int], str]] = {}
         self.reads: dict[str, dict] = {}
+        self.withdrawn: set[str] = set()
         self.registration_error: Exception | None = None
         self.read_error: Exception | None = None
 
@@ -135,6 +137,10 @@ class FakeHostTransfer:
 
     def poll_transfer(self, req_id: str) -> str | None:
         return self.results.get(req_id)
+
+    def withdraw_read(self, req_id: str) -> None:
+        self.results.pop(req_id)
+        self.withdrawn.add(req_id)
 
     def forget_transfer(self, req_id: str) -> None:
         assert self.results.pop(req_id) is not None
@@ -422,6 +428,7 @@ def pushed_req(*, room: int, tokens):
         last_node=None,
         extra_key=None,
         cache_salt=None,
+        owner_list=None,
     )
 
 
@@ -537,7 +544,7 @@ def recall_channel(
 
     channel.prefix_ready.side_effect = lambda room: channel.ready
     channel.take_prefix_offer.side_effect = take
-    channel.ask_prefix_pull.return_value = True
+    channel.ask_prefix_pull.return_value = DECODE_ADDR
     channel.prefix_req_id.side_effect = lambda room, swa=False, draft=False: (
         f"{room}#pxd" if draft else f"{room}#pxs" if swa else f"{room}#px"
     )
@@ -601,6 +608,28 @@ class RecallLifecycleFixture:
         return plan
 
 
+def decode_transfer_queue():
+    """The decode's own transfer queue, as its constructor builds the request
+    lists the offload reads; the scheduler and the cache around it are doubles."""
+    with (
+        patch.object(srt_decode, "get_parallel"),
+        patch.object(
+            srt_decode,
+            "get_disagg",
+            return_value=SimpleNamespace(
+                disaggregation_decode_host_receive_threshold=1
+            ),
+        ),
+        patch.object(srt_decode, "kv_storage_of"),
+    ):
+        return srt_decode.DecodeTransferQueue(
+            req_to_metadata_buffer_idx_allocator=None,
+            metadata_buffers=None,
+            scheduler=MagicMock(),
+            tree_cache=MagicMock(),
+        )
+
+
 class DecodeQueueHooksFixture:
     def _queue(self, *rids):
         reqs = [
@@ -643,7 +672,7 @@ def supported_engine():
             ),
         ),
         memory=SimpleNamespace(
-            hicache_io_backend="raiden",
+            hicache_io_backend="tpu-sync",
             hicache_storage_backend=None,
             enable_unified_memory=False,
             hicache_write_policy="write_back",
@@ -854,6 +883,8 @@ def _bare_decode_manager():
     mgr._aborted = {}
     mgr._failed = set()
     mgr._native_failed = set()
+    mgr._completed_send = set()
+    mgr._send_done_at = {}
     mgr._completed_recv = set()
     mgr.chunked_transfer = False
     mgr.waiting_timeout = 300
@@ -1012,4 +1043,5 @@ class RaidenHostTransferFixture:
         self.transfer = RaidenKVTransfer.__new__(RaidenKVTransfer)
         self.transfer._mgr = self.native
         self.transfer._host_transfers = {}
+        self.transfer._withdrawn = set()
         self.transfer._host_control_port = 12345
