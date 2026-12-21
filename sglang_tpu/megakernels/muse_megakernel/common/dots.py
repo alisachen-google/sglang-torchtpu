@@ -62,39 +62,6 @@ def _load_qblock_scale(sslot, g: int, n0: int, tn: int) -> jax.Array:
     return sslot[pl.ds(g, 1), pl.ds(n0, tn)].astype(jnp.float32)
 
 
-def _qblock_scale_row(sslot, g: int, n0: int, tn: int, blk: jax.Array | None):
-    """Load block scale row ``g`` across ``[n0, n0 + tn)`` as f32 ``[1, tn]``, caching
-    8-row bf16 VMEM tiles (or 2-row packed u32 pairs) across sequential ``g``."""
-    if sslot.dtype == jnp.uint32:
-        if g % 2 == 0 or blk is None:
-            blk = sslot[pl.ds(g // 2, 1), pl.ds(n0, tn)]
-        if g % 2 == 0:
-            return (
-                jax.lax.bitcast_convert_type(blk << jnp.uint32(16), jnp.float32),
-                blk,
-            )
-        return (
-            jax.lax.bitcast_convert_type(blk & jnp.uint32(0xFFFF0000), jnp.float32),
-            blk,
-        )
-    if sslot.ndim == 3:
-        if g % 8 == 0 or blk is None:
-            blk = sslot[g // 8, :, pl.ds(n0, tn)].astype(jnp.float32)
-        return blk[g % 8 : g % 8 + 1, :], blk
-    if sslot.dtype == jnp.bfloat16 and sslot.shape[0] >= (g // 8 + 1) * 8:
-        if g % 8 == 0 or blk is None:
-            blk = sslot[pl.ds((g // 8) * 8, 8), pl.ds(n0, tn)].astype(jnp.float32)
-        return blk[g % 8 : g % 8 + 1, :], blk
-    return _load_qblock_scale(sslot, g, n0, tn), blk
-
-
-def _qblock_scale_pair(sslot, n0: int, tn: int) -> tuple[jax.Array, jax.Array]:
-    """Load scale rows 0 and 1 across ``[n0, n0 + tn)`` in one VMEM read for 2-block W2."""
-    s0, blk = _qblock_scale_row(sslot, 0, n0, tn, None)
-    s1, _ = _qblock_scale_row(sslot, 1, n0, tn, blk)
-    return s0, s1
-
-
 def _fp4_qblock_dot(
     x: jax.Array | None,
     wslot,
@@ -117,7 +84,6 @@ def _fp4_qblock_dot(
     for n0 in range(0, N, tn_step):
         tn = min(tn_step, N - n0)
         acc = None
-        s_blk = None
         for k0 in range(0, K, block):
             w = pltpu.bitcast(
                 wslot[pl.ds(k0 // FP4_PACK, block // FP4_PACK), pl.ds(n0, tn)],
@@ -130,7 +96,7 @@ def _fp4_qblock_dot(
             else:
                 lhs = xb[:, k0 : k0 + block]
             part = jnp.dot(lhs, w, preferred_element_type=jnp.float32)
-            s, s_blk = _qblock_scale_row(sslot, k0 // block, n0, tn, s_blk)
+            s = _load_qblock_scale(sslot, k0 // block, n0, tn)
             acc = part * s if acc is None else acc + part * s
         if post_scale is not None:
             acc = acc * post_scale
@@ -144,22 +110,12 @@ def _fp4_qblock_dot(
 
 
 def qblock_dot(
-    x: jax.Array,
-    wslot,
-    sslot,
-    k0: int,
-    K: int,
-    n0: int,
-    tn: int,
-    block: int,
-    *,
-    scale_override: jax.Array | None = None,
+    x: jax.Array, wslot, sslot, k0: int, K: int, n0: int, tn: int, block: int
 ) -> jax.Array:
     """x [R, K] bf16 @ rows [k0, k0 + K) x columns [n0, n0 + tn) of a block-scaled NVFP4 slab ->
     f32 [R, tn]: each dot pushes raw codes (as e4m3) of one block and scales its partial by
     the block's row."""
     acc = None
-    s_blk = None
     for kk in range(k0, k0 + K, block):
         w = pltpu.bitcast(
             wslot[pl.ds(kk // FP4_PACK, block // FP4_PACK), pl.ds(n0, tn)],
@@ -168,95 +124,9 @@ def qblock_dot(
         part = jnp.dot(
             x[:, kk - k0 : kk - k0 + block], w, preferred_element_type=jnp.float32
         )
-        if scale_override is not None and K == block:
-            s = scale_override
-        else:
-            s, s_blk = _qblock_scale_row(sslot, kk // block, n0, tn, s_blk)
+        s = _load_qblock_scale(sslot, kk // block, n0, tn)
         acc = part * s if acc is None else acc + part * s
     return acc
-
-
-def _load_qblock_scale_pair(
-    sslot, g_pair: int, n0: int, tn: int, nrows: int
-) -> tuple[jax.Array, jax.Array]:
-    """Load scale rows ``(2 * g_pair, 2 * g_pair + 1)`` across ``[n0, n0 + tn)`` as f32.
-
-    For packed ``u32`` scale pairs at ``nrows <= 8``, broadcasts the 1-row u32 slab before
-    unpacking both bf16 halves to halve XLU broadcasts. For 3D/2D ``bf16`` scale slabs
-    (``tp_unstrided_scales``), reads the 8-row VMEM tile once via ``_qblock_scale_row``
-    and slices both rows from it without keeping extra tiles live across outer iterations.
-    """
-    if sslot.dtype == jnp.uint32 and nrows <= 8:
-        wb = jnp.broadcast_to(sslot[pl.ds(g_pair, 1), pl.ds(n0, tn)], (nrows, tn))
-        s0 = jax.lax.bitcast_convert_type(wb << jnp.uint32(16), jnp.float32)
-        s1 = jax.lax.bitcast_convert_type(wb & jnp.uint32(0xFFFF0000), jnp.float32)
-        return s0, s1
-    s0, blk = _qblock_scale_row(sslot, 2 * g_pair, n0, tn, None)
-    s1, _ = _qblock_scale_row(sslot, 2 * g_pair + 1, n0, tn, blk)
-    return s0, s1
-
-
-def _fp4_qblock_w13_packed(
-    gather_u32_fn,
-    w13,
-    s13,
-    He: int,
-    Il: int,
-    block: int,
-    nrows: int,
-) -> list[jax.Array]:
-    """K-outer QBLOCK W13 for compact arms (``nrows <= 8``, ``Il == 512``) from packed bf16x2 ``x``.
-
-    Args:
-        gather_u32_fn: Callback ``(u0, width) -> [nrows, width] u32`` reading packed bf16x2
-            inputs (low 16 bits = columns ``[u0, u0 + width)``, high 16 bits = columns
-            ``[He // 2 + u0, He // 2 + u0 + width)``).
-        w13, s13: Packed NVFP4 gate/up weights ``[He // 8, 2 * Il]`` and QBLOCK scale slab.
-        He, Il, block, nrows: Static hidden width, local intermediate width, qblock size, rows.
-
-    Processes 512-column gate and up slabs with K-outer reuse of each unpacked ``[nrows, block]``
-    input strip (no full ``[nrows, He]`` live input tensor, half the MXU LHS preps vs 256-col
-    slabs, and single-read paired scale loads via ``_load_qblock_scale_pair``).
-    """
-    half_blocks = (He // 2) // block
-    n_half_pairs = half_blocks // 2
-    acc_g = acc_u = None
-    bw = block // FP4_PACK
-    for gp in range(n_half_pairs):
-        w = gather_u32_fn(gp * (2 * block), 2 * block)
-        x_lo = jax.lax.bitcast_convert_type(w << jnp.uint32(16), jnp.float32).astype(
-            jnp.bfloat16
-        )
-        x_hi = jax.lax.bitcast_convert_type(
-            w & jnp.uint32(0xFFFF0000), jnp.float32
-        ).astype(jnp.bfloat16)
-        for g_pair, x_pair in ((gp, x_lo), (gp + n_half_pairs, x_hi)):
-            k0_w = (2 * g_pair) * bw
-            k1_w = (2 * g_pair + 1) * bw
-            xb0 = x_pair[:, :block]
-            xb1 = x_pair[:, block:]
-            sg0, sg1 = _load_qblock_scale_pair(s13, g_pair, 0, Il, nrows)
-            wg0 = pltpu.bitcast(
-                w13[pl.ds(k0_w, bw), pl.ds(0, Il)], jnp.float4_e2m1fn
-            ).astype(jnp.float8_e4m3fn)
-            pg0 = jnp.dot(xb0, wg0, preferred_element_type=jnp.float32) * sg0
-            acc_g = pg0 if acc_g is None else (acc_g + pg0)
-            wg1 = pltpu.bitcast(
-                w13[pl.ds(k1_w, bw), pl.ds(0, Il)], jnp.float4_e2m1fn
-            ).astype(jnp.float8_e4m3fn)
-            acc_g = acc_g + jnp.dot(xb1, wg1, preferred_element_type=jnp.float32) * sg1
-            su0, su1 = _load_qblock_scale_pair(s13, g_pair, Il, Il, nrows)
-            wu0 = pltpu.bitcast(
-                w13[pl.ds(k0_w, bw), pl.ds(Il, Il)], jnp.float4_e2m1fn
-            ).astype(jnp.float8_e4m3fn)
-            pu0 = jnp.dot(xb0, wu0, preferred_element_type=jnp.float32) * su0
-            acc_u = pu0 if acc_u is None else (acc_u + pu0)
-            wu1 = pltpu.bitcast(
-                w13[pl.ds(k1_w, bw), pl.ds(Il, Il)], jnp.float4_e2m1fn
-            ).astype(jnp.float8_e4m3fn)
-            acc_u = acc_u + jnp.dot(xb1, wu1, preferred_element_type=jnp.float32) * su1
-    h = (acc_g * jax.nn.sigmoid(acc_g) * acc_u).astype(jnp.bfloat16)
-    return [h[:, c0 : c0 + block] for c0 in range(0, Il, block)]
 
 
 def _fp4_qblock_w13(
@@ -293,20 +163,14 @@ def _fp4_qblock_w2_tiles(
     cols = []
     amax = None
     if len(hs) == 2:
-        s0_0, s1_0 = _qblock_scale_pair(s2, 0, tn)
-        p0 = qblock_dot(hs[0], w2, s2, 0, block, 0, tn, block, scale_override=s0_0)
-        y0 = p0 + qblock_dot(
-            hs[1], w2, s2, block, block, 0, tn, block, scale_override=s1_0
-        )
+        p0 = qblock_dot(hs[0], w2, s2, 0, block, 0, tn, block)
+        y0 = p0 + qblock_dot(hs[1], w2, s2, block, block, 0, tn, block)
         cols.append(y0)
         if compute_amax:
             amax = _lane_amax_tree(y0)
         for n0 in tiles[1:]:
-            s0_t, s1_t = _qblock_scale_pair(s2, n0, tn)
-            yt = qblock_dot(
-                hs[0], w2, s2, 0, block, n0, tn, block, scale_override=s0_t
-            ) + qblock_dot(
-                hs[1], w2, s2, block, block, n0, tn, block, scale_override=s1_t
+            yt = qblock_dot(hs[0], w2, s2, 0, block, n0, tn, block) + qblock_dot(
+                hs[1], w2, s2, block, block, n0, tn, block
             )
             cols.append(yt)
             if compute_amax:
@@ -354,7 +218,6 @@ def _fp4_qblock_ffn(
         half_blocks = n_blocks // 2
         for c0 in range(0, Il, block):
             g = u = None
-            sg_blk = su_blk = None
             for bi, kk in enumerate(range(0, He, block)):
                 xb = x_cache[bi]
                 if xb is None:
@@ -377,8 +240,8 @@ def _fp4_qblock_ffn(
                     ],
                     jnp.float4_e2m1fn,
                 ).astype(jnp.float8_e4m3fn)
-                sg, sg_blk = _qblock_scale_row(s13, kk // block, c0, block, sg_blk)
-                su, su_blk = _qblock_scale_row(s13, kk // block, Il + c0, block, su_blk)
+                sg = _load_qblock_scale(s13, kk // block, c0, block)
+                su = _load_qblock_scale(s13, kk // block, Il + c0, block)
                 pg = jnp.dot(xb, wg, preferred_element_type=jnp.float32) * sg
                 pu = jnp.dot(xb, wu, preferred_element_type=jnp.float32) * su
                 g = pg if g is None else g + pg
@@ -388,28 +251,13 @@ def _fp4_qblock_ffn(
     else:
         hs = _fp4_qblock_w13(x, w13, s13, He, Il, block)
         nrows = x.shape[0]
-    tn = min(He, 1024 if nrows <= 8 else (QBLOCK_TN if nrows <= 32 else QBLOCK_TN // 2))
-    tiles = list(range(0, He, tn))
-    if len(hs) == 2:
-        spairs = [_qblock_scale_pair(s2, n0, tn) for n0 in tiles]
-        cols = [
-            qblock_dot(
-                hs[0], w2, s2, 0, block, n0, tn, block, scale_override=spairs[t][0]
-            )
-            for t, n0 in enumerate(tiles)
-        ]
+    tn = min(He, QBLOCK_TN if nrows <= 32 else QBLOCK_TN // 2)
+    tiles = range(0, He, tn)
+    cols = [qblock_dot(hs[0], w2, s2, 0, block, n0, tn, block) for n0 in tiles]
+    for kb in range(1, len(hs)):
+        h = hs[kb]
         for t, n0 in enumerate(tiles):
-            cols[t] = cols[t] + qblock_dot(
-                hs[1], w2, s2, block, block, n0, tn, block, scale_override=spairs[t][1]
-            )
-    else:
-        cols = [qblock_dot(hs[0], w2, s2, 0, block, n0, tn, block) for n0 in tiles]
-        for kb in range(1, len(hs)):
-            h = hs[kb]
-            for t, n0 in enumerate(tiles):
-                cols[t] = cols[t] + qblock_dot(
-                    h, w2, s2, kb * block, block, n0, tn, block
-                )
+            cols[t] = cols[t] + qblock_dot(h, w2, s2, kb * block, block, n0, tn, block)
     return cols[0] if len(cols) == 1 else jnp.concatenate(cols, axis=1)
 
 
@@ -490,7 +338,6 @@ def _fp4_qblock_ffn_staged(
         def _w13_col_step(ci, carry_):
             c0 = pl.multiple_of(ci * block, block)
             g = None
-            sg_blk = None
             for h_idx, x_half_ref in enumerate((lo_ref, hi_ref)):
                 for bi in range(half_blocks):
                     g_idx = h_idx * half_blocks + bi
@@ -499,12 +346,11 @@ def _fp4_qblock_ffn_staged(
                         w13[pl.ds(g_idx * bw, bw), pl.ds(c0, block)],
                         jnp.float4_e2m1fn,
                     ).astype(jnp.float8_e4m3fn)
-                    sg, sg_blk = _qblock_scale_row(s13, g_idx, c0, block, sg_blk)
+                    sg = _load_qblock_scale(s13, g_idx, c0, block)
                     pg = jnp.dot(xb, wg, preferred_element_type=jnp.float32) * sg
                     g = pg if g is None else g + pg
             g_tmp_ref[...] = g * jax.nn.sigmoid(g)
             u = None
-            su_blk = None
             for h_idx, x_half_ref in enumerate((lo_ref, hi_ref)):
                 for bi in range(half_blocks):
                     g_idx = h_idx * half_blocks + bi
@@ -513,7 +359,7 @@ def _fp4_qblock_ffn_staged(
                         w13[pl.ds(g_idx * bw, bw), pl.ds(Il + c0, block)],
                         jnp.float4_e2m1fn,
                     ).astype(jnp.float8_e4m3fn)
-                    su, su_blk = _qblock_scale_row(s13, g_idx, Il + c0, block, su_blk)
+                    su = _load_qblock_scale(s13, g_idx, Il + c0, block)
                     pu = jnp.dot(xb, wu, preferred_element_type=jnp.float32) * su
                     u = pu if u is None else u + pu
             h_ref[pl.ds(0, nrows), pl.ds(c0, block)] = (g_tmp_ref[...] * u).astype(
@@ -539,19 +385,10 @@ def _fp4_qblock_ffn_staged(
                 for ti in range(strip_tiles):
                     c_off = pl.multiple_of(s_off + ti * block, block)
                     n0 = pl.multiple_of(n_base + c_off, block)
-                    s_pair = _qblock_scale_pair(s2, n0, block) if n_kb == 2 else None
                     acc = None
                     for kb in range(n_kb):
                         p = qblock_dot(
-                            hs_loc[kb],
-                            w2,
-                            s2,
-                            kb * block,
-                            block,
-                            n0,
-                            block,
-                            block,
-                            scale_override=(s_pair[kb] if s_pair is not None else None),
+                            hs_loc[kb], w2, s2, kb * block, block, n0, block, block
                         )
                         acc = p if acc is None else acc + p
                     yb = acc.astype(jnp.bfloat16)
@@ -570,7 +407,6 @@ def _fp4_qblock_ffn_staged(
     hs = []
     for c0 in range(0, Il, block):
         g = u = None
-        sg_blk = su_blk = None
         for kk in range(0, He, block):
             xb = (
                 gather_x_fn(kk, block)
@@ -590,8 +426,8 @@ def _fp4_qblock_ffn_staged(
                 w13[pl.ds(kk // FP4_PACK, block // FP4_PACK), pl.ds(Il + c0, block)],
                 jnp.float4_e2m1fn,
             ).astype(jnp.float8_e4m3fn)
-            sg, sg_blk = _qblock_scale_row(s13, kk // block, c0, block, sg_blk)
-            su, su_blk = _qblock_scale_row(s13, kk // block, Il + c0, block, su_blk)
+            sg = _load_qblock_scale(s13, kk // block, c0, block)
+            su = _load_qblock_scale(s13, kk // block, Il + c0, block)
             pg = jnp.dot(xb, wg, preferred_element_type=jnp.float32) * sg
             pu = jnp.dot(xb, wu, preferred_element_type=jnp.float32) * su
             g = pg if g is None else g + pg
@@ -624,66 +460,23 @@ def _fp4_qblock_ffn_staged(
         else 0
     )
     if lead_n:
-        lead_spairs = (
-            [
-                _qblock_scale_pair(s2, n0, lead_step)
-                for n0 in range(0, lead_n, lead_step)
-            ]
-            if n_kb == 2
-            else None
-        )
         lead_accs = [
-            qblock_dot(
-                hs[0],
-                w2,
-                s2,
-                0,
-                block,
-                n0,
-                lead_step,
-                block,
-                scale_override=(
-                    lead_spairs[idx][0] if lead_spairs is not None else None
-                ),
-            )
-            for idx, n0 in enumerate(range(0, lead_n, lead_step))
+            qblock_dot(hs[0], w2, s2, 0, block, n0, lead_step, block)
+            for n0 in range(0, lead_n, lead_step)
         ]
         for idx, n0 in enumerate(range(0, lead_n, lead_step)):
             acc = lead_accs[idx]
             for kb in range(1, n_kb):
                 acc = acc + qblock_dot(
-                    hs[kb],
-                    w2,
-                    s2,
-                    kb * block,
-                    block,
-                    n0,
-                    lead_step,
-                    block,
-                    scale_override=(
-                        lead_spairs[idx][1]
-                        if (lead_spairs is not None and kb == 1)
-                        else None
-                    ),
+                    hs[kb], w2, s2, kb * block, block, n0, lead_step, block
                 )
             _emit_strip(n0, lead_step, acc)
 
     for n0 in range(lead_n, He, tn):
-        s_pair = _qblock_scale_pair(s2, n0, tn) if n_kb == 2 else None
         acc = None
         for kb in range(n_kb):
             h = h_ref[pl.ds(0, nrows), pl.ds(kb * block, block)] if stage_h else hs[kb]
-            p = qblock_dot(
-                h,
-                w2,
-                s2,
-                kb * block,
-                block,
-                n0,
-                tn,
-                block,
-                scale_override=(s_pair[kb] if s_pair is not None else None),
-            )
+            p = qblock_dot(h, w2, s2, kb * block, block, n0, tn, block)
             acc = p if acc is None else acc + p
         _emit_strip(n0, tn, acc)
     return amax

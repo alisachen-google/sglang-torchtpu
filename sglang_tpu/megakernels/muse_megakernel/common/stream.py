@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """The dense weight stream (ring of K-major tiles)."""
 
+import os
+
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.megakernels.muse_megakernel.common.consts import LANE, SMALL
+from sglang_tpu.megakernels.muse_megakernel.common.packing import _quant_fp8_rows
 from sglang_tpu.megakernels.muse_megakernel.common.plan import _PACK
 from sglang_tpu.megakernels.muse_megakernel.common.trace import _scope
 
@@ -169,7 +172,17 @@ class _WeightStream:
         else:
             row_ranges = [None]
 
-        def _dot_f32(x_in, w):
+        fold_fp8 = int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_DENSE_FP8", "0")) >= 2
+
+        def _dot_maybe_fp8(x_in, w, dt):
+            if (
+                fold_fp8
+                and jnp.dtype(dt) == jnp.dtype(jnp.float8_e4m3fn)
+                and x_in.shape[0] >= 64
+                and x_in.shape[0] % 32 == 0
+            ):
+                xf, xsc = _quant_fp8_rows(x_in)
+                return jnp.dot(xf, w, preferred_element_type=jnp.float32) * xsc
             return jnp.dot(x_in, w, preferred_element_type=jnp.float32)
 
         while t < t_end:
@@ -225,10 +238,10 @@ class _WeightStream:
                             if name in acc1_refs:
                                 ref1, c_sl1 = _ref_and_slice(acc1_refs[name], ni, tn)
                                 if isinstance(lhs, tuple):
-                                    p0 = _dot_f32(lhs[0], w)
-                                    p1 = _dot_f32(lhs[1], w)
+                                    p0 = _dot_maybe_fp8(lhs[0], w, dt)
+                                    p1 = _dot_maybe_fp8(lhs[1], w, dt)
                                 else:
-                                    part = _dot_f32(lhs, w)
+                                    part = _dot_maybe_fp8(lhs, w, dt)
                                     half = part.shape[0] // 2
                                     p0, p1 = part[:half], part[half:]
                                 if first_w:
@@ -238,8 +251,8 @@ class _WeightStream:
                                     ref0[r_sl, c_sl0] = ref0[r_sl, c_sl0] + p0
                                     ref1[r_sl, c_sl1] = ref1[r_sl, c_sl1] + p1
                             elif isinstance(lhs, tuple):
-                                p0 = _dot_f32(lhs[0], w)
-                                p1 = _dot_f32(lhs[1], w)
+                                p0 = _dot_maybe_fp8(lhs[0], w, dt)
+                                p1 = _dot_maybe_fp8(lhs[1], w, dt)
                                 if first_w:
                                     ref0[r_sl, c_sl0] = p0
                                     acc[name][ni] = p1
@@ -247,13 +260,13 @@ class _WeightStream:
                                     ref0[r_sl, c_sl0] = ref0[r_sl, c_sl0] + p0
                                     acc[name][ni] = acc[name][ni] + p1
                             else:
-                                p0 = _dot_f32(lhs, w)
+                                p0 = _dot_maybe_fp8(lhs, w, dt)
                                 if first_w:
                                     ref0[r_sl, c_sl0] = p0
                                 else:
                                     ref0[r_sl, c_sl0] = ref0[r_sl, c_sl0] + p0
                         else:
-                            part = _dot_f32(lhs, w)
+                            part = _dot_maybe_fp8(lhs, w, dt)
                             acc[name][ni] = (
                                 part if acc[name][ni] is None else acc[name][ni] + part
                             )
@@ -301,7 +314,17 @@ class _WeightStream:
         t0, t1, tk, tn, nn, dt = self.ranges[name]
         nk = (t1 - t0) // nn
         is_fp8 = jnp.dtype(dt) == jnp.dtype(jnp.float8_e4m3fn)
-        xb = x.astype(jnp.bfloat16)
+        use_fp8_lhs = (
+            is_fp8
+            and int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_DENSE_FP8", "0")) >= 2
+            and x.shape[0] >= 64
+            and x.shape[0] % 32 == 0
+        )
+        if use_fp8_lhs:
+            xb, x_sc = _quant_fp8_rows(x)
+        else:
+            xb = x.astype(jnp.bfloat16)
+            x_sc = None
         cols = [None] * nn
         for t in range(t0, t1):
             with _scope("ring_wait"):
@@ -317,7 +340,7 @@ class _WeightStream:
                 if is_fp8 and isinstance(col, int):
                     r = SMALL[name + "_s"]
                     sc_col = sm[r : r + 1, ni * tn : (ni + 1) * tn]
-                    cols[ni] = cols[ni] * sc_col
+                    cols[ni] = cols[ni] * (x_sc * sc_col if use_fp8_lhs else sc_col)
                 elif (
                     is_fp8
                 ):  # a rotated column's scales: a dynamic lane window of the ref
@@ -325,14 +348,11 @@ class _WeightStream:
                     sc_col = sm_ref[
                         r : r + 1, pl.ds(pl.multiple_of(col * tn, LANE), tn)
                     ]
-                    cols[ni] = cols[ni] * sc_col
+                    cols[ni] = cols[ni] * (x_sc * sc_col if use_fp8_lhs else sc_col)
                 on_col(col, cols[ni])
-                cols[ni] = None
-        if on_col is not None:
-            return None
         out = cols[0] if nn == 1 else jnp.concatenate(cols, axis=1)
         if is_fp8 and on_col is None:
             r = SMALL[name + "_s"]
             sc_col = sm[r : r + 1, : out.shape[1]]
-            out = out * sc_col
+            out = out * (x_sc * sc_col if use_fp8_lhs else sc_col)
         return out

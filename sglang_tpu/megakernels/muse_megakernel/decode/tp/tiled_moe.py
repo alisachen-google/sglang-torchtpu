@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import functools
+import os
 
 import jax
 import jax.numpy as jnp
@@ -28,11 +29,9 @@ from sglang_tpu.megakernels.muse_megakernel.common.dots import (
     _fp4_qblock_ffn_staged,
     _fp4_qblock_w2_tiles,
     _fp4_qblock_w13,
-    _fp4_qblock_w13_packed,
     _fp8_dot,
+    _load_qblock_scale,
     _nocomp_ffn,
-    _qblock_scale_pair,
-    _qblock_scale_row,
     qblock_dot,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
@@ -43,11 +42,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
 )
 from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _add_unpacked_y_tiles,
-    _combine_row_to_yn_f32,
-    _fill_fold_lhs,
     _finish_combine_row,
-    _fold_h_stream_single_pass,
-    _mxu_combine_group8_pack_u,
     _pack_bf16x2,
     _pack_hl,
     _pack_u,
@@ -429,60 +424,34 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
     vy = c.tiled_vmem_y
     vpads = c.tiled_vmem_pads
     ws.hold = ws.ranges["wunpool"][0]
-    pool_direct_pad = bool(vpads)
-    pool_slot = me if coll.pair_ag >= 1 else tp_rank
-    o_finish = None
     if c.fold_o:
-        fv_packed = S["fold_v"].shape[1] == LANE
-        fv_nt = Hl // LANE
+        # Stream per-rank Hl slices so [1, H] weights and [RT, H] unpacked pad_o_ag
+        # stay well within the 64-vreg budget (eliminates ~34% VSTORE:SPILL in _fold_pr).
+        def _fold_lhs_o(rs, t):
+            for d in range(c.tp):
+                cs = pl.ds(d * Hl, Hl)
+                out_d = (
+                    smr[SMALL["attn_alpha"] : SMALL["attn_alpha"] + 1, cs]
+                    * S["h_stream"][rs, cs]
+                    * smr[SMALL["pre_ffn_w"] : SMALL["pre_ffn_w"] + 1, cs]
+                ).astype(bf16)
+                if lhs_3d:
+                    S["lhs"][d, rs] = out_d
+                else:
+                    S["lhs"][rs, cs] = out_d
+
+        vpads_tiles(_fold_lhs_o)
         for d in range(c.tp):
             cs = pl.ds(d * Hl, Hl)
-            g_d = smr[SMALL["pre_ffn_w"] : SMALL["pre_ffn_w"] + 1, cs]
-            a_d = smr[SMALL["attn_alpha"] : SMALL["attn_alpha"] + 1, cs]
-            b_d = smr[SMALL["attn_beta"] : SMALL["attn_beta"] + 1, cs]
-            fv0 = b_d * g_d
-            fv1 = a_d * g_d
-            if fv_packed:
-                S["fold_v"][pl.ds(d * (2 * fv_nt), fv_nt), :] = jnp.concatenate(
-                    [fv0[:, ti * LANE : (ti + 1) * LANE] for ti in range(fv_nt)],
-                    axis=0,
-                )
-                S["fold_v"][pl.ds(d * (2 * fv_nt) + fv_nt, fv_nt), :] = jnp.concatenate(
-                    [fv1[:, ti * LANE : (ti + 1) * LANE] for ti in range(fv_nt)],
-                    axis=0,
-                )
+            fv_d = (
+                smr[SMALL["attn_beta"] : SMALL["attn_beta"] + 1, cs]
+                * smr[SMALL["pre_ffn_w"] : SMALL["pre_ffn_w"] + 1, cs]
+            )
+            if S["fold_v"].ndim == 3:
+                S["fold_v"][d] = fv_d
             else:
-                S["fold_v"][0:1, cs] = fv0
-                S["fold_v"][1:2, cs] = fv1
-
-        fuse_fold_lhs_o = bool(c.tile_loops and vpads and R <= 64)
-        if not fuse_fold_lhs_o:
-            if c.tile_loops and vpads and R % 16 == 0 and H % 2048 == 0:
-                _fill_fold_lhs(S["lhs"], S["h_stream"], S["fold_v"], R, H, Hl)
-            else:
-
-                def _fold_lhs_o(rs, t):
-                    for d in range(c.tp):
-                        cs = pl.ds(d * Hl, Hl)
-                        if fv_packed:
-                            t8 = S["fold_v"][pl.ds(d * (2 * fv_nt) + fv_nt, fv_nt), :]
-                            fv1_d = jnp.concatenate(
-                                [t8[ti : ti + 1, :] for ti in range(fv_nt)], axis=1
-                            )
-                        else:
-                            fv1_d = S["fold_v"][1:2, cs]
-                        out_d = (fv1_d * S["h_stream"][rs, cs]).astype(bf16)
-                        if lhs_3d:
-                            S["lhs"][d, rs] = out_d
-                        else:
-                            S["lhs"][rs, cs] = out_d
-
-                vpads_tiles(_fold_lhs_o)
-        if k.defer_o_rs_send:
-            # Drain o_rs sends out of o_buf (aliased in ysend) before mv_fold writes
-            # acc1_refs into ysend; peers already finished o_rs wait_recv before o_ag.
-            k.drain_o_rs_sends()
-        wait_block, o_finish = o_blocks()
+                S["fold_v"][0:1, cs] = fv_d
+        wait_block, finish = o_blocks()
         names = ("wpool", "wrouter")
         # Stage the second fold half in ysend columns past pad_pool (0..Hel//2),
         # keeping it disjoint from early peer pool_ag writes under inter-rank skew.
@@ -496,11 +465,6 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             and yw >= pool_off + max(Hel, Ep)
             and S["acc"].shape[1] >= Hel + Ep
         )
-        ss_buf = (
-            S["fold_stage"].at[:, pl.ds(0, LANE)]
-            if (c.tile_loops and "fold_stage" in S)
-            else None
-        )
         with _scope("pool_router_fold"):
             if use_vmem_acc1:
                 ys_f32 = S["ysend"].reshape(c.top_k, R, yw).bitcast(f32)
@@ -511,11 +475,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     _fold_g(c, names),
                     Hl,
                     wait_block,
-                    tiled_fold_lhs(
-                        "pad_o_ag",
-                        ss_buf=ss_buf,
-                        from_h_stream=fuse_fold_lhs_o,
-                    ),
+                    tiled_fold_lhs("pad_o_ag"),
                     acc0_refs={
                         "wpool": S["acc"].at[:, pl.ds(0, Hel)],
                         "wrouter": S["acc"].at[:, pl.ds(Hel, Ep)],
@@ -534,12 +494,9 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     _fold_g(c, names),
                     Hl,
                     wait_block,
-                    tiled_fold_lhs(
-                        "pad_o_ag",
-                        ss_buf=ss_buf,
-                        from_h_stream=fuse_fold_lhs_o,
-                    ),
+                    tiled_fold_lhs("pad_o_ag"),
                 )
+        finish()
 
         def _stream_fold_pr_scales(rs):
             ss_a = jnp.zeros((RT, LANE), f32)
@@ -565,97 +522,29 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             )
             return s_a, r_inv
 
-        pool_dst = S["pad_pool"].at[pool_slot] if pool_direct_pad else S["pool_send"]
         if use_vmem_acc1:
-            s_buf = (
-                S["fold_stage"].at[:, pl.ds(LANE, LANE)] if ss_buf is not None else None
-            )
-            if s_buf is not None:
-                s_all = jax.lax.rsqrt(
-                    jnp.sum(ss_buf[...], axis=1, keepdims=True) * jnp.float32(1.0 / H)
-                    + c.post_eps
-                )
-                s_buf[...] = jnp.broadcast_to(s_all, (R, LANE))
 
             def _fold_pr(rs, t):
-                if s_buf is not None:
-                    s_a = s_buf[rs, :]
-                    s_a_p = (
-                        jnp.concatenate([s_a] * (Hel // LANE), axis=1)
-                        if Hel % LANE == 0
-                        else s_a[:, :1]
-                    )
-                    s_a_r = (
-                        jnp.concatenate([s_a] * (Ep // LANE), axis=1)
-                        if Ep % LANE == 0
-                        else s_a[:, :1]
-                    )
-                else:
-                    ss_a = jnp.zeros((RT, LANE), f32)
-                    for d in range(c.tp):
-                        a_d = _unpack_hl(S["pad_o_ag"][d, rs], c, for_rs=False)
-                        ss_a = _add_lane_sq(ss_a, a_d)
-                    s_a = jax.lax.rsqrt(
-                        jnp.sum(ss_a, axis=1, keepdims=True) * jnp.float32(1.0 / H)
-                        + c.post_eps
-                    )
-                    s_a_p = s_a
-                    s_a_r = s_a
-                r_inv = _fold_h_stream_single_pass(
-                    S["pad_o_ag"],
-                    S["h_stream"],
-                    rs,
-                    s_a,
-                    smr,
-                    SMALL["attn_alpha"],
-                    SMALL["attn_beta"],
-                    None,
-                    c,
-                )
+                s_a, r_inv = _stream_fold_pr_scales(rs)
                 wp_sc_t = smr[SMALL["wpool_s"] : SMALL["wpool_s"] + 1, :Hel]
                 pooled = (
                     r_inv
                     * (
                         S["acc"][rs, pl.ds(0, Hel)]
-                        + s_a_p * ys_f32[0, rs, pl.ds(pool_off, Hel)]
+                        + s_a * ys_f32[0, rs, pl.ds(pool_off, Hel)]
                     )
                     * wp_sc_t
                 ).astype(bf16)
-                pool_dst[rs] = _pack_bf16x2(pooled)
+                S["pool_send"][rs] = _pack_bf16x2(pooled)
                 r0 = S["acc"][rs, pl.ds(Hel, Ep)]
                 r1 = ys_f32[1, rs, pl.ds(pool_off, Ep)]
-                S["acc"][rs, pl.ds(0, Ep)] = r_inv * (r0 + s_a_r * r1)
+                S["acc"][rs, pl.ds(0, Ep)] = r_inv * (r0 + s_a * r1)
 
             for_tiles(_fold_pr)
         elif c.tile_loops:
             # per-row scales from one loop; the partial sums combine as values after it
             def _fold_pr(rs, t):
-                if ss_buf is not None:
-                    s_a = jax.lax.rsqrt(
-                        jnp.sum(ss_buf[rs, :], axis=1, keepdims=True)
-                        * jnp.float32(1.0 / H)
-                        + c.post_eps
-                    )
-                else:
-                    ss_a = jnp.zeros((RT, LANE), f32)
-                    for d in range(c.tp):
-                        a_d = _unpack_hl(S["pad_o_ag"][d, rs], c, for_rs=False)
-                        ss_a = _add_lane_sq(ss_a, a_d)
-                    s_a = jax.lax.rsqrt(
-                        jnp.sum(ss_a, axis=1, keepdims=True) * jnp.float32(1.0 / H)
-                        + c.post_eps
-                    )
-                r_inv = _fold_h_stream_single_pass(
-                    S["pad_o_ag"],
-                    S["h_stream"],
-                    rs,
-                    s_a,
-                    smr,
-                    SMALL["attn_alpha"],
-                    SMALL["attn_beta"],
-                    None,
-                    c,
-                )
+                s_a, r_inv = _stream_fold_pr_scales(rs)
                 S["fold_stage"][rs, pl.ds(0, LANE)] = jnp.broadcast_to(s_a, (RT, LANE))
                 S["fold_stage"][rs, pl.ds(LANE, LANE)] = jnp.broadcast_to(
                     r_inv, (RT, LANE)
@@ -674,7 +563,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 .astype(bf16)
                 .astype(f32)
             )
-            pool_dst[...] = _pack_bf16x2(pooled)
+            S["pool_send"][...] = _pack_bf16x2(pooled)
             S["acc"][:, pl.ds(0, Ep)] = r_inv_all * (
                 acc_pr["wrouter"][:R] + s_a_all * acc_pr["wrouter"][R:]
             )
@@ -696,42 +585,29 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     .astype(bf16)
                     .astype(f32)
                 )
-                pool_dst[rs] = _pack_bf16x2(pooled_t)
+                S["pool_send"][rs] = _pack_bf16x2(pooled_t)
                 S["acc"][rs, pl.ds(0, Ep)] = r_inv * (
                     acc_pr["wrouter"][r0:r1] + s_a * acc_pr["wrouter"][R + r0 : R + r1]
                 )
-        pool_relay, pool_wait_recv, pool_wait_send = coll.all_gather_staged_start(
-            "pool",
-            pool_dst,
-            tp_rank,
-            src_in_pad=pool_direct_pad,
-        )
+        pool_wait = coll.all_gather_start("pool", S["pool_send"], tp_rank)
     else:
         with _scope("pool_mv"):
             mv_tiled(l, "wpool", nxt, smr)
-        pool_dst = S["pad_pool"].at[pool_slot] if pool_direct_pad else S["pool_send"]
         if (c.ex_opt or vpads) and R <= c.untiled_max_rows:
-            pool_dst[...] = _pack_bf16x2(
+            S["pool_send"][...] = _pack_bf16x2(
                 S["acc"][:, pl.ds(0, Hel)].astype(bf16).astype(f32)
             )
         else:
 
             def pool_tile(rows, t):
                 pooled = S["acc"][rows, pl.ds(0, Hel)].astype(bf16).astype(f32)
-                pool_dst[rows] = _pack_bf16x2(pooled)
+                S["pool_send"][rows] = _pack_bf16x2(pooled)
 
             for_tiles(pool_tile)
         if vpads:
-            pool_relay, pool_wait_recv, pool_wait_send = coll.all_gather_staged_start(
-                "pool",
-                pool_dst,
-                tp_rank,
-                src_in_pad=pool_direct_pad,
-            )
+            pool_wait = coll.all_gather_start("pool", S["pool_send"], tp_rank)
         else:
-            pool_wait_recv = ag_start("pool", S["pool_send"], S["pad_pool"].at[tp_rank])
-            pool_relay = lambda: None
-            pool_wait_send = lambda: None
+            pool_wait = ag_start("pool", S["pool_send"], S["pad_pool"].at[tp_rank])
         with _scope("router_mv"):
             mv_tiled(l, "wrouter", nxt, smr)
     bias = smr[SMALL["expert_bias"] : SMALL["expert_bias"] + 1, :Ep]
@@ -750,7 +626,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         S["wsel_v"][rows, pl.ds(0, K)] = wsel
 
     with _scope("topk"):
-        if c.topk_xpose and R >= 32:
+        if c.topk_xpose and R >= 64:
             loop_tk = bool(R == LANE and k.q >= 8)
             if R <= LANE:
                 ids_f, wsel_f = _topk_xpose(
@@ -808,82 +684,15 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         issue_two_direct,
     ) = expert_io_tiled(l, kind, n_u)
     unstrided_s = tp_unstrided_scales(c)
+    with _scope("pool_ag"):
+        pool_wait()
     pre_w = smr[SMALL["pre_expert_w"] : SMALL["pre_expert_w"] + 1, :He]
     prequant_x = bool(c.ex_lhs_fp8 >= 1 and (kind != "fp4"))
     xsc_ref = S["ids_v"].bitcast(f32)
-    pool_split = bool(
-        vpads and coll.pair_ag >= 1 and not prequant_x and c.tp == 8 and Hel % LANE == 0
-    )
-    with _scope("pool_ag"):
-        pool_relay()
-        if not pool_split:
-            pool_wait_recv()
 
     with _scope("ex_setup"):
         if vpads:
-            if pool_split:
-                half_tp = c.tp // 2
-                p_chip = me // 2
-                p_core = me % 2
-                p_other = 1 - p_core
-                p_partner = 2 * p_chip + p_other
-
-                # Overlap the 3 intra-chip D2D partner relays (far_pair_cps) with the
-                # partial sum-of-squares over our 5 already-arrived slots (4 same-core
-                # slots + own-chip partner, whose D2D copy finished in pool_relay()).
-                def _ss_own(rs, t):
-                    ss = jnp.zeros((RT, LANE), f32)
-                    for ch in range(4):
-                        ss = _add_lane_sq(
-                            ss, _unpack_bf16x2(S["pad_pool"][2 * ch + p_core, rs])
-                        )
-                    ss = _add_lane_sq(ss, _unpack_bf16x2(S["pad_pool"][p_partner, rs]))
-                    S["acc"][rs, pl.ds(0, LANE)] = ss
-
-                vpads_tiles(_ss_own)
-                pool_wait_recv()
-
-                def _tile(rs, t):
-                    ss = S["acc"][rs, pl.ds(0, LANE)]
-                    for d_p in (1, 2, 3):
-                        ss = _add_lane_sq(
-                            ss,
-                            _unpack_bf16x2(
-                                S["pad_pool"][
-                                    2 * jnp.bitwise_xor(p_chip, d_p) + p_other, rs
-                                ]
-                            ),
-                        )
-                    inv = jax.lax.rsqrt(
-                        jnp.sum(ss, axis=1, keepdims=True) * jnp.float32(1.0 / He)
-                        + c.rms_eps
-                    )
-                    for d in range(half_tp):
-                        cs_lo = pl.ds(d * Hel, Hel)
-                        cs_hi = pl.ds((d + half_tp) * Hel, Hel)
-                        w_lo = smr[
-                            SMALL["pre_expert_w"] : SMALL["pre_expert_w"] + 1, cs_lo
-                        ]
-                        w_hi = smr[
-                            SMALL["pre_expert_w"] : SMALL["pre_expert_w"] + 1, cs_hi
-                        ]
-                        x_lo = (
-                            _unpack_bf16x2(S["pad_pool"][d, rs]) * inv * w_lo
-                        ).astype(bf16)
-                        x_hi = (
-                            _unpack_bf16x2(S["pad_pool"][d + half_tp, rs]) * inv * w_hi
-                        ).astype(bf16)
-                        b_lo = jax.lax.bitcast_convert_type(
-                            x_lo.astype(f32), jnp.uint32
-                        )
-                        b_hi = jax.lax.bitcast_convert_type(
-                            x_hi.astype(f32), jnp.uint32
-                        )
-                        S["xfull"][rs, cs_lo] = (b_lo >> 16) | (
-                            b_hi & jnp.uint32(0xFFFF0000)
-                        )
-
-            elif not prequant_x and c.tp % 2 == 0 and Hel % LANE == 0:
+            if not prequant_x and c.tp % 2 == 0 and Hel % LANE == 0:
                 half_tp = c.tp // 2
 
                 def _tile(rs, t):
@@ -949,9 +758,6 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 return []
 
             tile_pass([(pad_view(S["pad_pool"]), S["pltile"])], xfull_tile)
-        # Drain pool_ag sends out of pad_pool (aliased in ysend) before zeroing or
-        # writing ysend in experts.
-        pool_wait_send()
         if vy >= 1:
 
             @pl.when(n_live < R)
@@ -1063,44 +869,6 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             "y",
         )
 
-    # Stripe-pipelined y_rs -> combine on Rc >= 32 (R >= 256, >= 1.15 MiB/peer where y_rs
-    # saturates ICI past the end of experts; at Rc <= 16, single-block y_rs is already
-    # >95% hidden behind experts and extra stripe DMAs add issue/combine overhead).
-    # Uses 2-row (72 KiB) stripes at Rc == 32, scaling to 4 / 8 rows on larger Rc so
-    # stripe count stays <= 16 and every 8-row u_ag stripe aligns with a stripe boundary.
-    y_stripe_pipe = bool(
-        vy >= 2
-        and not use_pair_y
-        and c.combine_loop
-        and c.tp == 8
-        and Rc >= 32
-        and Rc % 8 == 0
-    )
-    y_r_str = (2 if Rc <= 32 else (4 if Rc <= 64 else 8)) if y_stripe_pipe else Rc
-    y_n_stripes = Rc // y_r_str if y_stripe_pipe else 1
-
-    def y_stripe_cp(owner, s):
-        return pltpu.make_async_remote_copy(
-            src_ref=S["ysend"].at[pl.ds(owner * Rc + s * y_r_str, y_r_str)],
-            dst_ref=pad_y.at[me, pl.ds(s * y_r_str, y_r_str)],
-            send_sem=S["tc_ssems"].at[tc_smap["y"]],
-            recv_sem=S["y_rsems"].at[s],
-            device_id=(owner,),
-        )
-
-    def y_send_all_stripes(owner):
-        for s_y in range(y_n_stripes):
-            y_stripe_cp(owner, s_y).start()
-
-    def y_stripe_wait_cp(s):
-        return pltpu.make_async_remote_copy(
-            src_ref=S["ysend"].at[pl.ds(0, y_r_str)],
-            dst_ref=pad_y.at[me, pl.ds(0, y_r_str)],
-            send_sem=S["tc_ssems"].at[tc_smap["y"]],
-            recv_sem=S["y_rsems"].at[s],
-            device_id=(me,),
-        )
-
     if use_pair_y:
         core_y = me % 2
         chip_y = me // 2
@@ -1191,9 +959,6 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             def _pair_rk(p):
                 return divmod_nn(p, K) if use_divmod else (p // K, p % K)
 
-            def _pair_r(p):
-                return divmod_nn(p, K)[0] if use_divmod else (p // K)
-
             use_staged = (
                 not blockdiag
                 and not c.ex_nocomp
@@ -1233,9 +998,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     amax_ref = S["acc"].at[pl.ds(0, nrows), pl.ds(0, LANE)]
                 stream_gather = nrows <= 32 and half % c.qblock == 0
                 if stream_gather:
-                    # Keep only row indices live across w13 (nrows scalars vs 2*nrows for (r, k)),
-                    # deferring (r, k) decode to scatter time to halve SMEM spills.
-                    rs_all = [_pair_r(pair_fn(j)) for j in range(nrows)]
+                    rk_all = [_pair_rk(pair_fn(j)) for j in range(nrows)]
 
                     def gather_x_fn(kk, block):
                         if kk >= half:
@@ -1245,7 +1008,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                             w = jnp.concatenate(
                                 [
                                     S["xfull"][pl.ds(r, 1), pl.ds(kk, block)]
-                                    for r in rs_all[s0 : s0 + 16]
+                                    for r, _ in rk_all[s0 : s0 + 16]
                                 ],
                                 axis=0,
                             )
@@ -1272,16 +1035,16 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         gather_x_fn=gather_x_fn,
                     )
                 else:
-                    u_step = min(half, 512)
+                    u_step = min(half, 1024)
 
                     def gather_step(t, carry_):
                         s0 = pl.multiple_of(t * 16, 16)
-                        rs16 = [_pair_r(pair_fn(s0 + j)) for j in range(16)]
+                        rk16 = [_pair_rk(pair_fn(s0 + j)) for j in range(16)]
                         for c0 in range(0, half, u_step):
                             w = jnp.concatenate(
                                 [
                                     S["xfull"][pl.ds(r, 1), pl.ds(c0, u_step)]
-                                    for r in rs16
+                                    for r, _ in rk16
                                 ],
                                 axis=0,
                             )
@@ -1310,11 +1073,15 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         g_tmp_ref=g_tmp_ref,
                     )
 
-                def pack_scatter_strip16(s0, amax16):
+                def pack_scatter_strip16(s0, amax16, rk_opt=None):
                     yp16 = _pack_y_staged(pack_ref, s0, 16, He, c, amax=amax16)
                     if vy >= 1:
                         for j in range(16):
-                            r, kk = _pair_rk(pair_fn(s0 + j))
+                            r, kk = (
+                                rk_opt[j]
+                                if rk_opt is not None
+                                else _pair_rk(pair_fn(s0 + j))
+                            )
                             S["ysend"].at[r][pl.ds(kk, 1), :] = yp16[j : j + 1]
                     else:
                         pl.when(s0 < n_valid)(
@@ -1326,7 +1093,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 if stream_gather:
                     for s0 in range(0, nrows, 16):
                         am16 = amax[s0 : s0 + 16] if amax is not None else None
-                        pack_scatter_strip16(s0, am16)
+                        pack_scatter_strip16(s0, am16, rk_all[s0 : s0 + 16])
                 else:
                     if amax is not None:
                         amax_ref[...] = amax
@@ -1862,10 +1629,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
             def send_block(nb):
                 owner = blk_owner(nb)
-                if y_stripe_pipe:
-                    pl.when(owner * Rc < n_live)(lambda: y_send_all_stripes(owner))
-                else:
-                    pl.when(owner * Rc < n_live)(y_block_cp(owner).start)
+                pl.when(owner * Rc < n_live)(y_block_cp(owner).start)
                 return nb + 1
 
             return jax.lax.while_loop(ready, send_block, carry)
@@ -1939,28 +1703,28 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                             lo_p = S["lhs"].at[pl.ds(0, 32), pl.ds(0, half_p)]
                             hi_p = S["lhs"].at[pl.ds(0, 32), pl.ds(half_p, half_p)]
                             pack_refs_p = [S["lhs"], S["lhs"]]
+                        rks_p = []
                         hs_p = []
                         for j in range(2):
                             off_j, cnt_j = offs[j], cnts[j]
-                            rs_j = [
-                                (
-                                    divmod_nn(
-                                        perm_at(off_j + jnp.minimum(r, cnt_j - 1)), K
-                                    )[0]
-                                    if use_divmod
-                                    else perm_at(off_j + jnp.minimum(r, cnt_j - 1)) // K
-                                )
+                            ps_j = [
+                                perm_at(off_j + jnp.minimum(r, cnt_j - 1))
                                 for r in range(16)
                             ]
+                            rk_j = [
+                                divmod_nn(p, K) if use_divmod else (p // K, p % K)
+                                for p in ps_j
+                            ]
+                            rks_p.append(rk_j)
                             r0_j = 16 * j
 
-                            def gather_p16(kk, block, rs_j=rs_j, r0_j=r0_j):
+                            def gather_p16(kk, block, rk_j=rk_j, r0_j=r0_j):
                                 if kk >= half_p:
                                     return None
                                 w = jnp.concatenate(
                                     [
                                         S["xfull"][pl.ds(r, 1), pl.ds(kk, block)]
-                                        for r in rs_j
+                                        for r, _ in rk_j
                                     ],
                                     axis=0,
                                 )
@@ -1975,10 +1739,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                 return lo
 
                             hs_j = []
-                            s13_j = S["w13s"].at[slots[j]]
                             for c0 in range(0, Il, c.qblock):
                                 g_acc = u_acc = None
-                                sg_blk = su_blk = None
                                 for kk in range(0, He, c.qblock):
                                     xb = gather_p16(kk, c.qblock) if c0 == 0 else None
                                     if xb is None:
@@ -2004,11 +1766,17 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                         ],
                                         jnp.float4_e2m1fn,
                                     ).astype(jnp.float8_e4m3fn)
-                                    sg, sg_blk = _qblock_scale_row(
-                                        s13_j, kk // c.qblock, c0, c.qblock, sg_blk
+                                    sg = _load_qblock_scale(
+                                        S["w13s"].at[slots[j]],
+                                        kk // c.qblock,
+                                        c0,
+                                        c.qblock,
                                     )
-                                    su, su_blk = _qblock_scale_row(
-                                        s13_j, kk // c.qblock, Il + c0, c.qblock, su_blk
+                                    su = _load_qblock_scale(
+                                        S["w13s"].at[slots[j]],
+                                        kk // c.qblock,
+                                        Il + c0,
+                                        c.qblock,
                                     )
                                     pg = (
                                         jnp.dot(
@@ -2037,45 +1805,20 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         for j in range(2):
                             r0_j = 16 * j
                             amax_j = None
-                            s2_j = S["w2s"].at[slots[j]]
                             for n0 in range(0, He, tn_p):
-                                if n_kb_p == 2:
-                                    s0_t, s1_t = _qblock_scale_pair(s2_j, n0, tn_p)
-                                    acc_y = qblock_dot(
-                                        hs_p[j][0],
+                                acc_y = None
+                                for kb in range(n_kb_p):
+                                    p_y = qblock_dot(
+                                        hs_p[j][kb],
                                         W2.at[slots[j]],
-                                        s2_j,
-                                        0,
+                                        S["w2s"].at[slots[j]],
+                                        kb * c.qblock,
                                         c.qblock,
                                         n0,
                                         tn_p,
                                         c.qblock,
-                                        scale_override=s0_t,
-                                    ) + qblock_dot(
-                                        hs_p[j][1],
-                                        W2.at[slots[j]],
-                                        s2_j,
-                                        c.qblock,
-                                        c.qblock,
-                                        n0,
-                                        tn_p,
-                                        c.qblock,
-                                        scale_override=s1_t,
                                     )
-                                else:
-                                    acc_y = None
-                                    for kb in range(n_kb_p):
-                                        p_y = qblock_dot(
-                                            hs_p[j][kb],
-                                            W2.at[slots[j]],
-                                            s2_j,
-                                            kb * c.qblock,
-                                            c.qblock,
-                                            n0,
-                                            tn_p,
-                                            c.qblock,
-                                        )
-                                        acc_y = p_y if acc_y is None else acc_y + p_y
+                                    acc_y = p_y if acc_y is None else acc_y + p_y
                                 yb = acc_y.astype(bf16)
                                 if n0 < half_p:
                                     lo_p[pl.ds(r0_j, 16), pl.ds(n0, tn_p)] = yb
@@ -2099,13 +1842,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                 c,
                                 amax=amax_j,
                             )
-                            off_j, cnt_j = offs[j], cnts[j]
-                            for r_i in range(16):
-                                p = perm_at(off_j + jnp.minimum(r_i, cnt_j - 1))
-                                r, kk = (
-                                    divmod_nn(p, K) if use_divmod else (p // K, p % K)
-                                )
-                                S["ysend"].at[r][pl.ds(kk, 1), :] = yp_j[r_i : r_i + 1]
+                            for r_i, (r, k) in enumerate(rks_p[j]):
+                                S["ysend"].at[r][pl.ds(k, 1), :] = yp_j[r_i : r_i + 1]
                         return
                     for j in range(2):
                         run_ffn_and_store(
@@ -2122,77 +1860,33 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         )
                     return
                 # Interleaved A.w13 -> B.w13 -> A.w2+pack -> B.w2+pack:
-                # for nrows <= 8 and Il == 512, stream K-outer 512-col gate/up dots
-                # directly from packed u32 xfull strips (zero [nrows, He] live tensor,
-                # half the MXU LHS preps) and defer (r, k) decode to scatter.
-                half_w = He // 2
-                u_step_p = min(half_w, 512)
-                use_w13_packed = nrows <= 8 and He % (4 * c.qblock) == 0 and Il == 512
+                # xA dies before xB loads and xB dies before yA materializes (cutting
+                # register spills ~45% on ex_p4/ex_p8), while B.w13 hides A.silu, A.w2
+                # hides B.silu, and B.w2 hides A._pack_y + ysend stores.
+                rks = []
                 hs_pair = []
                 for j in range(2):
                     off_j, cnt_j = offs[j], cnts[j]
-                    rs_j = [
-                        (
-                            divmod_nn(perm_at(off_j + jnp.minimum(r, cnt_j - 1)), K)[0]
-                            if use_divmod
-                            else perm_at(off_j + jnp.minimum(r, cnt_j - 1)) // K
-                        )
-                        for r in range(nrows)
+                    ps_j = [
+                        perm_at(off_j + jnp.minimum(r, cnt_j - 1)) for r in range(nrows)
                     ]
-                    if use_w13_packed:
-
-                        def _gather_u32(u0, width, rs_=rs_j):
-                            return jnp.concatenate(
-                                [
-                                    S["xfull"][pl.ds(r, 1), pl.ds(u0, width)]
-                                    for r in rs_
-                                ],
-                                axis=0,
-                            )
-
-                        hs_pair.append(
-                            _fp4_qblock_w13_packed(
-                                _gather_u32,
-                                W13.at[slots[j]],
-                                S["w13s"].at[slots[j]],
-                                He,
-                                Il,
-                                c.qblock,
-                                nrows,
-                            )
+                    rk_j = [
+                        divmod_nn(p, K) if use_divmod else (p // K, p % K) for p in ps_j
+                    ]
+                    xs_j = jnp.concatenate(
+                        [S["xfull"][pl.ds(r, 1), :] for r, _ in rk_j], axis=0
+                    )
+                    rks.append(rk_j)
+                    hs_pair.append(
+                        _fp4_qblock_w13(
+                            _unpack_bf16x2(xs_j).astype(bf16),
+                            W13.at[slots[j]],
+                            S["w13s"].at[slots[j]],
+                            He,
+                            Il,
+                            c.qblock,
                         )
-                    else:
-                        lo_parts = []
-                        hi_parts = []
-                        for c0 in range(0, half_w, u_step_p):
-                            w_c = jnp.concatenate(
-                                [
-                                    S["xfull"][pl.ds(r, 1), pl.ds(c0, u_step_p)]
-                                    for r in rs_j
-                                ],
-                                axis=0,
-                            )
-                            lo_parts.append(
-                                jax.lax.bitcast_convert_type(w_c << 16, f32).astype(
-                                    bf16
-                                )
-                            )
-                            hi_parts.append(
-                                jax.lax.bitcast_convert_type(
-                                    w_c & jnp.uint32(0xFFFF0000), f32
-                                ).astype(bf16)
-                            )
-                        x_j = jnp.concatenate(lo_parts + hi_parts, axis=1)
-                        hs_pair.append(
-                            _fp4_qblock_w13(
-                                x_j,
-                                W13.at[slots[j]],
-                                S["w13s"].at[slots[j]],
-                                He,
-                                Il,
-                                c.qblock,
-                            )
-                        )
+                    )
                 for j in range(2):
                     y_tiles, amax_j = _fp4_qblock_w2_tiles(
                         hs_pair[j],
@@ -2204,11 +1898,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         compute_amax=bool(c.y_quant),
                     )
                     yp_j = _pack_y_tiles(y_tiles, amax_j, c)
-                    off_j, cnt_j = offs[j], cnts[j]
-                    for r_i in range(nrows):
-                        p = perm_at(off_j + jnp.minimum(r_i, cnt_j - 1))
-                        r, kk = divmod_nn(p, K) if use_divmod else (p // K, p % K)
-                        S["ysend"].at[r][pl.ds(kk, 1), :] = yp_j[r_i : r_i + 1]
+                    for r_i, (r, k) in enumerate(rks[j]):
+                        S["ysend"].at[r][pl.ds(k, 1), :] = yp_j[r_i : r_i + 1]
 
         arm(pair_cap(part))
         if c.ex_pair_odd and not use_uniform_issue:
@@ -2287,11 +1978,6 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             (carry, sl_end),
         )[0]
 
-    if o_finish is not None:
-        # Drain o_ag sends out of pad_o_ag (aliased in pad_y) before experts starts
-        # y_rs writes into pad_y; every peer already finished pool_router_fold before
-        # pool_ag, so all sends and relays have already landed.
-        o_finish()
     with _scope("experts"):
         if c.split_rows and kind == "fp4":
             n_groups = (
@@ -2328,14 +2014,9 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     return carry
                 # group g_ closes owner block g_ (the last group is this device's own rows)
                 owner = blk_owner(g_)
-                if y_stripe_pipe:
-                    pl.when((g_ < c.tp - 1) & (owner * Rc < n_live))(
-                        lambda: y_send_all_stripes(owner)
-                    )
-                else:
-                    pl.when((g_ < c.tp - 1) & (owner * Rc < n_live))(
-                        y_block_cp(owner).start
-                    )
+                pl.when((g_ < c.tp - 1) & (owner * Rc < n_live))(
+                    y_block_cp(owner).start
+                )
                 return jnp.minimum(g_ + 1, c.tp - 1)
 
             nb_sent = jax.lax.fori_loop(0, n_groups, group, jnp.int32(0))
@@ -2346,14 +2027,33 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         ydrain(1)
     ws.flush()
     my_live = me * Rc < n_live
-    active_ycu = k.active_ycu
-    t0_u, _, _, _, _, dt_u = ws.ranges["wunpool"]
+    ycu_pipe = int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_YCU_PIPE", "1"))
+    active_ycu = bool(ycu_pipe >= 1 and (R > 64 or k.q >= 8))
+    mr_mv = min(R, c.mv_rows)
+    use_tiled_fp8_u = bool(
+        vpads
+        and int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_DENSE_FP8", "0")) >= 1
+        and mr_mv >= 32
+        and mr_mv % 32 == 0
+    )
+    t0_u, t1_u_end, tk_u, tn_u, nn_u, dt_u = ws.ranges["wunpool"]
     t1_u = t0_u + 1
-    can_fuse_u_unpool = k.can_fuse_u_unpool
-    defer_u_send = k.defer_u_send
-    u_drain_sends = k.u_drain_sends
-    u_in_pad = bool(vy >= 2 and vpads and not pipe_u)
-    u_dst = S["pad_u"].at[me] if u_in_pad else S["u_send"]
+    can_fuse_u_unpool = bool(
+        active_ycu
+        and vpads
+        and c.tp == 8
+        and c.pair_ag >= 1
+        and not c.pipe_ag
+        and not pipe_u
+        and not use_tiled_fp8_u
+        and Rc >= 8
+        and Rc % 8 == 0
+        and (t1_u_end - t0_u) == 2
+        and tk_u == He // 2
+        and nn_u == 1
+        and tn_u == Hl
+        and jnp.dtype(dt_u) == jnp.dtype(jnp.float8_e4m3fn)
+    )
     stream_u_in_combine = bool(
         can_fuse_u_unpool and vy >= 2 and c.combine_loop and Rc > 8
     )
@@ -2372,18 +2072,18 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 if isinstance(s, int)
                 else pl.ds(pl.multiple_of(s * 8, 8), 8)
             )
-            if not (u_in_pad or _alias_u_padu(c)):
+            if not _alias_u_padu(c):
                 S["pad_u"][me, rs_u] = S["u_send"][rs_u]
             pltpu.make_async_remote_copy(
-                src_ref=u_dst.at[rs_u],
+                src_ref=S["u_send"].at[rs_u],
                 dst_ref=S["pad_u"].at[me, rs_u],
                 send_sem=S["pair_ssems"].at[ik_u],
                 recv_sem=S["u_rsems"].at[me],
                 device_id=(partner_u,),
             ).start()
-            for d in coll._pair_far_order():
+            for d in (1, 2, 3):
                 pltpu.make_async_remote_copy(
-                    src_ref=u_dst.at[rs_u],
+                    src_ref=S["u_send"].at[rs_u],
                     dst_ref=S["pad_u"].at[me, rs_u],
                     send_sem=S["coll_ssems"].at[ik_u],
                     recv_sem=S["u_rsems"].at[me],
@@ -2391,18 +2091,18 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 ).start()
 
         def u_whole_start():
-            if not (u_in_pad or _alias_u_padu(c)):
+            if not _alias_u_padu(c):
                 S["pad_u"][me] = S["u_send"][...]
             pltpu.make_async_remote_copy(
-                src_ref=u_dst,
+                src_ref=S["u_send"],
                 dst_ref=S["pad_u"].at[me],
                 send_sem=S["pair_ssems"].at[ik_u],
                 recv_sem=S["u_rsems"].at[me],
                 device_id=(partner_u,),
             ).start()
-            for d in coll._pair_far_order():
+            for d in (1, 2, 3):
                 pltpu.make_async_remote_copy(
-                    src_ref=u_dst,
+                    src_ref=S["u_send"],
                     dst_ref=S["pad_u"].at[me],
                     send_sem=S["coll_ssems"].at[ik_u],
                     recv_sem=S["u_rsems"].at[me],
@@ -2410,52 +2110,17 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 ).start()
 
     win = owner_window_rows(c)
-    # All expert DMAs for this layer complete before y_rs/combine, so S["w2"][0]
-    # ([64, He] u32 = [8*K, He] f32, 8-row aligned) is free as 8-row yn staging.
-    use_mxu_combine = bool(
-        vy >= 2
-        and c.combine_loop
-        and Rc >= 8
-        and Rc % 8 == 0
-        and R >= 64
-        and K == 8
-        and He == 4096
-        and S["w2"].shape[1] >= 8 * K
-        and S["w2"].shape[2] >= He
-        and c.row_tile
-        and c.tiled_vmem_pads
-        and coll_fp8_mode() >= 1
-    )
-
-    def _fill_wk_s(w0_row):
-        if win <= LANE and K <= LANE:
-            # One [LANE, LANE] transpose puts wsel_v[w0_row + r_i, k] at wt[k, r_i] (1 vreg),
-            # replacing ~900 XLU ops and ~164 spills with ~win single-lane broadcasts.
-            w_rows = S["wsel_v"][pl.ds(w0_row, win), :]
-            w_pad = (
-                w_rows
-                if win == LANE
-                else jnp.concatenate(
-                    [w_rows, jnp.zeros((LANE - win, LANE), f32)], axis=0
-                )
-            )
-            wt = jnp.transpose(w_pad)[:K, :]
-            for r_i in range(win):
-                S["wk_s"][r_i] = jnp.broadcast_to(wt[:, r_i : r_i + 1], (K, LANE))
-        else:
-            wmine = S["wsel_v"][pl.ds(w0_row, win), pl.ds(0, K)]
-            wk = jnp.concatenate(
-                [wmine[:, kk : kk + 1][:, :, None] for kk in range(K)], axis=1
-            )
-            S["wk_s"][...] = jnp.broadcast_to(wk, (win, K, LANE))
-
-    if active_ycu and not use_mxu_combine:
+    if active_ycu:
         if win == Rc:
             w0, w_off = pl.multiple_of(me * Rc, 8), 0
         else:
             w0 = pl.multiple_of(jnp.minimum((me * Rc) // 8 * 8, R - win), 8)
             w_off = me * Rc - w0
-        _fill_wk_s(w0)
+        wmine = S["wsel_v"][pl.ds(w0, win), pl.ds(0, K)]  # [win, K]
+        wk = jnp.concatenate(
+            [wmine[:, k : k + 1][:, :, None] for k in range(K)], axis=1
+        )
+        S["wk_s"][...] = jnp.broadcast_to(wk, (win, K, LANE))
 
     with _scope("y_rs"):
         if use_pair_y:
@@ -2571,43 +2236,21 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     S["ysend"].at[own_slice], pad_y.at[me], tsem(_TS_LOCAL)
                 )
                 pl.when(my_live)(ly_cp.start)
-            if y_stripe_pipe:
-                if y_block and not group_end_send:
-                    for g_y in range(c.tp - 1):
-                        owner = blk_owner(g_y)
-                        pl.when((g_y >= nb_sent) & (owner * Rc < n_live))(
-                            lambda owner=owner: y_send_all_stripes(owner)
-                        )
-                elif not y_block:
-                    for s_y in range(y_n_stripes):
-                        for d in range(1, c.tp):
-                            peer = coll._peer(d)
-                            pl.when(peer * Rc < n_live)(y_stripe_cp(peer, s_y).start)
-            else:
-                if not y_block:
-                    for d in range(1, c.tp):
-                        peer = coll._peer(d)
-                        pl.when(peer * Rc < n_live)(y_block_cp(peer).start)
-                else:
-                    # Blocks no expert closed (n_u = 0: every live row routed to no valid
-                    # expert, e.g. NaN scores) still go out, or the waits below never end.
-                    def send_rem(nb, carry_):
-                        owner = blk_owner(nb)
-                        pl.when(owner * Rc < n_live)(y_block_cp(owner).start)
-                        return carry_
+            if not y_block:
+                for d in range(1, c.tp):
+                    peer = coll._peer(d)
+                    pl.when(peer * Rc < n_live)(y_block_cp(peer).start)
+            if not defer_y_send:
+                for d in range(1, c.tp):
+                    peer = coll._peer(d)
+                    pl.when(peer * Rc < n_live)(y_block_cp(peer).wait_send)
+            if vy == 1:
+                pl.when(my_live)(ly_cp.wait)
 
-                    jax.lax.fori_loop(nb_sent, c.tp - 1, send_rem, 0)
-                if not defer_y_send:
-                    for d in range(1, c.tp):
-                        peer = coll._peer(d)
-                        pl.when(peer * Rc < n_live)(y_block_cp(peer).wait_send)
-                if vy == 1:
-                    pl.when(my_live)(ly_cp.wait)
-
-                @pl.when(my_live)
-                def _():
-                    for d in range(1, c.tp):
-                        y_block_cp(coll._peer(d)).wait_recv()
+            @pl.when(my_live)
+            def _():
+                for d in range(1, c.tp):
+                    y_block_cp(coll._peer(d)).wait_recv()
 
         else:
             # every peer's rows for this device's live rows: K slots of each, landed
@@ -2632,110 +2275,24 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
     with _scope("combine"):
         pw = smr[SMALL["post_expert_w"] : SMALL["post_expert_w"] + 1, :He]
-        if not active_ycu and not use_mxu_combine:
+        if not active_ycu:
             if win == Rc:
                 w0, w_off = pl.multiple_of(me * Rc, 8), 0
             else:
                 w0 = pl.multiple_of(jnp.minimum((me * Rc) // 8 * 8, R - win), 8)
                 w_off = me * Rc - w0
-            _fill_wk_s(w0)
+            wmine = S["wsel_v"][pl.ds(w0, win), pl.ds(0, K)]  # [win, K]
+            wk = jnp.concatenate(
+                [wmine[:, k : k + 1][:, :, None] for k in range(K)], axis=1
+            )
+            S["wk_s"][...] = jnp.broadcast_to(wk, (win, K, LANE))
         if vy >= 2:
             y_slabs = (
                 (4, 5, 6)
                 if (use_pair_y and c.tiled_pair_y >= 2)
                 else ((4, 5, 6, 7) if use_pair_y else tuple(range(c.tp)))
             )
-            if use_mxu_combine:
-                pw_row = SMALL["post_expert_w"]
-                w2_stage = S["w2"].at[0].bitcast(f32)
-                y_peers = (
-                    [coll._peer(d) for d in range(1, c.tp)] if skip_own_y_copy else None
-                )
-
-                def _combine_sub_row(g_row0, sub, sub_carry_):
-                    r = g_row0 + sub
-                    if skip_own_y_copy:
-                        ysum_tiles = _add_unpacked_y_tiles(
-                            None, S["ysend"].at[me * Rc + r], c
-                        )
-                        for pd_ in y_peers:
-                            ysum_tiles = _add_unpacked_y_tiles(
-                                ysum_tiles, pad_y.at[pd_, r], c
-                            )
-                    else:
-                        ysum_tiles = None
-                        for d in y_slabs:
-                            ysum_tiles = _add_unpacked_y_tiles(
-                                ysum_tiles, pad_y.at[d, r], c
-                            )
-                    _combine_row_to_yn_f32(
-                        ysum_tiles,
-                        me * Rc + r < n_live,
-                        smr,
-                        pw_row,
-                        w2_stage,
-                        sub * K,
-                        c,
-                    )
-                    return sub_carry_
-
-                if y_stripe_pipe:
-                    stripes_per_g = 8 // y_r_str
-
-                    def combine_group8_striped(g, carry_):
-                        g_row0 = pl.multiple_of(g * 8, 8)
-                        for sub_s in range(stripes_per_g):
-                            s_y = g * stripes_per_g + sub_s
-
-                            @pl.when(my_live)
-                            def _(s_y=s_y):
-                                cp = y_stripe_wait_cp(s_y)
-                                for _ in range(c.tp - 1):
-                                    cp.wait_recv()
-
-                            jax.lax.fori_loop(
-                                sub_s * y_r_str,
-                                (sub_s + 1) * y_r_str,
-                                lambda sub, sc: _combine_sub_row(g_row0, sub, sc),
-                                0,
-                            )
-                        _mxu_combine_group8_pack_u(
-                            w2_stage,
-                            S["wsel_v"],
-                            me * Rc + g_row0,
-                            u_dst,
-                            g_row0,
-                            c,
-                        )
-                        if stream_u_in_combine:
-                            u_stripe_start(g)
-                        return carry_
-
-                    jax.lax.fori_loop(0, Rc // 8, combine_group8_striped, 0)
-                else:
-
-                    def combine_group8(g, carry_):
-                        g_row0 = pl.multiple_of(g * 8, 8)
-                        jax.lax.fori_loop(
-                            0,
-                            8,
-                            lambda sub, sc: _combine_sub_row(g_row0, sub, sc),
-                            0,
-                        )
-                        _mxu_combine_group8_pack_u(
-                            w2_stage,
-                            S["wsel_v"],
-                            me * Rc + g_row0,
-                            u_dst,
-                            g_row0,
-                            c,
-                        )
-                        if stream_u_in_combine:
-                            u_stripe_start(g)
-                        return carry_
-
-                    jax.lax.fori_loop(0, Rc // 8, combine_group8, 0)
-            elif c.combine_loop:
+            if c.combine_loop:
                 pw_row = SMALL["post_expert_w"]
                 y_peers = (
                     [coll._peer(d) for d in range(1, c.tp)] if skip_own_y_copy else None
@@ -2762,35 +2319,17 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         smr,
                         pw_row,
                         S["wk_s"][w_off + r, :, 0:1],
-                        u_dst,
+                        S["u_send"],
                         r,
                         c,
                     )
-                    if stream_u_in_combine and (not y_stripe_pipe or y_r_str > 8):
+                    if stream_u_in_combine:
                         pl.when(jnp.bitwise_and(r, 7) == 7)(
                             lambda: u_stripe_start(jax.lax.shift_right_logical(r, 3))
                         )
                     return carry_
 
-                if y_stripe_pipe:
-                    for s_y in range(y_n_stripes):
-
-                        @pl.when(my_live)
-                        def _(s_y=s_y):
-                            cp = y_stripe_wait_cp(s_y)
-                            for _ in range(c.tp - 1):
-                                cp.wait_recv()
-
-                        jax.lax.fori_loop(
-                            s_y * y_r_str,
-                            (s_y + 1) * y_r_str,
-                            combine_vmem_row,
-                            0,
-                        )
-                        if stream_u_in_combine and ((s_y + 1) * y_r_str) % 8 == 0:
-                            u_stripe_start(((s_y + 1) * y_r_str) // 8 - 1)
-                else:
-                    jax.lax.fori_loop(0, Rc, combine_vmem_row, 0)
+                jax.lax.fori_loop(0, Rc, combine_vmem_row, 0)
             else:
                 ysum = _unpack_y(pad_y[y_slabs[0]], c)  # [Rc, K, He]
                 for d in y_slabs[1:]:
@@ -2813,7 +2352,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     )
                 )
                 u = jnp.sum(ynorm * wk_rc, axis=1)  # [Rc, He]
-                u_dst[...] = _pack_u(u, c)
+                S["u_send"][...] = _pack_u(u, c)
         else:
             # pad_y rows stream through a ring of NB buffers of YP parts per row (tp / YP
             # sources each), NB - 1 parts in flight: one row ahead left the DMA latency
@@ -2889,10 +2428,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
     if can_fuse_u_unpool:
         u_w = u_words(c)
-        d1_m = jnp.where(core_u == 0, 2, 1)
-        d2_m = jnp.where(core_u == 0, 1, 2)
-        k1_u = 2 * jnp.bitwise_xor(chip_u, d1_m) + core_u
-        k2_u = 2 * jnp.bitwise_xor(chip_u, d2_m) + core_u
+        k1_u = 2 * jnp.bitwise_xor(chip_u, 1) + core_u
+        k2_u = 2 * jnp.bitwise_xor(chip_u, 2) + core_u
         k3_u = 2 * jnp.bitwise_xor(chip_u, 3) + core_u
 
         def u_wait_recv(rk):
@@ -2913,315 +2450,192 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 device_id=(partner_u,),
             ).start()
 
+        def u_drain_sends():
+            for _ in range(3):
+                pltpu.make_async_remote_copy(
+                    src_ref=S["u_send"],
+                    dst_ref=S["pad_u"].at[me],
+                    send_sem=S["coll_ssems"].at[ik_u],
+                    recv_sem=S["u_rsems"].at[me],
+                    device_id=(me,),
+                ).wait_send()
+            for _ in range(4):
+                pltpu.make_async_remote_copy(
+                    src_ref=S["u_send"],
+                    dst_ref=S["pad_u"].at[me],
+                    send_sem=S["pair_ssems"].at[ik_u],
+                    recv_sem=S["u_rsems"].at[me],
+                    device_id=(partner_u,),
+                ).wait_send()
+
         if not stream_u_in_combine:
             u_whole_start()
 
         pad_u_flat = S["pad_u"].reshape(R, u_w)
         wunpool_sc = smr[SMALL["wunpool_s"] : SMALL["wunpool_s"] + 1, pl.ds(0, Hl)]
-        int8_u = bool(coll_fp8_mode() >= 1)
-        # Half-pipelined u_ag -> unpool_mv only pays off when R//2 >= 128 (full MXU tile);
-        # at R=128 (half_r=64), splitting w0/w1 reloads weights twice for half-width tiles.
-        u_half_pipe = bool(int8_u and R >= 256 and Rc % RT == 0 and ws.depth >= 2)
         with _scope("u_ag"):
-            if u_half_pipe:
-                # Receive our 3 cross-chip peers in arrival order and launch the 3 D2D
-                # relays; overlap those relays with the first half of unpool_mv on our
-                # 4 already-ready same-core slots.
-                u_wait_recv(k1_u)
-                u_relay_start(k1_u)
-                u_wait_recv(k2_u)
-                u_relay_start(k2_u)
-                u_wait_recv(k3_u)
-                u_relay_start(k3_u)
-            else:
-                u_wait_recv(k1_u)
-                u_relay_start(k1_u)
-                u_wait_recv(k2_u)
-                u_relay_start(k2_u)
-                u_wait_recv(k3_u)
-                u_relay_start(k3_u)
-                u_wait_recv(partner_u)
-                u_wait_recv(jnp.bitwise_xor(k1_u, 1))
-                u_wait_recv(jnp.bitwise_xor(k2_u, 1))
-                u_wait_recv(jnp.bitwise_xor(k3_u, 1))
-        f_fold = bool(c.fold_f and nxt is not None)
-        f_slot = (
-            me if (coll.can_pair_fold if f_fold else coll.pair_ag >= 1) else tp_rank
-        )
+            u_wait_recv(k1_u)
+            u_relay_start(k1_u)
+            u_wait_recv(k2_u)
+            u_relay_start(k2_u)
+            u_wait_recv(k3_u)
+            u_relay_start(k3_u)
+            u_wait_recv(partner_u)
+            u_wait_recv(jnp.bitwise_xor(k1_u, 1))
+            u_wait_recv(jnp.bitwise_xor(k2_u, 1))
+            u_wait_recv(jnp.bitwise_xor(k3_u, 1))
         with _scope("unpool_mv"):
-            if u_half_pipe:
-                # Both w0 (t0_u) and w1 (t1_u) are already prefetched in ws.buf (depth >= 2).
-                # Running all 4 K-chunks + pack_f on our 4 already-ready same-core slots
-                # overlaps the entire first half of unpool_mv with the 3 D2D relays and
-                # partner skew, while accumulating contiguously into S["acc"][:R//2].
+            with _scope("ring_wait"):
+                ws._copy(l, t0_u).wait()
+            w0_ref = ws.buf.at[ws._slot(l, t0_u)].bitcast(dt_u)
+            int8_u = bool(coll_fp8_mode() >= 1)
+            # Chunk rows at R >= 256 so [MR_u, 1024] unpacked bf16 / f32 dots stay
+            # within the ~2.7 MiB VMEM headroom left by ring=4 + depth-5 at 63 MiB.
+            MR_u = 64 if R >= 256 else R
+            if int8_u:
+                # INT8 scaled pad_u layout: [R, He//4] packed 4x i8 bytes + [R, LANE] per-lane f32 scale.
+                # Unpack each 128-lane block directly into bf16 for the MXU dot (zero S["lhs"] round-trip).
                 n_q = He // 4
                 q_tiles = n_q // LANE
-                half_r = R // 2
-                other_u = 1 - core_u
-                with _scope("ring_wait"):
-                    ws._copy(l, t0_u).wait()
-                    ws._copy(l, t1_u).wait()
-                w0_ref = ws.buf.at[ws._slot(l, t0_u)].bitcast(dt_u)
-                w1_ref = ws.buf.at[ws._slot(l, t1_u)].bitcast(dt_u)
-
-                def _unpool_half(c_parity):
-                    # Chunk by 2 chips (64 rows at R=256) so unpacked [64, 1024] bf16
-                    # and [64, 1024] f32 dot temporaries fit inside the ~2.7 MiB VMEM
-                    # headroom left by ring=4 + depth-5 at 63 MiB.
-                    ch_step = 2 if half_r > 64 else 4
-                    for step_idx, (w_ref_u, k0, lsh) in enumerate(
-                        (
-                            (w0_ref, 0, 24),
-                            (w0_ref, 1024, 16),
-                            (w1_ref, 0, 8),
-                            (w1_ref, 1024, 0),
+                for k0, lsh in ((0, 24), (1024, 16)):
+                    for m0 in range(0, R, MR_u):
+                        ms = pl.ds(m0, MR_u)
+                        sc_u = jax.lax.bitcast_convert_type(
+                            pad_u_flat[ms, pl.ds(n_q, LANE)], f32
                         )
-                    ):
-                        for ch0 in range(0, 4, ch_step):
-                            ms = pl.ds(ch0 * Rc, ch_step * Rc)
-                            sc_h = jax.lax.bitcast_convert_type(
-                                jnp.concatenate(
-                                    [
-                                        S["pad_u"][
-                                            2 * ch + c_parity, :, pl.ds(n_q, LANE)
-                                        ]
-                                        for ch in range(ch0, ch0 + ch_step)
-                                    ],
-                                    axis=0,
-                                ),
-                                f32,
-                            )
-                            qb_tiles = []
-                            for t in range(q_tiles):
-                                wt = jax.lax.bitcast_convert_type(
-                                    jnp.concatenate(
-                                        [
-                                            S["pad_u"][
-                                                2 * ch + c_parity,
-                                                :,
-                                                pl.ds(t * LANE, LANE),
-                                            ]
-                                            for ch in range(ch0, ch0 + ch_step)
-                                        ],
-                                        axis=0,
-                                    ),
-                                    jnp.int32,
-                                )
-                                q_i8 = ((wt << lsh) >> 24) if lsh else (wt >> 24)
-                                qb_tiles.append((q_i8.astype(f32) * sc_h).astype(bf16))
-                            qb = jnp.concatenate(qb_tiles, axis=1)
-                            w_k = w_ref_u[pl.ds(k0, 1024), pl.ds(0, Hl)]
-                            part = jnp.dot(qb, w_k, preferred_element_type=f32)
-                            if step_idx > 0:
-                                part = S["acc"][ms, pl.ds(0, Hl)] + part
-                            S["acc"][ms, pl.ds(0, Hl)] = part
-                    for ch in range(4):
-                        for sub in range(Rc // RT):
-                            src_rs = pl.ds(ch * Rc + sub * RT, RT)
-                            dst_rs = pl.ds(
-                                pl.multiple_of((2 * ch + c_parity) * Rc + sub * RT, RT),
-                                RT,
-                            )
-                            S["pad_f"][f_slot, dst_rs] = _pack_hl(
-                                (S["acc"][src_rs, pl.ds(0, Hl)] * wunpool_sc)
-                                .astype(bf16)
-                                .astype(f32),
-                                c,
-                                for_rs=False,
-                            )
-
-                _unpool_half(core_u)
-                u_wait_recv(partner_u)
-                u_wait_recv(jnp.bitwise_xor(k1_u, 1))
-                u_wait_recv(jnp.bitwise_xor(k2_u, 1))
-                u_wait_recv(jnp.bitwise_xor(k3_u, 1))
-                _unpool_half(other_u)
-                ws.refill(l, t0_u, nxt)
-                ws.refill(l, t1_u, nxt)
-            else:
-                with _scope("ring_wait"):
-                    ws._copy(l, t0_u).wait()
-                w0_ref = ws.buf.at[ws._slot(l, t0_u)].bitcast(dt_u)
-                # Chunk rows at R >= 256 so [MR_u, 1024] unpacked bf16 / f32 dots stay
-                # within the ~2.7 MiB VMEM headroom left by ring=4 + depth-5 at 63 MiB.
-                MR_u = 64 if R >= 256 else R
-                if int8_u:
-                    # INT8 scaled pad_u layout: [R, He//4] packed 4x i8 bytes + [R, LANE] per-lane f32 scale.
-                    n_q = He // 4
-                    q_tiles = n_q // LANE
-                    for k0, lsh in ((0, 24), (1024, 16)):
-                        for m0 in range(0, R, MR_u):
-                            ms = pl.ds(m0, MR_u)
-                            sc_u = jax.lax.bitcast_convert_type(
-                                pad_u_flat[ms, pl.ds(n_q, LANE)], f32
-                            )
-                            qb = jnp.concatenate(
-                                [
+                        qb = jnp.concatenate(
+                            [
+                                (
                                     (
                                         (
-                                            (
-                                                jax.lax.bitcast_convert_type(
-                                                    pad_u_flat[
-                                                        ms, pl.ds(t * LANE, LANE)
-                                                    ],
-                                                    jnp.int32,
-                                                )
-                                                << lsh
+                                            jax.lax.bitcast_convert_type(
+                                                pad_u_flat[ms, pl.ds(t * LANE, LANE)],
+                                                jnp.int32,
                                             )
-                                            >> 24
-                                        ).astype(f32)
-                                        * sc_u
-                                    ).astype(bf16)
-                                    for t in range(q_tiles)
-                                ],
-                                axis=1,
-                            )
-                            w0_k = w0_ref[pl.ds(k0, 1024), pl.ds(0, Hl)]
-                            part = jnp.dot(qb, w0_k, preferred_element_type=f32)
-                            if k0 > 0:
-                                part = S["acc"][ms, pl.ds(0, Hl)] + part
-                            S["acc"][ms, pl.ds(0, Hl)] = part
-                else:
-                    for k0 in (0, 1024):
-                        for m0 in range(0, R, MR_u):
-                            ms = pl.ds(m0, MR_u)
-                            w0_k = w0_ref[pl.ds(k0, 1024), pl.ds(0, Hl)]
-                            wu = pad_u_flat[ms, pl.ds(k0, 1024)]
-                            lo = jax.lax.bitcast_convert_type(wu << 16, f32).astype(
-                                bf16
-                            )
-                            part = jnp.dot(lo, w0_k, preferred_element_type=f32)
-                            if k0 > 0:
-                                part = S["acc"][ms, pl.ds(0, Hl)] + part
-                            S["acc"][ms, pl.ds(0, Hl)] = part
-                ws.refill(l, t0_u, nxt)
-                with _scope("ring_wait"):
-                    ws._copy(l, t1_u).wait()
-                w1_ref = ws.buf.at[ws._slot(l, t1_u)].bitcast(dt_u)
-                if int8_u:
-                    for k0, lsh in ((0, 8), (1024, 0)):
-                        for m0 in range(0, R, MR_u):
-                            ms = pl.ds(m0, MR_u)
-                            sc_u = jax.lax.bitcast_convert_type(
-                                pad_u_flat[ms, pl.ds(n_q, LANE)], f32
-                            )
-                            qb = jnp.concatenate(
-                                [
-                                    (
-                                        (
-                                            (
-                                                jax.lax.bitcast_convert_type(
-                                                    pad_u_flat[
-                                                        ms, pl.ds(t * LANE, LANE)
-                                                    ],
-                                                    jnp.int32,
-                                                )
-                                                << lsh
-                                            )
-                                            >> 24
-                                            if lsh
-                                            else (
-                                                jax.lax.bitcast_convert_type(
-                                                    pad_u_flat[
-                                                        ms, pl.ds(t * LANE, LANE)
-                                                    ],
-                                                    jnp.int32,
-                                                )
-                                                >> 24
-                                            )
-                                        ).astype(f32)
-                                        * sc_u
-                                    ).astype(bf16)
-                                    for t in range(q_tiles)
-                                ],
-                                axis=1,
-                            )
-                            w1_k = w1_ref[pl.ds(k0, 1024), pl.ds(0, Hl)]
-                            part = S["acc"][ms, pl.ds(0, Hl)] + jnp.dot(
-                                qb, w1_k, preferred_element_type=f32
-                            )
-                            S["acc"][ms, pl.ds(0, Hl)] = part
-                    ws.refill(l, t1_u, nxt)
-
-                    if c.tile_loops and R >= 64 and R % 32 == 0:
-
-                        def _pack_f_int8_32(t, carry_):
-                            rs = pl.ds(pl.multiple_of(t * 32, 32), 32)
-                            S["pad_f"][f_slot, rs] = _pack_hl(
-                                (S["acc"][rs, pl.ds(0, Hl)] * wunpool_sc)
-                                .astype(bf16)
-                                .astype(f32),
-                                c,
-                                for_rs=False,
-                            )
-                            return carry_
-
-                        jax.lax.fori_loop(0, R // 32, _pack_f_int8_32, 0)
-                    else:
-
-                        def _pack_f_int8(rs, t):
-                            S["pad_f"][f_slot, rs] = _pack_hl(
-                                (S["acc"][rs, pl.ds(0, Hl)] * wunpool_sc)
-                                .astype(bf16)
-                                .astype(f32),
-                                c,
-                                for_rs=False,
-                            )
-
-                        vpads_tiles(_pack_f_int8)
-                else:
-                    for k0 in (0, 1024):
-                        for m0 in range(0, R, MR_u):
-                            ms = pl.ds(m0, MR_u)
-                            w1_k = w1_ref[pl.ds(k0, 1024), pl.ds(0, Hl)]
-                            wu = pad_u_flat[ms, pl.ds(k0, 1024)]
-                            hi = jax.lax.bitcast_convert_type(
-                                wu & jnp.uint32(0xFFFF0000), f32
-                            ).astype(bf16)
-                            part = S["acc"][ms, pl.ds(0, Hl)] + jnp.dot(
-                                hi, w1_k, preferred_element_type=f32
-                            )
-                            if k0 == 0:
-                                S["acc"][ms, pl.ds(0, Hl)] = part
-                            else:
-                                pack_r = min(MR_u, 64)
-                                for r0 in range(0, MR_u, pack_r):
-                                    S["pad_f"][f_slot, pl.ds(m0 + r0, pack_r)] = (
-                                        _pack_hl(
-                                            (part[r0 : r0 + pack_r] * wunpool_sc)
-                                            .astype(bf16)
-                                            .astype(f32),
-                                            c,
-                                            for_rs=False,
+                                            << lsh
                                         )
-                                    )
-                    ws.refill(l, t1_u, nxt)
+                                        >> 24
+                                    ).astype(f32)
+                                    * sc_u
+                                ).astype(bf16)
+                                for t in range(q_tiles)
+                            ],
+                            axis=1,
+                        )
+                        w0_k = w0_ref[pl.ds(k0, 1024), pl.ds(0, Hl)]
+                        part = jnp.dot(qb, w0_k, preferred_element_type=f32)
+                        if k0 > 0:
+                            part = S["acc"][ms, pl.ds(0, Hl)] + part
+                        S["acc"][ms, pl.ds(0, Hl)] = part
+            else:
+                for k0 in (0, 1024):
+                    for m0 in range(0, R, MR_u):
+                        ms = pl.ds(m0, MR_u)
+                        w0_k = w0_ref[pl.ds(k0, 1024), pl.ds(0, Hl)]
+                        wu = pad_u_flat[ms, pl.ds(k0, 1024)]
+                        lo = jax.lax.bitcast_convert_type(wu << 16, f32).astype(bf16)
+                        part = jnp.dot(lo, w0_k, preferred_element_type=f32)
+                        if k0 > 0:
+                            part = S["acc"][ms, pl.ds(0, Hl)] + part
+                        S["acc"][ms, pl.ds(0, Hl)] = part
+            ws.refill(l, t0_u, nxt)
+            u_drain_sends()
+            with _scope("ring_wait"):
+                ws._copy(l, t1_u).wait()
+            w1_ref = ws.buf.at[ws._slot(l, t1_u)].bitcast(dt_u)
+            if int8_u:
+                for k0, lsh in ((0, 8), (1024, 0)):
+                    for m0 in range(0, R, MR_u):
+                        ms = pl.ds(m0, MR_u)
+                        sc_u = jax.lax.bitcast_convert_type(
+                            pad_u_flat[ms, pl.ds(n_q, LANE)], f32
+                        )
+                        qb = jnp.concatenate(
+                            [
+                                (
+                                    (
+                                        (
+                                            jax.lax.bitcast_convert_type(
+                                                pad_u_flat[ms, pl.ds(t * LANE, LANE)],
+                                                jnp.int32,
+                                            )
+                                            << lsh
+                                        )
+                                        >> 24
+                                        if lsh
+                                        else (
+                                            jax.lax.bitcast_convert_type(
+                                                pad_u_flat[ms, pl.ds(t * LANE, LANE)],
+                                                jnp.int32,
+                                            )
+                                            >> 24
+                                        )
+                                    ).astype(f32)
+                                    * sc_u
+                                ).astype(bf16)
+                                for t in range(q_tiles)
+                            ],
+                            axis=1,
+                        )
+                        w1_k = w1_ref[pl.ds(k0, 1024), pl.ds(0, Hl)]
+                        part = S["acc"][ms, pl.ds(0, Hl)] + jnp.dot(
+                            qb, w1_k, preferred_element_type=f32
+                        )
+                        S["acc"][ms, pl.ds(0, Hl)] = part
+                ws.refill(l, t1_u, nxt)
 
-        if f_fold:
-            coll.all_gather_blocks_start(
-                "f", S["pad_f"].at[f_slot], tp_rank, S["f_rsems"], src_in_pad=True
-            )
+                def _pack_f_int8(rs, t):
+                    S["f_send"][rs] = _pack_hl(
+                        (S["acc"][rs, pl.ds(0, Hl)] * wunpool_sc)
+                        .astype(bf16)
+                        .astype(f32),
+                        c,
+                        for_rs=False,
+                    )
+
+                vpads_tiles(_pack_f_int8)
+            else:
+                for k0 in (0, 1024):
+                    for m0 in range(0, R, MR_u):
+                        ms = pl.ds(m0, MR_u)
+                        w1_k = w1_ref[pl.ds(k0, 1024), pl.ds(0, Hl)]
+                        wu = pad_u_flat[ms, pl.ds(k0, 1024)]
+                        hi = jax.lax.bitcast_convert_type(
+                            wu & jnp.uint32(0xFFFF0000), f32
+                        ).astype(bf16)
+                        part = S["acc"][ms, pl.ds(0, Hl)] + jnp.dot(
+                            hi, w1_k, preferred_element_type=f32
+                        )
+                        if k0 == 0:
+                            S["acc"][ms, pl.ds(0, Hl)] = part
+                        else:
+                            pack_r = min(MR_u, 64)
+                            for r0 in range(0, MR_u, pack_r):
+                                S["f_send"][pl.ds(m0 + r0, pack_r)] = _pack_hl(
+                                    (part[r0 : r0 + pack_r] * wunpool_sc)
+                                    .astype(bf16)
+                                    .astype(f32),
+                                    c,
+                                    for_rs=False,
+                                )
+                ws.refill(l, t1_u, nxt)
+
+        if c.fold_f and nxt is not None:
+            coll.all_gather_blocks_start("f", S["f_send"], tp_rank, S["f_rsems"])
         else:
             with _scope("f_ag"):
-                coll.all_gather("f", S["pad_f"].at[f_slot], tp_rank, src_in_pad=True)
-        if not (defer_u_send and nxt is not None):
-            u_drain_sends()
+                coll.all_gather("f", S["f_send"], tp_rank)
     else:
         if vpads:
             u_w = u_words(c)
-            u_wait_send = None
             with _scope("u_ag"):
                 if pipe_u:
                     u_finish()
                     padu = S["pad_u"]
                 else:
-                    padu, u_wait_send = coll.all_gather(
-                        "u",
-                        u_dst,
-                        me,
-                        live=lambda m: m * Rc < n_live,
-                        src_in_pad=bool(u_in_pad or _alias_u_padu(c)),
-                        defer_send=True,
+                    u_src = None if _alias_u_padu(c) else S["u_send"]
+                    padu = coll.all_gather(
+                        "u", u_src, me, live=lambda m: m * Rc < n_live
                     )
                 if c.combine_loop and R % 16 == 0:
 
@@ -3229,7 +2643,15 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         r_ok16 = (
                             r0 + jax.lax.broadcasted_iota(jnp.int32, (16, 1), 0)
                         ) < n_live
-                        u_out = jnp.where(r_ok16, _unpack_u(raw16, c), 0.0).astype(bf16)
+                        u16 = jnp.where(r_ok16, _unpack_u(raw16, c), 0.0)
+                        if use_tiled_fp8_u:
+                            u_sc_vals, u_sc = _scale_fp8_range(u16)
+                            u_out = u_sc_vals.astype(bf16)
+                            S["wsel_v"][pl.ds(r0, 16)] = jnp.broadcast_to(
+                                u_sc, (16, LANE)
+                            )
+                        else:
+                            u_out = u16.astype(bf16)
                         if lhs_3d:
                             for d in range(He // Hl):
                                 S["lhs"][d, pl.ds(r0, 16)] = u_out[
@@ -3244,12 +2666,15 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                             r0 = pl.multiple_of(ch * 16, 16)
                             d = (ch * 16) // Rc
                             sub = pl.multiple_of((ch * 16) % Rc, 16)
-                            r_ok16 = (
-                                r0 + jax.lax.broadcasted_iota(jnp.int32, (16, 1), 0)
-                            ) < n_live
-                            _unpack_u_to_lhs(
-                                padu.at[d, pl.ds(sub, 16)], S["lhs"], r0, r_ok16, c
-                            )
+                            if use_tiled_fp8_u:
+                                _store_u16(r0, padu.at[d][pl.ds(sub, 16)])
+                            else:
+                                r_ok16 = (
+                                    r0 + jax.lax.broadcasted_iota(jnp.int32, (16, 1), 0)
+                                ) < n_live
+                                _unpack_u_to_lhs(
+                                    padu.at[d, pl.ds(sub, 16)], S["lhs"], r0, r_ok16, c
+                                )
                             return carry_
 
                         jax.lax.fori_loop(0, R // 16, u_ag_chunk16, 0)
@@ -3257,17 +2682,24 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
                         def u_ag_pair8(ch, carry_):
                             r0 = pl.multiple_of(ch * 16, 16)
-                            r_ok16 = (
-                                r0 + jax.lax.broadcasted_iota(jnp.int32, (16, 1), 0)
-                            ) < n_live
-                            _unpack_u_pair8_to_lhs(
-                                padu.at[2 * ch],
-                                padu.at[2 * ch + 1],
-                                S["lhs"],
-                                r0,
-                                r_ok16,
-                                c,
-                            )
+                            if use_tiled_fp8_u:
+                                raw16 = jnp.concatenate(
+                                    [padu.at[2 * ch][...], padu.at[2 * ch + 1][...]],
+                                    axis=0,
+                                )
+                                _store_u16(r0, raw16)
+                            else:
+                                r_ok16 = (
+                                    r0 + jax.lax.broadcasted_iota(jnp.int32, (16, 1), 0)
+                                ) < n_live
+                                _unpack_u_pair8_to_lhs(
+                                    padu.at[2 * ch],
+                                    padu.at[2 * ch + 1],
+                                    S["lhs"],
+                                    r0,
+                                    r_ok16,
+                                    c,
+                                )
                             return carry_
 
                         jax.lax.fori_loop(0, R // 16, u_ag_pair8, 0)
@@ -3285,7 +2717,13 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 else:
                     upk = jnp.concatenate([padu[d] for d in range(c.tp)], axis=0)
                     r_ok = jax.lax.broadcasted_iota(jnp.int32, (R, 1), 0) < n_live
-                    u_out = jnp.where(r_ok, _unpack_u(upk, c), 0.0).astype(bf16)
+                    u_all = jnp.where(r_ok, _unpack_u(upk, c), 0.0)
+                    if use_tiled_fp8_u:
+                        u_sc_vals, u_sc = _scale_fp8_range(u_all)
+                        u_out = u_sc_vals.astype(bf16)
+                        S["wsel_v"][...] = jnp.broadcast_to(u_sc, (R, LANE))
+                    else:
+                        u_out = u_all.astype(bf16)
                     if lhs_3d:
                         for d in range(He // Hl):
                             S["lhs"][d] = u_out[:, d * Hl : (d + 1) * Hl]
@@ -3370,45 +2808,32 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             mv_tiled(l, "wunpool", nxt, smr)
 
         if vpads:
-            f_fold = bool(c.fold_f and nxt is not None)
-            f_slot = (
-                me if (coll.can_pair_fold if f_fold else coll.pair_ag >= 1) else tp_rank
-            )
-            if c.combine_loop and (R > 64 or (R >= 32 and coll_fp8_mode() >= 1)):
+            if c.combine_loop and (R > 64 or (R == 64 and coll_fp8_mode() >= 1)):
 
                 def _tile(rs, t):
-                    packed = _pack_hl(
+                    S["f_send"][rs] = _pack_hl(
                         S["acc"][rs, pl.ds(0, Hl)].astype(bf16).astype(f32),
                         c,
                         for_rs=False,
                     )
                     if c.pipe_ag:
-                        S["f_send"][rs] = packed
                         hag_start("f", S["f_send"], S["pad_f"], t, S["fag_tsems"])
-                    else:
-                        S["pad_f"][f_slot, rs] = packed
 
                 vpads_tiles(_tile)
             else:
                 assert not c.pipe_ag
-                S["pad_f"][f_slot] = _pack_hl(
+                S["f_send"][...] = _pack_hl(
                     S["acc"][:, pl.ds(0, Hl)].astype(bf16).astype(f32),
                     c,
                     for_rs=False,
                 )
             if c.pipe_ag:
                 pass  # sent per tile above
-            elif f_fold:
-                coll.all_gather_blocks_start(
-                    "f", S["pad_f"].at[f_slot], tp_rank, S["f_rsems"], src_in_pad=True
-                )
+            elif c.fold_f and nxt is not None:
+                coll.all_gather_blocks_start("f", S["f_send"], tp_rank, S["f_rsems"])
             else:
                 with _scope("f_ag"):
-                    coll.all_gather(
-                        "f", S["pad_f"].at[f_slot], tp_rank, src_in_pad=True
-                    )
-            if u_wait_send is not None:
-                u_wait_send()
+                    coll.all_gather("f", S["f_send"], tp_rank)
         else:
 
             def f_tile(rows, t):
@@ -3420,8 +2845,6 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             for_tiles(f_tile)
 
     if defer_y_send:
-        # Under y_stripe_pipe, y_n_stripes * y_r_str == Rc rows share tc_ssems["y"],
-        # so one Rc-row y_block_cp wait_send per live peer drains all of its stripes.
         for d in range(1, c.tp):
             peer = coll._peer(d)
             pl.when(peer * Rc < n_live)(y_block_cp(peer).wait_send)
