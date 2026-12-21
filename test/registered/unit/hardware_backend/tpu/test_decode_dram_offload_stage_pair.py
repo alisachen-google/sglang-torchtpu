@@ -628,15 +628,53 @@ class TestPipelinePrefillAgainstTensorParallelDecode(CustomTestCase):
         self.assertIn((0, ["rid-7"]), pair.popped)
         self.assertIn((1, ["rid-7"]), pair.popped)
 
-        # The decode's pin goes once the request left its queues.
+        # The decode's pin goes once the request left its queues. (In host
+        # pools this small the branch is at once the next to leave again:
+        # the test below follows the stages' side.)
         self.assertTrue(pair.holds()[1])
         pair.decode.queue.queue.clear()
         pair.decode_step()
-        self.assertEqual(pair.holds(), ([False, False], False))
-        # What was just recalled is not pushed back at that length.
+        self.assertFalse(pair.holds()[1])
+
+    def test_a_recalled_branch_is_pushed_again_before_it_leaves(self):
+        """The whole way round. The decode drops first what a request took
+        back, so the prefill pushes the branch again once it is cold; the
+        decode still has every page, reads none, and holds the only copy
+        that is kept again."""
+        pair = _Pair(self)
+        self._stored_then_returning(pair)
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        pair.stage_transfers("received")
+        pair.decode_transfers("sent")
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        landing = pair.decode.extension.landing
+        self.assertEqual(landing.store.stats["handed_back"], 1)
+        (leaf,) = landing.store._leaves
+        self.assertLess(leaf.stamp, 0)
+        for stage in pair.stages:
+            self.assertEqual(host_hit(stage.cache, self.SESSION), 16)
+        reads = [len(pair.decode_pool(i).reads) for i in range(len(pair.stages))]
+        # The request left the stages: its branch is what host eviction takes
+        # next. Proposed at the length it was pushed at before, it is a new
+        # proposal, begun on every stage.
         pair.ring_step(LAG + 3)
         self.assertEqual(
-            [s.extension.workers.push.stats["started"] for s in pair.stages], [1, 1]
+            [s.extension.workers.push.stats["started"] for s in pair.stages], [2, 2]
+        )
+        pair.decode_step()
+        self.assertEqual(landing.stats["held"], 1)
+        self.assertEqual(
+            [len(pair.decode_pool(i).reads) for i in range(len(pair.stages))], reads
+        )
+        self.assertGreater(leaf.stamp, 0)
+        pair.ring_step(LAG + 2)
+        for stage in pair.stages:
+            self.assertEqual(stage.extension.workers.push.stats["stored"], 2)
+        self.assertEqual(pair.holds(), ([False, False], False))
+        # Stored, it is not proposed a third time.
+        pair.ring_step(LAG + 3)
+        self.assertEqual(
+            [s.extension.workers.push.stats["started"] for s in pair.stages], [2, 2]
         )
 
     def test_the_decode_builds_its_stage_pools_at_the_first_request(self):
@@ -1076,6 +1114,12 @@ class TestHybridModelWithAWindowedDraftBehindEightRanks(CustomTestCase):
         # The decode's pin goes once the request left its queues.
         pair.decode.queue.queue.clear()
         pair.decode_step()
+        self.assertFalse(pair.holds()[1])
+        # The stages push the branch again (the pool is small enough for it to
+        # be the next to leave); the decode has it and reads nothing.
+        pair.ring_step(LAG + 2)
+        landing = pair.decode.extension.landing
+        self.assertEqual(landing.stats["held"], 1)
         self.assertEqual(pair.holds(), ([False] * self.STAGES, False))
 
     def test_every_draft_sidecar_a_stage_may_have_fits_its_announcement(self):
@@ -1802,9 +1846,7 @@ class TestStagePushesWhatIsAboutToLeave(_StagePushOpsFixture, CustomTestCase):
         # a lead that reaches both the branch is pushed again.
         self.assertEqual(self._leaves(self.ops.pick(4)), [self.b_leaf])
         with tpu_envs.SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS.override(32):
-            self.assertEqual(
-                self._leaves(self.ops.pick(4)), [self.b_leaf, self.a_leaf]
-            )
+            self.assertEqual(self._leaves(self.ops.pick(4)), [self.b_leaf, self.a_leaf])
 
     def test_a_recalled_branch_is_the_stages_again(self):
         self.ops.note_decode_of(pushed_req(room=5, tokens=self.a), recalled=True)
@@ -2089,14 +2131,16 @@ class TestTrace(CustomTestCase):
             (first["room"], first["sid"], first["prompt"], first["recalled"]),
             ("1", sid, "16", "0"),
         )
-        (begun,) = by_name["push_begun"]
+        # The recalled branch is proposed again at once in a pool this small:
+        # the first of each is the push that stored it.
+        begun = by_name["push_begun"][0]
         self.assertEqual(
             (begun["sid"], begun["len"], begun["pages"]), (sid, "16", "16")
         )
-        (done,) = by_name["push_done"]
+        done = by_name["push_done"][0]
         self.assertEqual((done["sid"], done["stored"]), (sid, "1"))
         # The decode's side of the push, under the same name.
-        (landed,) = by_name["store_push"]
+        landed = by_name["store_push"][0]
         self.assertEqual(
             (landed["sid"], landed["len"], landed["result"], landed["new_pages"]),
             (sid, "16", "stored", "16"),

@@ -275,10 +275,12 @@ class StagePushOps:
         self._routes = weakref.WeakKeyDictionary()
         self._pushed_len = weakref.WeakKeyDictionary()
         self._pushes: Dict[int, _PushState] = {}
-        # Nodes of the paths the decode holds: of a stored push and of a
-        # recalled prefix. A leaf among them is what eviction left of such a
-        # path; its pages are on the decode already.
+        # Nodes of the paths the decode holds: of a stored push, until a
+        # request takes the branch back. A leaf among them is what eviction
+        # left of such a path; its pages are on the decode already.
         self._covered = weakref.WeakSet()
+        # Leaf -> how many requests took it back from the decode.
+        self._taken_back = weakref.WeakKeyDictionary()
         # The decodes this stage told its pool layouts.
         self._announced: set = set()
         self._push_while_idle = tpu_envs.SGLANG_PD_OFFLOAD_PUSH_WHILE_IDLE.get()
@@ -395,8 +397,14 @@ class StagePushOps:
             # recalled or not, it drops first when it needs room. So the branch
             # counts as held here alone and is pushed again before it leaves;
             # a push of what the store still has moves only its new end.
-            self._pushed_len.pop(node, None)
+            pushed = self._pushed_len.pop(node, None) is not None
             self._covered.difference_update(path_nodes(self._ctx.cache, node))
+            if pushed or on_decode:
+                # Pushed again with the content and length of an earlier
+                # push (a recalled branch is a new node with both), it is a
+                # new proposal: a key whose verdict keeps coming is applied
+                # once.
+                self._taken_back[node] = self._taken_back.get(node, 0) + 1
         if node is not None and peers is not None:
             self._routes[node] = peers
 
@@ -408,6 +416,7 @@ class StagePushOps:
         self._covered.clear()
         self._keys.clear()
         self._declined.clear()
+        self._taken_back.clear()
 
     # ----- ops ---------------------------------------------------------------------
 
@@ -439,8 +448,7 @@ class StagePushOps:
             return tokens, 0
         windows = max(
             prefill_dram_victim_pusher._PUSH_SWA_FREE_WINDOWS,
-            int(_PUSH_LEAD_POOL_FRACTION * ctx.swa_host_pool.size)
-            // ctx.window_tokens,
+            int(_PUSH_LEAD_POOL_FRACTION * ctx.swa_host_pool.size) // ctx.window_tokens,
         )
         return tokens, windows
 
@@ -538,7 +546,9 @@ class StagePushOps:
         # A push after a decline is a new proposal: a key whose verdict keeps
         # coming is applied once.
         tries = self._declined.get(node, 0)
-        return cached[1] + (f":r{tries}" if tries else ""), cached[2]
+        taken = self._taken_back.get(node, 0)
+        key = cached[1] + (f":t{taken}" if taken else "")
+        return key + (f":r{tries}" if tries else ""), cached[2]
 
     def _held_whole(self, node: Any) -> Optional[int]:
         """The tokens of a leaf's path when it is whole in host RAM with its
