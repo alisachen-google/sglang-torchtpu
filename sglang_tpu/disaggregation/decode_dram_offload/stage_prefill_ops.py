@@ -151,6 +151,19 @@ class PageByteCheck:
         return mismatched
 
 
+def _lay_out_windows(windows: List[Tuple[int, List[int]]]) -> List[int]:
+    """The SWA host pages of a push that brings ``windows``, each (pages of
+    the branch it ends after, its pages): the window page of every page of
+    the branch that a window covers, in the order of the branch and each
+    once. Windows that overlap name the same host page for a page they
+    share, and a host read names a page once."""
+    by_page: Dict[int, int] = {}
+    for end, pages in windows:
+        for page, host_page in zip(range(end - len(pages), end), pages):
+            by_page.setdefault(page, host_page)
+    return [by_page[page] for page in sorted(by_page)]
+
+
 def _with_windows(key: str, ends: Tuple[int, ...]) -> str:
     """The stages must bring the same windows of a branch: part of its key."""
     if not ends:
@@ -597,11 +610,20 @@ class StagePushOps:
         """(pages it ends after, its SWA host pages) of every window that
         ends at a node end inside the path of ``leaf`` and is whole in host
         RAM, at least ``_WINDOW_SPACING_TOKENS`` or one
-        to a resume stride apart. A hybrid model
+        to a resume stride apart, and of every one that ends inside the
+        window at the end of the branch. A hybrid model
         resumes only where a window ends: pushed with the branch, these let
         a request that shares only its beginning resume from it. The
         prefill keeps upstream's window of every evicted node, so they are
-        there to send; none can be computed later from the pages alone."""
+        there to send; none can be computed later from the pages alone.
+
+        Those inside the last window are where the turn before ended: the
+        next turn shares the prompt up to its last pages, not to its end,
+        so it leaves the branch there, and with the window at the end alone
+        it found none on all of the branch (seen live: prompts of up to
+        373K tokens computed whole). They share their pages with the window
+        at the end (``_lay_out_windows``), so all of them together cost
+        less than one window."""
         ctx = self._ctx
         if not self._window_checkpoints:
             return []
@@ -609,17 +631,15 @@ class StagePushOps:
         # last of the stretch), or the first branches would take every window
         # of the decode's store.
         stride = getattr(ctx.cache.tree_core, "swa_resume_stride", 0)
-        found, depth, last = [], 0, 0
+        found, in_last_window, depth, last = [], [], 0, 0
         nodes = path_nodes(ctx.cache, leaf)
         total = sum(len(node.key) for node in nodes)
         for node in reversed(nodes[1:]):
             depth += len(node.key)
-            if (
-                depth < ctx.window_tokens
-                or (not stride and depth - last < _WINDOW_SPACING_TOKENS)
-                # Not into the window at the end of the branch.
-                or total - depth < ctx.window_tokens
-            ):
+            if depth < ctx.window_tokens:
+                continue
+            near_end = total - depth < ctx.window_tokens
+            if not near_end and not stride and depth - last < _WINDOW_SPACING_TOKENS:
                 continue
             pages = host_pages(
                 ctx.cache,
@@ -628,12 +648,16 @@ class StagePushOps:
                 component=ComponentType.SWA,
                 tail_tokens=ctx.window_tokens,
             )
-            if pages is not None:
-                if stride and found and (depth - 1) // stride == (last - 1) // stride:
-                    found.pop()
-                found.append((depth // ctx.page_size, pages))
-                last = depth
-        return found
+            if pages is None:
+                continue
+            if near_end:
+                in_last_window.append((depth // ctx.page_size, pages))
+                continue
+            if stride and found and (depth - 1) // stride == (last - 1) // stride:
+                found.pop()
+            found.append((depth // ctx.page_size, pages))
+            last = depth
+        return found + in_last_window
 
     def _in_use(self, node: Any) -> bool:
         """Whether a running request holds the leaf: a tree lock, taken and
@@ -1019,10 +1043,9 @@ class StagePushOps:
                 return False
             self.stats["staged"] += 1
         path, pages, swa_pages = self._pages_of(node)
-        # The windows that end inside the branch go first, then the one at
-        # its end.
+        # The windows that end inside the branch, and the one at its end.
         inside = self._windows_inside(node) if swa_pages else []
-        windows = [page for _, window in inside for page in window] + swa_pages
+        windows = _lay_out_windows(inside + [(len(pages), swa_pages)])
         window_ends = [end for end, _ in inside] + [len(pages)] if inside else []
         # Not again at this length, stored or not.
         self._pushed_len[node] = len(path)
@@ -1046,6 +1069,11 @@ class StagePushOps:
                 pages=len(pages),
                 swa_pages=len(windows),
                 windows=len(inside) + bool(swa_pages),
+                # Of those, the ones that end inside the last window.
+                in_last_window=sum(
+                    (len(pages) - end) * ctx.page_size < ctx.window_tokens
+                    for end, _ in inside
+                ),
                 pushes_inflight=len(self._pushes),
             )
         uuid = prefill_dram_victim_pusher._transfer_uuid(self._namespace, seq)

@@ -18,7 +18,15 @@ How: the decode keeps one host-only pool per source stage, in that stage's
 A branch is stored as a path of pages, shared with the branches that begin the
 same way. A hybrid sliding-window model resumes a branch only where a window
 ends, so a window (its own pool, its own ids) hangs off the last page of each
-pushed length.
+pushed length. Two windows of a path that overlap share the ids of the pages
+they both cover.
+
+A request that leaves a branch before its end resumes at the last window above
+where it leaves, as on the tensor-parallel pairing, where the decode's radix
+cache keeps the window of every pushed length until its window pool needs the
+room. So here: a window that a later one in its resume stride supersedes stays
+while window ids are idle, and is given back, least recently used first,
+before anything is evicted for a window.
 
 This module holds no transport and no torch; ``decide`` methods are
 deterministic so that ranks applying the same calls hold the same state.
@@ -31,7 +39,7 @@ import struct
 import sys
 from array import array
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Hashable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Hashable, Iterable, List, Optional, Sequence, Tuple
 
 # Arbitrary: full pages the store holds per page of sliding window, i.e. a
 # stored branch is taken to be this many windows long. A fixed share of the
@@ -130,6 +138,8 @@ class _Page:
     window: Optional[List[int]] = None
     stamp: int = 0
     pins: int = 0
+    # Offers that hold the window that ends with this page.
+    window_pins: int = 0
     # Reserved for a landing whose reads have not settled: not offered.
     landing: bool = False
     # A landing in flight brings the window that ends with this page.
@@ -140,8 +150,8 @@ class _Page:
 class Landing:
     """Pages reserved for a pushed branch. ``new_pages`` receive the pushed
     pages from ``first_new_page`` on; the store already holds the ones before.
-    ``window`` receives the pushed window, None if it is held or none came;
-    a branch shorter than a window fills only the first ids of it."""
+    ``window`` is the window at the branch's end, None if it is held or none
+    came; a branch shorter than a window fills only the first ids of it."""
 
     end: _Page
     first_new_page: int
@@ -153,6 +163,11 @@ class Landing:
     # of the branch can resume.
     checkpoints: List[Tuple[int, List[int]]] = field(default_factory=list)
     _checkpoint_nodes: List[_Page] = field(default_factory=list)
+    # (page of the branch counted from 0, id in the window pool) of every
+    # window page the landing reads, each once: windows that overlap share
+    # the ids of the pages they share, and a page that a stored window of the
+    # path holds is not read again.
+    window_reads: List[Tuple[int, int]] = field(default_factory=list)
 
 
 @dataclass
@@ -239,6 +254,12 @@ class StageLayoutStore:
         self.resume_stride_pages = resume_stride_pages
         self._pages = _Ids(pages)
         self._windows = _Ids(windows * window_pages)
+        # Windows that hold each window id in use: more than one where
+        # windows of a path overlap.
+        self._window_refs: Dict[int, int] = {}
+        # Pages whose window a commit found superseded (_note_superseded):
+        # what _reclaim_spares looks at.
+        self._spares: set = set()
         self._roots: Dict[bytes, Dict[bytes, _Page]] = {}
         # Pages without children: where eviction starts.
         self._leaves: set = set()
@@ -256,9 +277,11 @@ class StageLayoutStore:
                 "reused_pages",
                 "evicted_pages",
                 "evicted_windows",
-                # Windows given back because a later one on the same path
-                # ends in the same resume stride.
+                # Windows given back, when ids were needed, because a later
+                # one on the same path ends in the same resume stride.
                 "superseded_windows",
+                # Requests that resumed at such a window while it was kept.
+                "resumed_at_spare",
                 # Offers: the prefill took the branch back, so the copy here
                 # goes first when room is needed.
                 "handed_back",
@@ -315,12 +338,13 @@ class StageLayoutStore:
     ) -> Optional[Landing]:
         """Reserve pages for a pushed branch of whole pages, evicting the
         least recently used branches for room. None, with nothing changed
-        beyond evictions, when the branch brings nothing new, when it meets a
-        landing in flight, or when room cannot be made.
+        beyond what was given up for room, when the branch brings nothing
+        new, when it meets a landing in flight, or when room cannot be made.
 
         ``window_ends``: page counts inside the branch at which the push also
-        brings a window. Each is reserved while window ids are free and the
-        page has none; nothing is evicted for them."""
+        brings a window. Each is reserved while the page has none and window
+        ids are free, or a superseded window can be given back for them;
+        nothing is evicted for them."""
         if with_window and not self.window_pages:
             raise ValueError("this store holds no sliding windows")
         digests = self._digests_of(scope, tokens)
@@ -347,18 +371,26 @@ class StageLayoutStore:
         if held == len(digests) and not want_window:
             self._touch(path[-1])
             return None
+        # The pages of the window at the end that a stored window of the path
+        # holds are shared, and held from here on: the room made below is
+        # then for the rest, and does not take them.
+        shared = self._held_window_pages(path, len(digests), {}) if want_window else {}
+        self._hold(shared.values())
         # The held prefix must survive the evictions that make room for the rest.
         for node in path:
             node.pins += 1
         try:
-            if not self._make_room(
-                len(digests) - held, self.window_pages if want_window else 0
-            ):
-                self.stats["no_room"] += 1
-                return None
+            roomy = self._make_room(
+                len(digests) - held,
+                self.window_pages - len(shared) if want_window else 0,
+            )
         finally:
             for node in path:
                 node.pins -= 1
+        if not roomy:
+            self._release(shared.values())
+            self.stats["no_room"] += 1
+            return None
         new_pages = self._pages.take(len(digests) - held)
         parent = path[-1] if path else None
         level = parent.children if parent else self._roots[_root_digest(scope)]
@@ -379,30 +411,107 @@ class StageLayoutStore:
         end = parent
         # Pinned until the landing commits or aborts.
         self._pin(end)
-        if want_window:
-            end.window_landing = True
         landing = Landing(
             end=end,
             first_new_page=held,
             new_pages=new_pages,
-            window=self._windows.take(self.window_pages) if want_window else None,
+            window=None,
             _new_nodes=new_nodes,
         )
+        # Page of the branch -> the window id this landing has for it.
+        planned: Dict[int, int] = {}
+        if want_window:
+            end.window_landing = True
+            landing.window = self._take_window(len(digests), shared, landing, planned)
         nodes = path + new_nodes
         for count in window_ends if with_window else ():
             if not self.window_pages <= count < len(nodes):
                 continue
             node = nodes[count - 1]
-            if (
-                node.window is not None
-                or node.window_landing
-                or self._windows.free() < self.window_pages
-            ):
+            if node.window is not None or node.window_landing:
+                continue
+            shared = self._held_window_pages(nodes, count, planned)
+            self._hold(shared.values())
+            fresh = self.window_pages - len(shared)
+            # Not from this path, which the landing pins: the push may bring
+            # those again further on.
+            self._reclaim_spares(fresh, pinned_too=False)
+            if self._windows.free() < fresh:
+                self._release(shared.values())
                 continue
             node.window_landing = True
-            landing.checkpoints.append((count, self._windows.take(self.window_pages)))
+            landing.checkpoints.append(
+                (count, self._take_window(count, shared, landing, planned))
+            )
             landing._checkpoint_nodes.append(node)
         return landing
+
+    def _window_pages_of(self, count: int) -> range:
+        """The pages of a branch, counted from 0, that the window ending
+        after ``count`` of them covers."""
+        return range(max(0, count - self.window_pages), count)
+
+    def _held_window_pages(
+        self, nodes: Sequence[_Page], count: int, planned: Dict[int, int]
+    ) -> Dict[int, int]:
+        """Page of the branch -> window id, for the pages of the window that
+        ends after ``count`` pages which a window of the path already holds:
+        one a landing in progress takes (``planned``), or one stored on
+        ``nodes``, the path's pages in order. A page of a path holds the same
+        KV whichever window brought it, so the two windows share its id."""
+        wanted = self._window_pages_of(count)
+        held: Dict[int, int] = {}
+        reach = min(len(nodes), count + self.window_pages - 1)
+        for end in range(wanted.start + 1, reach + 1):
+            window = nodes[end - 1].window
+            if window is None:
+                continue
+            for page, window_id in zip(self._window_pages_of(end), window):
+                if page in wanted:
+                    held.setdefault(page, window_id)
+        for page in wanted:
+            if page in planned:
+                held[page] = planned[page]
+        return held
+
+    def _take_window(
+        self,
+        count: int,
+        shared: Dict[int, int],
+        landing: Landing,
+        planned: Dict[int, int],
+    ) -> List[int]:
+        """The ids of the window that ends after ``count`` pages: those of
+        ``shared``, which the caller holds for it already, and fresh ones for
+        the other pages, which the landing reads."""
+        fresh = self._windows.take(self.window_pages - len(shared))
+        self._hold(fresh)
+        unused = iter(fresh)
+        ids = []
+        for page in self._window_pages_of(count):
+            window_id = shared.get(page)
+            if window_id is None:
+                window_id = next(unused)
+                landing.window_reads.append((page, window_id))
+            planned[page] = window_id
+            ids.append(window_id)
+        # A branch shorter than a window: the ids it does not fill.
+        ids.extend(unused)
+        return ids
+
+    def _hold(self, window_ids: Iterable[int]) -> None:
+        for window_id in window_ids:
+            self._window_refs[window_id] = self._window_refs.get(window_id, 0) + 1
+
+    def _release(self, window_ids: Iterable[int]) -> None:
+        """One window less holds each id; an id no window holds is free."""
+        for window_id in window_ids:
+            left = self._window_refs[window_id] - 1
+            if left:
+                self._window_refs[window_id] = left
+            else:
+                del self._window_refs[window_id]
+                self._windows.give([window_id])
 
     def _digests_of(self, scope: Hashable, tokens: Sequence[int]) -> List[bytes]:
         """``_page_digests``, kept for the last pushed branch: admitting a push
@@ -458,7 +567,7 @@ class StageLayoutStore:
             node.window, node.window_landing = ids, False
         self._unpin(landing.end)
         self._touch(landing.end)
-        self._drop_superseded_windows(landing.end)
+        self._note_superseded(landing.end)
         self.stats["landed"] += 1
         self.stats["landed_pages"] += len(landing.new_pages)
         self.stats["reused_pages"] += landing.first_new_page
@@ -470,11 +579,11 @@ class StageLayoutStore:
             landing.end.window_landing = False
         for node, (_, ids) in zip(landing._checkpoint_nodes, landing.checkpoints):
             node.window_landing = False
-            self._windows.give(ids)
+            self._release(ids)
         for node in reversed(landing._new_nodes):
             self._drop(node)
         if landing.window is not None:
-            self._windows.give(landing.window)
+            self._release(landing.window)
         self.stats["aborted"] += 1
 
     # ----- recall ----------------------------------------------------------------
@@ -500,6 +609,8 @@ class StageLayoutStore:
             while path and path[-1].window is None:
                 path.pop()
         self.stats["matched"] += bool(path)
+        if path and path[-1] in self._spares and self._superseded(path[-1]):
+            self.stats["resumed_at_spare"] += 1
         if whole is not None:
             self._hand_back(whole)
         elif path:
@@ -545,9 +656,11 @@ class StageLayoutStore:
     def pin(self, match: Match) -> None:
         """Keep an offered prefix until ``unpin``: a prefill may be reading it."""
         self._pin(match.end)
+        match.end.window_pins += 1
 
     def unpin(self, match: Match) -> None:
         self._unpin(match.end)
+        match.end.window_pins -= 1
 
     def has_pins(self) -> bool:
         return self._open_pins > 0
@@ -560,6 +673,8 @@ class StageLayoutStore:
         self._leaves.clear()
         self._pages = _Ids(self._pages.count)
         self._windows = _Ids(self._windows.count)
+        self._window_refs.clear()
+        self._spares.clear()
 
     # ----- internals -------------------------------------------------------------
 
@@ -600,36 +715,71 @@ class StageLayoutStore:
             node.stamp = -self._clock
             node = node.parent
 
-    def _drop_superseded_windows(self, end: _Page) -> None:
-        """Give back the windows above ``end`` that a later window in the same
-        resume stride of this path supersedes. A request that follows the path
+    def _note_superseded(self, end: _Page) -> None:
+        """Note the windows on the path to ``end`` that a later window in the
+        same resume stride supersedes. A request that follows the path
         resumes at its end; one that leaves it earlier resumes at the last
-        window of an earlier stride, and computes less than a stride again.
-        Every turn of a conversation is pushed with the window at its end, a
-        few pages below the one before: kept, those windows fill the pool
-        with a fraction of its pages used. A window stays where paths part,
-        and while an offer or a landing holds it."""
+        window above where it leaves. Every turn of a conversation is pushed
+        with the window at its end, a few pages below the one before: kept
+        for good, those windows filled the pool with a fraction of its pages
+        used (seen live), and given back at once, a request that left a
+        branch a page or two before its end found no window on all of it and
+        computed the whole prompt again (seen live: 23 requests, 3.7M
+        tokens). So they stay while window ids are idle and go first, before
+        any page, when ids are needed (_reclaim_spares). A window stays where
+        paths part."""
         stride = self.resume_stride_pages
         if not stride or not self.window_pages:
             return
+        if end.window is not None and self._superseded(end):
+            # The branch ends inside a longer one.
+            self._spares.add(end)
         later = None
         node = end
         while node is not None:
             if node.window is not None:
                 index = (node.depth - 1) // stride
-                if (
-                    later == index
-                    and len(node.children) == 1
-                    and not node.pins
-                    and not node.landing
-                    and not node.window_landing
-                ):
-                    self._windows.give(node.window)
-                    node.window = None
-                    self.stats["superseded_windows"] += 1
+                if later == index and len(node.children) == 1:
+                    self._spares.add(node)
                 else:
                     later = index
             node = node.parent
+
+    def _superseded(self, node: _Page) -> bool:
+        """Whether a window ends further down the path of ``node``, in the
+        same resume stride and with no other path parting on the way."""
+        stride = self.resume_stride_pages
+        index = (node.depth - 1) // stride
+        while len(node.children) == 1:
+            (node,) = node.children.values()
+            if (node.depth - 1) // stride != index:
+                return False
+            if node.window is not None:
+                return True
+        return False
+
+    def _reclaim_spares(self, window_ids: int, *, pinned_too: bool = True) -> None:
+        """Give back superseded windows until ``window_ids`` ids are free or
+        none is left: of the branch used longest ago first and, of one
+        branch, the one furthest from its end first. Their pages stay. A
+        window an offer holds stays too, and so does one that is no longer
+        superseded, because the window below it went. A pin keeps a path's
+        pages, not these windows; without ``pinned_too`` it keeps them too."""
+        while self._windows.free() < window_ids:
+            spares = [
+                node
+                for node in self._spares
+                if not node.window_pins and (pinned_too or not node.pins)
+            ]
+            if not spares:
+                return
+            node = min(spares, key=lambda n: (n.stamp, n.depth, n.digest))
+            self._spares.discard(node)
+            if node.window is None or not self._superseded(node):
+                continue
+            self._release(node.window)
+            node.window = None
+            self.stats["superseded_windows"] += 1
 
     def _drop(self, node: _Page) -> None:
         level = node.parent.children if node.parent else self._root_level(node)
@@ -638,8 +788,9 @@ class StageLayoutStore:
         if node.parent is not None and not node.parent.children:
             self._leaves.add(node.parent)
         self._pages.give([node.page_id])
+        self._spares.discard(node)
         if node.window is not None:
-            self._windows.give(node.window)
+            self._release(node.window)
             node.window = None
 
     def _root_level(self, node: _Page) -> Dict[bytes, _Page]:
@@ -649,36 +800,50 @@ class StageLayoutStore:
         raise RuntimeError("stage-layout page is in no tree")
 
     def _make_room(self, pages: int, window_ids: int) -> bool:
-        """Evict least recently used unpinned leaves until ``pages`` pages and
-        ``window_ids`` window ids are free. With windows, a leaf left without
-        one cannot be resumed from and goes too."""
+        """Evict least recently used unpinned leaves until ``pages`` pages
+        are free, then free ``window_ids`` window ids: superseded windows
+        first, whose pages stay, then leaves that hold a window."""
         if pages > self._pages.count or window_ids > self._windows.count:
             return False
-        while self._pages.free() < pages or self._windows.free() < window_ids:
-            leaves = [
-                node for node in self._leaves if not node.pins and not node.landing
-            ]
-            if self._windows.free() < window_ids and self._pages.free() >= pages:
-                # Only windows are short: a leaf without one frees none.
-                leaves = [node for node in leaves if node.window is not None]
-            if not leaves:
+        while self._pages.free() < pages:
+            if not self._evict_leaf():
                 return False
-            node = min(leaves, key=lambda n: (n.stamp, n.depth, n.digest))
-            while True:
-                parent = node.parent
-                self.stats["evicted_pages"] += 1
-                self.stats["evicted_windows"] += node.window is not None
-                if self.on_evict is not None:
-                    self.on_evict(node)
-                self._drop(node)
-                if (
-                    not self.window_pages
-                    or parent is None
-                    or parent.children
-                    or parent.pins
-                    or parent.landing
-                    or parent.window is not None
-                ):
-                    break
-                node = parent
+        self._reclaim_spares(window_ids)
+        while self._windows.free() < window_ids:
+            # Only windows are short: a leaf without one frees none.
+            if not self._evict_leaf(with_window=True):
+                return False
         return True
+
+    def _evict_leaf(self, *, with_window: bool = False) -> bool:
+        """Evict the least recently used unpinned leaf (``with_window``: of
+        those that hold a window), and the pages above it up to the next
+        window: with windows, a leaf left without one cannot be resumed from
+        and goes too. False when there is none."""
+        leaves = [
+            node
+            for node in self._leaves
+            if not node.pins
+            and not node.landing
+            and (not with_window or node.window is not None)
+        ]
+        if not leaves:
+            return False
+        node = min(leaves, key=lambda n: (n.stamp, n.depth, n.digest))
+        while True:
+            parent = node.parent
+            self.stats["evicted_pages"] += 1
+            self.stats["evicted_windows"] += node.window is not None
+            if self.on_evict is not None:
+                self.on_evict(node)
+            self._drop(node)
+            if (
+                not self.window_pages
+                or parent is None
+                or parent.children
+                or parent.pins
+                or parent.landing
+                or parent.window is not None
+            ):
+                return True
+            node = parent

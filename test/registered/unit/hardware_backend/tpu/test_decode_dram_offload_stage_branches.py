@@ -257,8 +257,15 @@ class _Decode:
         the header to every rank. ``skip``: stages whose message is lost."""
         stages = stages or self.stages
         pages = len(tokens) // PAGE
-        # One window after the other, as many pages as each has.
-        window = sum(min(end, self.window_pages) for end in window_ends or [pages])
+        # The pages of the branch that the windows cover, each once: a
+        # stage's window host page 5000 * (stage + 1) + p holds page p.
+        covered = sorted(
+            {
+                page
+                for end in window_ends or [pages]
+                for page in range(max(0, end - self.window_pages), end)
+            }
+        )
         header = SimpleNamespace(
             tokens=tokens,
             extra_key=None,
@@ -282,7 +289,7 @@ class _Decode:
                     ack_endpoint=f"stage{stage}",
                     # Each stage's own host page ids of the branch.
                     blocks=[1000 * stage + i for i in range(pages)],
-                    swa_blocks=[5000 * (stage + 1) + i for i in range(window)],
+                    swa_blocks=[5000 * (stage + 1) + page for page in covered],
                     window_ends=tuple(window_ends),
                     uuid=77,
                     address=f"host{stage}",
@@ -513,7 +520,7 @@ class TestSlidingWindow(unittest.TestCase):
         )
         self.assertEqual(
             (window[2], window[3], window[4], window[6]),
-            ("swa1", [10000, 10001], [0, 1], True),
+            ("swa1", [10001, 10002], [0, 1], True),
         )
         self.assertEqual(window[0], "victim:p:1:s1:swa")
         self.assertEqual(
@@ -531,19 +538,21 @@ class TestSlidingWindow(unittest.TestCase):
         self.assertEqual((match.pages, match.window), ([0, 1, 2], [0, 1]))
 
     def test_windows_inside_the_branch_land_with_it_and_are_offered(self):
-        """A stage brings one window after the other; each lands at the ids
-        reserved for the page it ends with, the same on every rank."""
+        """A stage brings the window pages of the pages its windows cover;
+        each lands at the id reserved for its page, the same on every rank."""
         decode = _Decode(ranks=2, stages=2, window_pages=2)
         decode.land(1, _tokens(1, 2, 3, 4, 5), window_ends=[2, 4, 5])
         _, window = decode.channels[1].started
-        # Stage 1's windows that end after 2, 4 and 5 pages, in the order the
-        # index took them: the two inside, then the end.
-        self.assertEqual(window[3], [10000 + i for i in range(6)])
-        self.assertEqual(window[4], [2, 3, 4, 5, 0, 1])
+        # Stage 1's windows that end after 2, 4 and 5 pages cover the five
+        # pages of the branch; the last two overlap and share the fourth.
+        self.assertEqual(window[3], [10000 + page for page in range(5)])
+        self.assertEqual(window[4], [2, 3, 4, 0, 1])
         self.assertEqual(decode.acks(), {"stage0": [True], "stage1": [True]})
         for store in decode.stores():
             match = store.match((None, None), _tokens(1, 2, 9))
             self.assertEqual((match.pages, match.window), ([0, 1], [2, 3]))
+            match = store.match((None, None), _tokens(1, 2, 3, 4, 9))
+            self.assertEqual((match.pages, match.window), ([0, 1, 2, 3], [4, 0]))
             self.assertEqual(
                 len(store.match((None, None), _tokens(1, 2, 3, 4, 5, 6)).pages), 5
             )
@@ -555,8 +564,11 @@ class TestSlidingWindow(unittest.TestCase):
         decode.land(2, _tokens(1, 2, 3, 4, 5, 6), window_ends=[2, 4, 6])
         full, window = decode.channels[0].started
         self.assertEqual(full[4], [3, 4, 5])
-        # Of the three windows the stage brings, the first is held.
-        self.assertEqual((window[3], len(window[4])), ([5002, 5003, 5004, 5005], 4))
+        # Of the three windows the stage brings, the first is held, and so is
+        # the page of the second that the window at the old end covers.
+        self.assertEqual((window[3], window[4]), ([5003, 5004, 5005], [5, 3, 4]))
+        match = decode.stores()[0].match((None, None), _tokens(1, 2, 3, 4, 9))
+        self.assertEqual((match.pages, match.window), ([0, 1, 2, 3], [1, 5]))
 
     def test_stages_that_bring_different_windows_are_not_landed(self):
         decode = _Decode(ranks=2, stages=2, window_pages=2)
@@ -614,7 +626,7 @@ class TestDraftSidecars(unittest.TestCase):
         )
         self.assertEqual(reads[(False, True)][3:5], reads[(False, False)][3:5])
         self.assertEqual(
-            reads[(True, True)][2:5], ("draftswa1", [10000, 10001], [0, 1])
+            reads[(True, True)][2:5], ("draftswa1", [10001, 10002], [0, 1])
         )
         self.assertEqual(reads[(True, True)][0], "victim:p:1:s1:swa:draft")
         decode.settle_reads()

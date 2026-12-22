@@ -963,6 +963,122 @@ class TestHybridWindowTravelsStageByStage(CustomTestCase):
             self.assertEqual(stage.extension.workers.recall.stats["pulls"], 1)
         self.assertIn((1, ["rid-7"]), pair.popped)
 
+    def test_a_sibling_prompt_resumes_where_the_turn_before_ended(self):
+        """A conversation of two turns, the second two pages longer than the
+        first, in every stage's host RAM as the engine leaves it: a node
+        that ends where the first turn ended, with that turn's window, and
+        the second turn's two pages below it. The branch is pushed, the
+        prefill drops it, and a prompt comes that shares all but its last
+        page: the next turn of the conversation, or a sibling call from the
+        same context. It resumes where the first turn ended, from that
+        turn's window (seen live with the window at the end alone: nothing
+        offered, the whole prompt computed again)."""
+        page, window = HYBRID_PAGE, 4 * HYBRID_PAGE
+        # A store of more than the one window the fixture's decode pool buys.
+        with tpu_envs.SGLANG_PD_OFFLOAD_STAGE_STORE_GB.override(1 / 1024):
+            pair = _Pair(self, lambda: hybrid_cache(window=window), page_size=page)
+        session = list(range(14 * page))
+        for stage in pair.stages:
+            for pages in (12, 14):
+                radix_host_ops.insert_host_prefix(
+                    stage.cache,
+                    RadixKey(array("q", session[: pages * page])),
+                    stage.host.alloc(pages * page),
+                    page,
+                    swa_indices=stage.swa_host.alloc(window),
+                )
+            stage.scheduler.waiting_queue.append("serving")
+        # The window pages a stage holds, by the page of the branch: of the
+        # first turn's window (pages 8 to 11), of the second's (10 to 13).
+        leaf = pair.stages[0].cache.tree_core.node_by_id(
+            pair.stages[0]
+            .cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", session))))
+            .best_match_node
+        )
+        swa = ComponentType.SWA
+        held = {}
+        for end, node in ((14, leaf), (12, leaf.parent)):
+            pages = radix_host_ops.host_pages(
+                pair.stages[0].cache,
+                pair.stages[0].swa_host,
+                node,
+                component=swa,
+                tail_tokens=window,
+            )
+            self.assertEqual(len(pages), 4)
+            for at, host_page in zip(range(end - 4, end), pages):
+                self.assertEqual(held.setdefault(at, host_page), host_page)
+        self.assertEqual(sorted(held), [8, 9, 10, 11, 12, 13])
+
+        pair.request(1, session)
+        pair.decode_asks_for(1)
+        pair.ring_step(2 * LAG + 4, ready={"rid-1"})
+        pair.decode_step()
+        landing = pair.decode.extension.landing
+        for index, stage in enumerate(pair.stages):
+            # One registration of the six window pages, each once.
+            (pushed,) = [
+                ids
+                for name, (_, ids) in stage.swa_host.transfer.registrations.items()
+                if name.startswith("victim:")
+            ]
+            self.assertEqual(pushed, [held[at] for at in range(8, 14)])
+            (full,) = landing._pools.transfer(index).reads.values()
+            (swa_read,) = landing._pools.transfer(index, swa=True).reads.values()
+            self.assertEqual(full["local_block_ids"], list(range(14)))
+            self.assertEqual(
+                swa_read["remote_block_ids"], [held[at] for at in range(8, 14)]
+            )
+            # Pages 8 to 13 of the branch, at the store's window ids.
+            self.assertEqual(swa_read["local_block_ids"], [4, 5, 0, 1, 2, 3])
+        pair.decode_transfers("received")
+        pair.stage_transfers("sent")
+        pair.decode_step()
+        pair.ring_step(LAG + 2)
+        store = landing.store
+        self.assertEqual(store.used_pages, 14)
+        self.assertEqual(store._windows.count - store._windows.free(), 6)
+        for stage in pair.stages:
+            self.assertEqual(stage.extension.workers.push.stats["stored"], 1)
+            stage.cache.evict_host(len(session), FULL)
+            self.assertEqual((stage.host.used, stage.swa_host.used), (0, 0))
+
+        # The sibling: thirteen pages of the conversation, then its own.
+        tokens = session[: 13 * page] + list(range(5000, 5000 + 2 * page))
+        self.assertEqual(
+            store.explain((None, None), tokens),
+            dict(stored_pages=13, landing_pages=0, resumable_pages=12),
+        )
+        pair.request(7, tokens)
+        pair.decode.extension.source.offer_stage_prefix(
+            room=7, tokens=tokens[:-1], scope=(None, None)
+        )
+        self.assertEqual(store.stats["resumed_at_spare"], 1)
+        pair.decode_asks_for(7)
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for index, stage in enumerate(pair.stages):
+            # The decode offers the first twelve pages and the window pages
+            # of pages 8 to 11, and the stage reads exactly those.
+            registered = landing._pools.transfer(index, swa=True).registrations
+            self.assertEqual([r[1] for r in registered.values()], [[4, 5, 0, 1]])
+            registered = landing._pools.transfer(index).registrations
+            self.assertEqual([r[1] for r in registered.values()], [list(range(12))])
+            reads = stage.swa_host.transfer.reads
+            self.assertEqual(reads["7#pxs"]["remote_block_ids"], [4, 5, 0, 1])
+            self.assertEqual(
+                stage.host.transfer.reads["7#px"]["remote_block_ids"], list(range(12))
+            )
+        pair.stage_transfers("received")
+        pair.decode_transfers("sent")
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for stage in pair.stages:
+            self.assertEqual(
+                (stage.host.used, stage.swa_host.used), (12 * page, window)
+            )
+            self.assertEqual(stage.extension.workers.recall.stats["pulls"], 1)
+            self.assertEqual(host_hit(stage.cache, tokens), 12 * page)
+        self.assertIn((1, ["rid-7"]), pair.popped)
+
 
 class TestHybridModelWithAWindowedDraftBehindEightRanks(CustomTestCase):
     """Muse Spark's shape: a hybrid model on eight stages, a tensor-parallel
@@ -2199,6 +2315,89 @@ class TestStagePushesTheWindowsInsideABranch(_StagePushOpsFixture, CustomTestCas
         # A full-attention model has no window to bring.
         self.assertFalse(ops._window_checkpoints)
         self.assertFalse(ops._push_forks)
+
+
+class TestStagePushesTheWindowsInsideTheLastWindow(CustomTestCase):
+    """The turn before the last ended inside the last window of the branch,
+    and the next request leaves the branch there. On a real hybrid tree: a
+    conversation's turns in host RAM, each with its window."""
+
+    PAGE, WINDOW = HYBRID_PAGE, 4 * HYBRID_PAGE
+
+    def _conversation(self, turns, stride_pages=16):
+        """One stage's push ops and the leaf of a conversation whose turns
+        ended after ``turns`` pages."""
+        pair = _Pair(
+            self, lambda: hybrid_cache(window=self.WINDOW), page_size=self.PAGE
+        )
+        stage = pair.stages[0]
+        stage.cache.tree_core.swa_resume_stride = stride_pages * self.PAGE
+        session = list(range(turns[-1] * self.PAGE))
+        for pages in turns:
+            radix_host_ops.insert_host_prefix(
+                stage.cache,
+                RadixKey(array("q", session[: pages * self.PAGE])),
+                stage.host.alloc(pages * self.PAGE),
+                self.PAGE,
+                swa_indices=stage.swa_host.alloc(self.WINDOW),
+            )
+        match = stage.cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", session)))
+        )
+        return stage, stage.cache.tree_core.node_by_id(match.best_match_node)
+
+    def test_they_come_with_the_last_window_of_every_stride(self):
+        stage, leaf = self._conversation([12, 20, 28, 30])
+        inside = stage.extension.push._windows_inside(leaf)
+        # After 12 and 20 pages: the last of a stride of 16. After 28: inside
+        # the last window, in the stride of the end.
+        self.assertEqual([end for end, _ in inside], [12, 20, 28])
+        self.assertTrue(all(len(pages) == 4 for _, pages in inside))
+
+    def test_every_one_inside_the_last_window_comes(self):
+        stage, leaf = self._conversation([12, 27, 29, 30])
+        inside = stage.extension.push._windows_inside(leaf)
+        self.assertEqual([end for end, _ in inside], [12, 27, 29])
+        # Together with the window at the end they cover seven pages.
+        ops = stage.extension.push
+        _, pages, last = ops._pages_of(leaf)
+        laid_out = ops_module()._lay_out_windows(inside[1:] + [(len(pages), last)])
+        self.assertEqual((len(laid_out), len(set(laid_out))), (7, 7))
+
+    def test_without_a_stride_they_come_too(self):
+        stage, leaf = self._conversation([12, 28, 30], stride_pages=0)
+        inside = stage.extension.push._windows_inside(leaf)
+        # After 12 pages: less than the spacing from the start.
+        self.assertEqual([end for end, _ in inside], [28])
+
+    def test_a_window_page_is_named_once_in_the_order_of_the_branch(self):
+        lay_out = ops_module()._lay_out_windows
+        # Apart: one window after the other.
+        self.assertEqual(
+            lay_out([(4, [40, 41]), (8, [80, 81]), (12, [70, 71])]),
+            [40, 41, 80, 81, 70, 71],
+        )
+        # Pages 8 to 11 and 10 to 13: pages 10 and 11 once.
+        self.assertEqual(
+            lay_out([(12, [1, 2, 3, 4]), (14, [3, 4, 5, 6])]), [1, 2, 3, 4, 5, 6]
+        )
+        # A branch shorter than a window brings its own pages of it.
+        self.assertEqual(lay_out([(2, [7, 8])]), [7, 8])
+        self.assertEqual(lay_out([(5, [])]), [])
+        # What the decode expects of a part: decode_stage_branches.StagePush.
+        push = decode_stage_branches.StagePush(
+            header=SimpleNamespace(
+                tokens=[0] * 14, window_pages=4, window_ends=[12, 14]
+            )
+        )
+        self.assertEqual(push.window_slots(1), {8: 0, 9: 1, 10: 2, 11: 3, 12: 4, 13: 5})
+        self.assertEqual(push.window_len(1), 6)
+
+
+def ops_module():
+    from sglang_tpu.disaggregation.decode_dram_offload import stage_prefill_ops
+
+    return stage_prefill_ops
 
 
 class TestTrace(CustomTestCase):

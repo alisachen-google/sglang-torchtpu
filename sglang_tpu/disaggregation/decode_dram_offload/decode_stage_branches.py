@@ -112,7 +112,9 @@ class StagePush:
     zero (tokens, sampling scope, stage count, the model's window in pages)
     and one part per stage this rank hosts (page ids, read source, layout,
     where to answer). A part's window is the branch's last pages, a whole
-    window or the whole branch when that is shorter."""
+    window or the whole branch when that is shorter; with more windows, a
+    part brings the window pages of every page of the branch that one of
+    them covers, in the order of the branch and each once."""
 
     header: Any = None
     parts: Dict[int, Any] = field(default_factory=dict)
@@ -126,19 +128,23 @@ class StagePush:
         ends = list(getattr(self.header, "window_ends", ()) or ())
         return ends if ends and ends[-1] == pages and ends == sorted(ends) else [pages]
 
-    def window_spans(self, page_size: int) -> Dict[int, Tuple[int, int]]:
-        """Window end -> (offset, pages) of that window in a part's
-        ``swa_blocks``; a window is whole, or the branch up to there when
-        that is shorter."""
-        spans, offset = {}, 0
-        for end in self.window_ends(page_size):
-            pages = min(end, self.header.window_pages)
-            spans[end] = (offset, pages)
-            offset += pages
-        return spans
+    def window_slots(self, page_size: int) -> Dict[int, int]:
+        """Page of the branch, counted from 0 -> where its window page is in
+        a part's ``swa_blocks``. A window is whole, or the branch up to its
+        end when that is shorter; two windows that overlap bring the pages
+        they share once."""
+        window = self.header.window_pages
+        pages = sorted(
+            {
+                page
+                for end in self.window_ends(page_size)
+                for page in range(max(0, end - window), end)
+            }
+        )
+        return {page: slot for slot, page in enumerate(pages)}
 
     def window_len(self, page_size: int) -> int:
-        return sum(pages for _, pages in self.window_spans(page_size).values())
+        return len(self.window_slots(page_size))
 
 
 class StagePoolSet:
@@ -605,17 +611,12 @@ class DecodeStageBranchReceiver:
         # sidecar's pages have the ids of the pool it follows on both sides.
         reads = []
         full = (part.blocks[landing.first_new_page :], landing.new_pages)
-        # The windows this landing takes, of those the part brings: the ones
-        # inside the branch that the index lacks, then the one at its end.
-        spans = entry.push.window_spans(self._page_size)
-        taken = list(landing.checkpoints)
-        if landing.window is not None:
-            taken.append((max(spans), landing.window))
-        remote, local = [], []
-        for end, ids in taken:
-            offset, pages = spans[end]
-            remote += part.swa_blocks[offset : offset + pages]
-            local += ids[:pages]
+        # The window pages this landing takes, of those the part brings: of
+        # the windows the index lacks, the pages it does not hold yet.
+        slots = entry.push.window_slots(self._page_size)
+        taken = sorted(landing.window_reads)
+        remote = [part.swa_blocks[slots[page]] for page, _ in taken]
+        local = [window_id for _, window_id in taken]
         window = (remote, local) if remote else None
         if landing.new_pages:
             reads.append((False, False, part.address, *full))

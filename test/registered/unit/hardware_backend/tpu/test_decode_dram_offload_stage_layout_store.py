@@ -8,6 +8,7 @@ import importlib.util
 import random
 import sys
 import unittest
+from collections import Counter
 from pathlib import Path
 
 try:
@@ -49,10 +50,19 @@ def _land(store, scope, tokens, **kwargs):
     return landing
 
 
+def _page_of(end, depth):
+    """The page of the path that ends at ``end`` which is ``depth`` deep."""
+    while end.depth > depth:
+        end = end.parent
+    return end
+
+
 def _check(test, store, open_landings=()):
     """The index's books balance: every node holds one page, leaves are the
-    childless nodes, and no page id is held twice. The windows of
-    ``open_landings`` are reserved and not yet on a node."""
+    childless nodes, and no page id is held twice. A window id is the window
+    page of one page of one path, held by every window that covers that page
+    and by no other. The windows of ``open_landings`` are reserved and not
+    yet on a node."""
     nodes, stack = [], [n for level in store._roots.values() for n in level.values()]
     while stack:
         node = stack.pop()
@@ -64,14 +74,27 @@ def _check(test, store, open_landings=()):
     test.assertEqual(
         {id(n) for n in nodes if not n.children}, {id(n) for n in store._leaves}
     )
-    window_ids = [i for n in nodes for i in (n.window or ())]
-    window_ids += [i for landing in open_landings for i in (landing.window or ())]
-    window_ids += [
-        i for landing in open_landings for _, ids in landing.checkpoints for i in ids
-    ]
-    test.assertEqual(len(window_ids), len(set(window_ids)))
-    if store.window_pages:
-        test.assertEqual(len(window_ids), store.used_windows * store.window_pages)
+    # (the page a window ends with, its ids)
+    windows = [(n, n.window) for n in nodes if n.window]
+    for landing in open_landings:
+        if landing.window:
+            windows.append((landing.end, landing.window))
+        for count, ids in landing.checkpoints:
+            windows.append((_page_of(landing.end, count), ids))
+    held, covers = Counter(), {}
+    for end, ids in windows:
+        test.assertEqual(len(ids), store.window_pages)
+        test.assertEqual(len(ids), len(set(ids)))
+        held.update(ids)
+        first = max(0, end.depth - store.window_pages)
+        # A branch shorter than a window fills only its first ids.
+        for page, window_id in zip(range(first, end.depth), ids):
+            covered = _page_of(end, page + 1)
+            test.assertIs(covers.setdefault(window_id, covered), covered)
+    test.assertEqual(dict(held), store._window_refs)
+    test.assertEqual(len(held), store._windows.count - store._windows.free())
+    for node in store._spares:
+        test.assertIn(id(node), {id(n) for n in nodes})
 
 
 class TestPlacementAndSizing(unittest.TestCase):
@@ -214,7 +237,12 @@ class TestSlidingWindows(unittest.TestCase):
             "s", _tokens(1, 2, 3, 4, 5), with_window=True, window_ends=[2, 4]
         )
         self.assertEqual(landing.window, [0, 1])
-        self.assertEqual(landing.checkpoints, [(2, [2, 3]), (4, [4, 5])])
+        # The window after four pages shares the fourth with the one at the
+        # end; every window page of the branch is read once.
+        self.assertEqual(landing.checkpoints, [(2, [2, 3]), (4, [4, 0])])
+        self.assertEqual(
+            sorted(landing.window_reads), [(0, 2), (1, 3), (2, 4), (3, 0), (4, 1)]
+        )
         _check(self, store, [landing])
         # Not offered before the reads settled.
         self.assertIsNone(store.match("s", _tokens(1, 2, 9)))
@@ -223,7 +251,7 @@ class TestSlidingWindows(unittest.TestCase):
         match = store.match("s", _tokens(1, 2, 9))
         self.assertEqual((match.pages, match.window), ([0, 1], [2, 3]))
         match = store.match("s", _tokens(1, 2, 3, 4, 9))
-        self.assertEqual((match.pages, match.window), ([0, 1, 2, 3], [4, 5]))
+        self.assertEqual((match.pages, match.window), ([0, 1, 2, 3], [4, 0]))
         # Between two windows: back to the one before.
         self.assertEqual(store.match("s", _tokens(1, 2, 3, 9)).pages, [0, 1])
         self.assertEqual(len(store.match("s", _tokens(1, 2, 3, 4, 5, 6)).pages), 5)
@@ -231,12 +259,15 @@ class TestSlidingWindows(unittest.TestCase):
     def test_windows_inside_are_taken_only_from_free_ids_and_once(self):
         store = self._store(pages=8, windows=2)
         # One window id pair for the end, one left: the first inside window.
+        # The second needs one more id than it shares with the end.
         landing = store.reserve(
             "s", _tokens(1, 2, 3, 4, 5), with_window=True, window_ends=[2, 4]
         )
         self.assertEqual(landing.checkpoints, [(2, [2, 3])])
+        _check(self, store, [landing])
         store.commit(landing)
         self.assertEqual(store.stats["evicted_pages"], 0)
+        _check(self, store)
         # A longer push of the branch brings no window the index has, and
         # ends before a window's worth of pages or past the branch are not
         # windows inside it.
@@ -276,9 +307,12 @@ class TestSlidingWindows(unittest.TestCase):
         store = self._store()
         _land(store, "s", _tokens(1, 2), with_window=True)
         longer = _land(store, "s", _tokens(1, 2, 3), with_window=True)
-        self.assertEqual((longer.new_pages, longer.window), ([2], [2, 3]))
+        # Its window covers the second page too, which the first window
+        # holds: that id is shared, and only the new page is read.
+        self.assertEqual((longer.new_pages, longer.window), ([2], [1, 2]))
+        self.assertEqual(longer.window_reads, [(2, 2)])
         self.assertEqual(store.match("s", _tokens(1, 2, 9)).window, [0, 1])
-        self.assertEqual(store.match("s", _tokens(1, 2, 3)).window, [2, 3])
+        self.assertEqual(store.match("s", _tokens(1, 2, 3)).window, [1, 2])
         # Pushed again at a held length: nothing to read.
         self.assertIsNone(store.reserve("s", _tokens(1, 2), with_window=True))
         _check(self, store)
@@ -483,7 +517,9 @@ class TestTheStoreExtendsThePrefill(unittest.TestCase):
 
 class TestOneWindowAResumeStride(unittest.TestCase):
     """Every turn of a conversation is pushed with the window at its end; of
-    those inside one resume stride the store keeps the last."""
+    those inside one resume stride the last is the one the store must keep.
+    The others stay while window ids are idle and go first when ids are
+    needed, before any page."""
 
     def _store(self, **kwargs):
         sizes = dict(
@@ -492,21 +528,64 @@ class TestOneWindowAResumeStride(unittest.TestCase):
         sizes.update(kwargs)
         return StageLayoutStore(**sizes)
 
-    def test_the_next_turn_takes_the_place_of_the_window_before(self):
+    def _turns(self, store, pages, first=1):
+        for count in pages:
+            _land(store, "s", _tokens(*range(first, first + count)), with_window=True)
+
+    def test_the_windows_of_earlier_turns_stay_while_ids_are_idle(self):
         store = self._store()
         for pages in range(1, 5):
-            _land(store, "s", _tokens(*range(1, pages + 1)), with_window=True)
-            self.assertEqual(store.used_windows, 1, pages)
-        self.assertEqual(store.stats["superseded_windows"], 3)
+            self._turns(store, [pages])
+            self.assertEqual(store.used_windows, pages)
+        self.assertEqual(store.stats["superseded_windows"], 0)
+        # The next turn shares the prompt up to a page before its end: it
+        # resumes where the turn before ended, not from nothing.
+        self.assertEqual(store.match("s", _tokens(1, 2, 3, 9)).num_pages, 3)
+        self.assertEqual(store.stats["resumed_at_spare"], 1)
         self.assertEqual(store.match("s", _tokens(1, 2, 3, 4, 5)).num_pages, 4)
+        self.assertEqual(store.stats["resumed_at_spare"], 1)
+        _check(self, store)
+
+    def test_they_go_first_when_ids_are_needed_and_nothing_is_evicted(self):
+        store = self._store()
+        _land(store, "s", _tokens(50, 51), with_window=True)
+        self._turns(store, [1, 2, 3])
+        self.assertEqual(store.used_windows, 4)
+        # Two more turns: the window of the earliest turn goes each time.
+        self._turns(store, [4, 5])
+        self.assertEqual(store.used_windows, 4)
+        self.assertEqual(store.stats["superseded_windows"], 2)
+        self.assertEqual(store.stats["evicted_pages"], 0)
+        self.assertEqual(store.stats["evicted_windows"], 0)
+        self.assertEqual(store.explain("s", _tokens(50, 51))["resumable_pages"], 2)
+        # Left: the turn before the last of the first stride, that last one,
+        # and the end.
+        held = [
+            store.explain("s", _tokens(*range(1, pages + 1), 9))["resumable_pages"]
+            for pages in range(1, 6)
+        ]
+        self.assertEqual(held, [0, 0, 3, 4, 5])
+        _check(self, store)
+
+    def test_the_branch_used_longest_ago_gives_first(self):
+        store = self._store()
+        self._turns(store, [1, 2])
+        self._turns(store, [1, 2], first=5)
+        _land(store, "s", _tokens(9), with_window=True)
+        self.assertEqual(store.stats["superseded_windows"], 1)
+        self.assertEqual(store.explain("s", _tokens(1, 99))["resumable_pages"], 0)
+        self.assertEqual(store.explain("s", _tokens(5, 99))["resumable_pages"], 1)
         _check(self, store)
 
     def test_without_a_stride_every_turn_keeps_its_window(self):
         store = self._store(resume_stride_pages=0)
-        for pages in range(1, 5):
-            _land(store, "s", _tokens(*range(1, pages + 1)), with_window=True)
+        self._turns(store, range(1, 5))
         self.assertEqual(store.used_windows, 4)
         self.assertEqual(store.stats["superseded_windows"], 0)
+        # None is spare: the fifth takes the end of the conversation itself.
+        _land(store, "s", _tokens(9), with_window=True)
+        self.assertEqual(store.stats["superseded_windows"], 0)
+        self.assertEqual(store.stats["evicted_windows"], 1)
 
     def test_many_turns_no_longer_take_the_windows_of_other_branches(self):
         """Seen live: 272 windows held 71% of the pages, and a conversation of
@@ -516,17 +595,22 @@ class TestOneWindowAResumeStride(unittest.TestCase):
             _land(
                 store, "s", _tokens(*range(50, 58)), with_window=True, window_ends=[4]
             )
-            for pages in range(1, 5):
-                _land(store, "s", _tokens(*range(1, pages + 1)), with_window=True)
+            self._turns(store, range(1, 5))
             held = store.explain("s", _tokens(*range(50, 58)))
             self.assertEqual(held["resumable_pages"], 4 * kept, stride)
+            self.assertEqual(store.stats["evicted_pages"] == 0, stride > 0)
 
     def test_a_stride_keeps_its_last_window(self):
         store = self._store(windows=8, resume_stride_pages=2)
-        for pages in range(2, 6):
-            _land(store, "s", _tokens(*range(1, pages + 1)), with_window=True)
-        # Depths 2 | 3, 4 | 5: one window in each stride.
-        self.assertEqual(store.used_windows, 3)
+        self._turns(store, range(2, 6))
+        # Depths 2 | 3, 4 | 5: the window after three pages is the spare one.
+        self.assertEqual(store.used_windows, 4)
+        self.assertEqual(store.match("s", _tokens(1, 2, 3, 9)).num_pages, 3)
+        for other in range(60, 65):
+            _land(store, "s", _tokens(other), with_window=True)
+        self.assertEqual(store.used_windows, 8)
+        self.assertEqual(store.stats["superseded_windows"], 1)
+        self.assertEqual(store.stats["evicted_pages"], 0)
         # A request that parts inside a stride resumes at the stride before.
         self.assertEqual(store.match("s", _tokens(1, 2, 3, 9)).num_pages, 2)
         self.assertEqual(store.match("s", _tokens(1, 2, 3, 4, 9)).num_pages, 4)
@@ -546,25 +630,54 @@ class TestOneWindowAResumeStride(unittest.TestCase):
         _land(store, "s", _tokens(1, 2), with_window=True)
         _land(store, "s", _tokens(1, 2, 7), with_window=True)
         self.assertEqual(store.used_windows, 3)
-        self.assertEqual(store.match("s", _tokens(1, 2, 9)).num_pages, 2)
+        # Ids are needed: the window where the two branches part is not
+        # spare, so a branch goes instead.
+        for other in (60, 61):
+            _land(store, "s", _tokens(other), with_window=True)
+        self.assertEqual(store.stats["superseded_windows"], 0)
+        self.assertEqual(store.explain("s", _tokens(1, 2, 9))["resumable_pages"], 2)
+        _check(self, store)
+
+    def test_a_window_that_is_the_end_again_is_not_given_back(self):
+        """The pages below a spare window are evicted: it is the last window
+        of its branch again, and what a request resumes from."""
+        store = self._store(pages=6, windows=2, resume_stride_pages=8)
+        self._turns(store, [2, 5])
+        # Room for two pages: the conversation's last three go, up to the
+        # window of its first turn.
+        _land(store, "s", _tokens(7, 8), with_window=True)
+        self.assertEqual(store.explain("s", _tokens(1, 2, 3))["stored_pages"], 2)
+        self.assertTrue(store.retain("s", _tokens(1, 2), with_window=True))
+        # An id is needed: the other branch goes, not that window.
+        _land(store, "s", _tokens(9), with_window=True)
+        self.assertEqual(store.stats["superseded_windows"], 0)
+        self.assertEqual(store.explain("s", _tokens(1, 2))["resumable_pages"], 2)
+        self.assertEqual(store.explain("s", _tokens(7, 8))["stored_pages"], 0)
+        _check(self, store)
 
     def test_a_window_an_offer_holds_stays_until_the_offer_ends(self):
-        store = self._store(resume_stride_pages=8)
+        store = self._store(windows=2, resume_stride_pages=8)
         _land(store, "s", _tokens(1, 2), with_window=True)
         offered = store.match("s", _tokens(1, 2, 3))
         store.pin(offered)
         _land(store, "s", _tokens(1, 2, 3), with_window=True)
         self.assertEqual(store.used_windows, 2)
+        # The next turn needs an id. The spare window is being read, and the
+        # rest of the conversation is what the push extends.
+        self.assertIsNone(store.reserve("s", _tokens(1, 2, 3, 4), with_window=True))
+        self.assertEqual(store.stats["no_room"], 1)
         self.assertEqual(store.match("s", _tokens(1, 2, 9)).window, offered.window)
         store.unpin(offered)
         _land(store, "s", _tokens(1, 2, 3, 4), with_window=True)
-        self.assertEqual(store.used_windows, 1)
+        self.assertEqual(store.used_windows, 2)
+        self.assertEqual(store.stats["superseded_windows"], 1)
+        self.assertEqual(store.stats["evicted_pages"], 0)
         _check(self, store)
 
     def test_a_window_on_its_way_is_not_brought_twice(self):
-        """A superseded end has no window, so a push at its length brings one
-        again. A second landing for it took other ids and then the place of
-        the first's, which no page named any more (found by the randomized
+        """A page inside a branch has no window, so a push at its length
+        brings one. A second landing for it took other ids and then the place
+        of the first's, which no page named any more (found by the randomized
         rank test: 10 window ids taken, 8 on pages)."""
         store = self._store()
         _land(store, "s", _tokens(1, 2, 3), with_window=True)
@@ -588,15 +701,190 @@ class TestOneWindowAResumeStride(unittest.TestCase):
     def test_ranks_give_back_the_same_window_ids(self):
         stores = [self._store(), self._store()]
         for store in stores:
-            for pages in (2, 3, 4):
-                _land(store, "s", _tokens(*range(1, pages + 1)), with_window=True)
+            self._turns(store, [2, 3, 4, 5, 6])
             _land(store, "s", _tokens(8, 9), with_window=True)
+        self.assertEqual(stores[0].stats["superseded_windows"], 2)
         ends = [store.match("s", _tokens(8, 9)).window for store in stores]
         self.assertEqual(ends[0], ends[1])
 
     def test_a_negative_stride_is_refused(self):
         with self.assertRaises(ValueError):
             self._store(resume_stride_pages=-1)
+
+
+class TestARequestThatLeavesABranchBeforeItsEnd(unittest.TestCase):
+    """The next turn of a conversation, or a sibling call from the same
+    context, shares a stored branch up to a page or two before its end. It
+    resumes at the last window above where it leaves, with the pages and the
+    window of exactly that prefix."""
+
+    WINDOW = 4
+
+    def _store(self, **kwargs):
+        sizes = dict(
+            page_size=PAGE,
+            pages=64,
+            window_pages=self.WINDOW,
+            windows=8,
+            resume_stride_pages=16,
+        )
+        sizes.update(kwargs)
+        return StageLayoutStore(**sizes)
+
+    BRANCH = list(range(1, 15))
+
+    def _sibling(self, shared):
+        """A prompt that shares ``shared`` pages of the branch."""
+        return _tokens(*self.BRANCH[:shared], 99, 98)
+
+    def test_it_resumes_at_the_window_the_push_brought_inside(self):
+        """One push, whole and new, with the window where the turn before
+        ended, two windows above the end. That window is in the stride of
+        the end, and was given back the moment the branch landed (seen live:
+        15 requests found no window on a stored branch, 2.5M tokens)."""
+        store = self._store()
+        landing = _land(
+            store, "s", _tokens(*self.BRANCH), with_window=True, window_ends=[6]
+        )
+        self.assertEqual(landing.window, [0, 1, 2, 3])
+        self.assertEqual(landing.checkpoints, [(6, [4, 5, 6, 7])])
+        self.assertEqual(
+            landing.window_reads,
+            [(10, 0), (11, 1), (12, 2), (13, 3), (2, 4), (3, 5), (4, 6), (5, 7)],
+        )
+        for shared in (13, 12, 6):
+            match = store.match("s", self._sibling(shared))
+            # The first six pages of the branch, and the window pages of
+            # its third to sixth.
+            self.assertEqual(match.pages, landing.new_pages[:6], shared)
+            self.assertEqual(match.window, [4, 5, 6, 7], shared)
+        self.assertEqual(store.stats["resumed_at_spare"], 3)
+        # Above that window there is none.
+        self.assertIsNone(store.match("s", self._sibling(5)))
+        # The branch itself resumes at its end.
+        match = store.match("s", _tokens(*self.BRANCH, 99))
+        self.assertEqual((match.num_pages, match.window), (14, [0, 1, 2, 3]))
+        _check(self, store)
+
+    def test_it_resumes_at_the_turn_before_inside_the_last_window(self):
+        """The turn before ended two pages above the end: its window and the
+        one at the end overlap in two pages, which are stored once and read
+        once (seen live: 8 requests, 1.2M tokens, with the window at the end
+        alone)."""
+        store = self._store()
+        landing = store.reserve(
+            "s", _tokens(*self.BRANCH), with_window=True, window_ends=[12]
+        )
+        self.assertEqual(landing.window, [0, 1, 2, 3])
+        # Pages 8 to 11: the last two are the first two of the end's window.
+        self.assertEqual(landing.checkpoints, [(12, [4, 5, 0, 1])])
+        self.assertEqual(
+            sorted(landing.window_reads),
+            [(8, 4), (9, 5), (10, 0), (11, 1), (12, 2), (13, 3)],
+        )
+        _check(self, store, [landing])
+        # Not before the reads settled.
+        self.assertIsNone(store.match("s", self._sibling(13)))
+        store.commit(landing)
+        self.assertEqual(store._windows.count - store._windows.free(), 6)
+        for shared in (13, 12):
+            match = store.match("s", self._sibling(shared))
+            self.assertEqual(match.pages, landing.new_pages[:12], shared)
+            self.assertEqual(match.window, [4, 5, 0, 1], shared)
+        self.assertIsNone(store.match("s", self._sibling(11)))
+        _check(self, store)
+
+    def test_a_shared_window_page_stays_while_either_window_does(self):
+        for gone in ("the end", "the window inside"):
+            store = self._store(pages=16, windows=2)
+            _land(store, "s", _tokens(*self.BRANCH), with_window=True, window_ends=[12])
+            if gone == "the end":
+                # Room for four pages: the branch's last two go, up to the
+                # window inside it.
+                _land(store, "s", _tokens(50, 51, 52, 53))
+                self.assertEqual(store.stats["evicted_pages"], 2)
+                match = store.match("s", self._sibling(13))
+                self.assertEqual((match.num_pages, match.window), (12, [4, 5, 0, 1]))
+                self.assertEqual(sorted(store._window_refs), [0, 1, 4, 5])
+            else:
+                # Ids for a window: the spare one goes, and frees only the
+                # two pages the end's window does not cover.
+                _land(store, "s", _tokens(50), with_window=True)
+                self.assertEqual(store.stats["superseded_windows"], 1)
+                self.assertEqual(store.stats["evicted_pages"], 0)
+                self.assertIsNone(store.match("s", self._sibling(13)))
+                match = store.match("s", _tokens(*self.BRANCH, 99))
+                self.assertEqual((match.num_pages, match.window), (14, [0, 1, 2, 3]))
+            _check(self, store)
+
+    def test_a_failed_landing_gives_back_what_it_took_and_no_more(self):
+        store = self._store()
+        _land(store, "s", _tokens(*self.BRANCH[:12]), with_window=True)
+        longer = store.reserve("s", _tokens(*self.BRANCH), with_window=True)
+        # Pages 10 and 11 are in the stored window; only 12 and 13 are read.
+        self.assertEqual(longer.window, [2, 3, 4, 5])
+        self.assertEqual(longer.window_reads, [(12, 4), (13, 5)])
+        _check(self, store, [longer])
+        store.abort(longer)
+        self.assertEqual(store.match("s", self._sibling(13)).window, [0, 1, 2, 3])
+        self.assertEqual(sorted(store._window_refs), [0, 1, 2, 3])
+        _check(self, store)
+
+    def test_the_turn_before_stays_resumable_when_the_next_turn_lands(self):
+        """Pushed turn by turn, as the tensor-parallel pairing stores a
+        conversation: the window of every pushed length stays until the
+        window pool needs the room."""
+        store = self._store()
+        _land(store, "s", _tokens(*self.BRANCH[:12]), with_window=True)
+        _land(store, "s", _tokens(*self.BRANCH), with_window=True)
+        match = store.match("s", self._sibling(13))
+        self.assertEqual((match.num_pages, match.window), (12, [0, 1, 2, 3]))
+        self.assertEqual(store.stats["miss_no_window"], 0)
+        _check(self, store)
+
+    def test_such_a_window_never_costs_a_page_or_another_window(self):
+        """Every id is in use and half of them hold spare windows. Three
+        more branches land: the spare windows go, oldest branch first, and
+        no page and no other window is evicted."""
+        store = self._store(windows=4)
+        first = list(range(20, 30))
+        _land(store, "s", _tokens(*first), with_window=True, window_ends=[5])
+        _land(store, "s", _tokens(*self.BRANCH), with_window=True, window_ends=[6])
+        self.assertEqual(store._windows.free(), 0)
+        _land(store, "s", _tokens(60, 61, 62, 63), with_window=True)
+        self.assertEqual(store.stats["superseded_windows"], 1)
+        self.assertEqual(store.explain("s", _tokens(*first[:9]))["resumable_pages"], 0)
+        self.assertEqual(store.match("s", self._sibling(13)).num_pages, 6)
+        _land(store, "s", _tokens(70, 71, 72, 73), with_window=True)
+        self.assertEqual(store.stats["superseded_windows"], 2)
+        self.assertEqual(
+            (store.stats["evicted_pages"], store.stats["evicted_windows"]), (0, 0)
+        )
+        for branch in (first, self.BRANCH, [60, 61, 62, 63], [70, 71, 72, 73]):
+            held = store.explain("s", _tokens(*branch))
+            self.assertEqual(held["resumable_pages"], len(branch))
+        # No spare window is left: now the branch used longest ago goes.
+        _land(store, "s", _tokens(80, 81, 82, 83), with_window=True)
+        self.assertEqual(store.stats["evicted_windows"], 1)
+        _check(self, store)
+
+    def test_a_window_inside_takes_the_place_of_a_spare_one_only(self):
+        store = self._store(windows=3)
+        _land(store, "s", _tokens(*self.BRANCH[:5]), with_window=True)
+        _land(store, "s", _tokens(*self.BRANCH[:10]), with_window=True)
+        other = list(range(30, 40))
+        # One window of ids is free, for the end. The window inside takes
+        # the place of the spare one of the other branch.
+        landing = _land(store, "s", _tokens(*other), with_window=True, window_ends=[5])
+        self.assertEqual(len(landing.checkpoints), 1)
+        self.assertEqual(store.stats["superseded_windows"], 1)
+        # No spare window is left that is not this branch's own: the next
+        # one brings its window inside in vain, and evicts nothing for it.
+        third = list(range(40, 50))
+        landing = _land(store, "s", _tokens(*third), with_window=True, window_ends=[5])
+        self.assertEqual(landing.checkpoints, [])
+        self.assertEqual(store.stats["evicted_pages"], 0)
+        _check(self, store)
 
 
 class TestRanksHoldTheSameIndex(unittest.TestCase):
@@ -610,6 +898,7 @@ class TestRanksHoldTheSameIndex(unittest.TestCase):
 
     def _same_calls(self, stride):
         rng = random.Random(7)
+        self.shared_ids = False
         ranks = [
             StageLayoutStore(
                 page_size=PAGE,
@@ -630,7 +919,7 @@ class TestRanksHoldTheSameIndex(unittest.TestCase):
                 held = {r.retain(scope, tokens, with_window=True) for r in ranks}
                 self.assertEqual(len(held), 1, f"ranks diverged at step {step}")
             elif action < 0.45:
-                ends = [2] if rng.random() < 0.3 else []
+                ends = [e for e in (2, 3, 4) if rng.random() < 0.3]
                 got = [
                     r.reserve(scope, tokens, with_window=True, window_ends=ends)
                     for r in ranks
@@ -643,6 +932,8 @@ class TestRanksHoldTheSameIndex(unittest.TestCase):
                             g.first_new_page,
                             tuple(g.new_pages),
                             tuple(g.window or ()),
+                            tuple((c, tuple(ids)) for c, ids in g.checkpoints),
+                            tuple(g.window_reads),
                         )
                     )
                     for g in got
@@ -671,11 +962,17 @@ class TestRanksHoldTheSameIndex(unittest.TestCase):
                     rank.unpin(match)
             for index, rank in enumerate(ranks):
                 _check(self, rank, [got[index] for got in open_landings])
+            self.shared_ids = (
+                self.shared_ids or max(ranks[0]._window_refs.values(), default=1) > 1
+            )
         self.assertEqual(len({tuple(sorted(r.counters().items())) for r in ranks}), 1)
         self.assertGreater(ranks[0].stats["evicted_pages"], 0)
         self.assertGreater(ranks[0].stats["landed"], 0)
         self.assertGreater(ranks[0].stats["handed_back"], 0)
         self.assertEqual(ranks[0].stats["superseded_windows"] > 0, stride > 0)
+        self.assertEqual(ranks[0].stats["resumed_at_spare"] > 0, stride > 0)
+        # Windows that overlap shared ids on the way.
+        self.assertTrue(self.shared_ids)
 
 
 if __name__ == "__main__":
