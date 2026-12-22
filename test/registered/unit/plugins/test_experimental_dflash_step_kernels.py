@@ -169,20 +169,20 @@ def _make_smalls_pair(cfg: DFlashMKConfig):
                 self_attn=SimpleNamespace(
                     q_norm=SimpleNamespace(weight=q_norm),
                     k_norm=SimpleNamespace(weight=k_norm),
-                    qkv_proj=SimpleNamespace(fp8_scale=qkvs),
-                    o_proj=_two_shot(SimpleNamespace(fp8_scale=os_)),
+                    qkv_proj=_fp8_scale_module(qkvs),
+                    o_proj=_two_shot(_fp8_scale_module(os_)),
                 ),
                 attention_conv=SimpleNamespace(
                     base_kernel=ab,
-                    kernel_projection=SimpleNamespace(fp8_scale=as_),
+                    kernel_projection=_fp8_scale_module(as_),
                 ),
                 mlp_conv=SimpleNamespace(
                     base_kernel=mb,
-                    kernel_projection=SimpleNamespace(fp8_scale=ms_),
+                    kernel_projection=_fp8_scale_module(ms_),
                 ),
                 mlp=SimpleNamespace(
-                    gate_up_proj=SimpleNamespace(fp8_scale=gus),
-                    down_proj=_two_shot(SimpleNamespace(fp8_scale=ds_)),
+                    gate_up_proj=_fp8_scale_module(gus),
+                    down_proj=_two_shot(_fp8_scale_module(ds_)),
                 ),
             )
         )
@@ -273,6 +273,14 @@ def _meta_fp8(shape: tuple[int, ...]) -> torch.Tensor:
 
 def _meta_fp8_module(shape: tuple[int, ...]) -> SimpleNamespace:
     return SimpleNamespace(_buffers={"fp8_w8k": _meta_fp8(shape)})
+
+
+def _fp8_scale_module(scale: torch.Tensor) -> SimpleNamespace:
+    """A weight-only fp8 linear as the smalls packer reads it: the per-column scale
+    beside the K-major weight it goes with."""
+    return SimpleNamespace(
+        _buffers={"fp8_w8k": _meta_fp8((1, scale.shape[-1])), "fp8_scale": scale}
+    )
 
 
 def _vocab_embedding() -> VocabParallelEmbedding:
@@ -772,6 +780,8 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
             ("both_enabled", True, True, True, "null", (True, True)),
             ("pd_decode_both_enabled", True, True, True, "decode", (True, True)),
             ("pd_decode_kv_writer_only", False, False, True, "decode", (False, True)),
+            # A draft served at the precision it ships in (bf16 weights).
+            ("pd_decode_bf16_draft", True, True, True, "decode", (True, True), False),
         ]
     )
     def test_step_kernel_flags_valid_combinations(
@@ -782,9 +792,13 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
         kv_writer: bool,
         disagg_mode: str,
         expected: tuple[bool, bool],
+        fp8_draft: bool = True,
     ):
         env_values = _env_patches(
-            megakernel=megakernel, kv_writer=kv_writer, head_topk=head_topk
+            megakernel=megakernel,
+            kv_writer=kv_writer,
+            head_topk=head_topk,
+            fp8_draft=fp8_draft,
         )
         parallel = SimpleNamespace(
             tp_size=8, attn_dp_enabled=False, pp_size=1, attn_dcp_size=1
@@ -918,16 +932,6 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
                 False,
                 True,
                 "draft KV ring",
-            ),
-            (
-                "non_fp8_draft",
-                {"fp8_draft": False},
-                {},
-                "null",
-                False,
-                False,
-                True,
-                "fp8 weight-only linears",
             ),
             (
                 "mla_draft",
