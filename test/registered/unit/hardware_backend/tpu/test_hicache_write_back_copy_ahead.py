@@ -1422,6 +1422,163 @@ class TestFreeAhead(CustomTestCase):
         self.assertEqual(controller.waits, [])
 
 
+class _Relay:
+    """What stage 0 synced last, as the pipeline hands it to the stages after it."""
+
+    def __init__(self):
+        self.values = None
+
+    def join(self, cache: UnifiedRadixCache, *, rank: int, size: int) -> None:
+        cache.pp_rank, cache.pp_size = rank, size
+
+        def pp_sync(data: torch.Tensor) -> None:
+            if rank == 0:
+                self.values = data.clone()
+            else:
+                data.copy_(self.values)
+
+        cache._pp_sync = pp_sync
+
+
+class TestPipelineStages(CustomTestCase):
+    """A pipeline stage keeps a window too. Its copies land at their own times on
+    each stage; the trees must not part over that."""
+
+    setUp = TestWriteBackCopyAhead.setUp
+
+    STAGES = 3
+
+    def _stages(self, *, leaves: int = 3):
+        relay = _Relay()
+        stages = []
+        for rank in range(self.STAGES):
+            cache, allocator = _build_cache()
+            controller = _attach_write_back(
+                cache, host_capacity=64, copy_ahead_tokens=16
+            )
+            relay.join(cache, rank=rank, size=self.STAGES)
+            nodes = [_insert(cache, allocator, [i + 1] * 8) for i in range(leaves)]
+            stages.append((cache, allocator, controller, nodes))
+        return stages
+
+    @staticmethod
+    def _poll(stages) -> None:
+        # Stage 0 first: the stages after it act on what it counted.
+        for cache, _, _, _ in stages:
+            cache.check_hicache_events()
+
+    @staticmethod
+    def _state(stage) -> tuple:
+        cache, allocator, controller, nodes = stage
+        return (
+            tuple(
+                (
+                    _node(cache, n).evicted,
+                    cache.tree_core.is_backuped(n),
+                    _node(cache, n).component_data[FULL].lock_ref,
+                )
+                for n in nodes
+            ),
+            # By place: node ids come from one counter for the whole process.
+            tuple(
+                place
+                for place, n in enumerate(nodes)
+                if n in cache._write_back_copy_ahead.pending_node_ids
+            ),
+            controller.host.used,
+            allocator.available_size(),
+        )
+
+    def _assert_in_step(self, stages) -> tuple:
+        states = [self._state(stage) for stage in stages]
+        for state in states[1:]:
+            self.assertEqual(state, states[0])
+        return states[0]
+
+    def test_a_stage_finishes_the_acks_stage_0_counted_and_no_others(self):
+        stages = self._stages()
+        first, behind, ahead = stages
+
+        self._poll(stages)
+        _, pending, _, _ = self._assert_in_step(stages)
+        self.assertEqual(pending, (0, 1))
+
+        # Landed on a later stage only: stage 0 counted nothing, so that stage
+        # finishes nothing by itself and its victims stay locked.
+        ahead[2].land_all()
+        self._poll(stages)
+        nodes, pending, _, _ = self._assert_in_step(stages)
+        self.assertEqual(pending, (0, 1))
+        self.assertGreater(nodes[0][2], 0)
+
+        # Landed on stage 0: every stage finishes those acks at this poll. The
+        # stage whose copies are still under way waits for them, its own.
+        first[2].land_all()
+        self._poll(stages)
+        nodes, pending, _, _ = self._assert_in_step(stages)
+        self.assertEqual(pending, ())
+        self.assertEqual([lock for _, _, lock in nodes], [0, 0, 0])
+        self.assertEqual(first[2].waits, [])
+        self.assertEqual(ahead[2].waits, [])
+        self.assertGreater(len(behind[2].waits), 0)
+
+        # The acked victims leave every stage without a wait.
+        waited = [len(stage[2].waits) for stage in stages]
+        for cache, _, _, _ in stages:
+            self.assertEqual(
+                cache.evict(EvictParams(num_tokens=16)).num_tokens_evicted, 16
+            )
+        nodes, _, _, _ = self._assert_in_step(stages)
+        self.assertEqual([evicted for evicted, _, _ in nodes], [True, True, False])
+        self.assertEqual([len(stage[2].waits) for stage in stages], waited)
+
+    def test_an_eviction_behind_window_copies_takes_the_same_victim_on_every_stage(
+        self,
+    ):
+        stages = self._stages(leaves=1)
+        first, behind, ahead = stages
+        self._poll(stages)
+        _, pending, _, _ = self._assert_in_step(stages)
+        self.assertEqual(pending, (0,))
+
+        # The copy has landed on one stage only and no poll has counted it. An
+        # eviction that needs the victim waits for the window's copies on every
+        # stage, landed there or not, and demotes it on all of them.
+        ahead[2].land_all()
+        for cache, _, _, _ in stages:
+            self.assertEqual(
+                cache.evict(EvictParams(num_tokens=8)).num_tokens_evicted, 8
+            )
+        nodes, pending, _, _ = self._assert_in_step(stages)
+        self.assertEqual(nodes, ((True, True, 0),))
+        self.assertEqual(pending, ())
+        self.assertEqual(len(first[2].waits), 1)
+        self.assertEqual(len(behind[2].waits), 1)
+        self.assertEqual(ahead[2].waits, [])
+
+        # The next poll finds nothing left to count on any stage.
+        self._poll(stages)
+        self._assert_in_step(stages)
+
+    def test_a_victim_past_the_window_is_copied_at_its_eviction_on_every_stage(self):
+        stages = self._stages()
+        self._poll(stages)
+        for stage in stages:
+            stage[2].land_all()
+        self._poll(stages)
+
+        # Three leaves leave at once and the window held two: the third is
+        # backed up where it is evicted, on each stage, and waited for there.
+        for cache, _, _, _ in stages:
+            self.assertEqual(
+                cache.evict(EvictParams(num_tokens=24)).num_tokens_evicted, 24
+            )
+        nodes, pending, _, _ = self._assert_in_step(stages)
+        self.assertEqual(nodes, ((True, True, 0),) * 3)
+        self.assertEqual(pending, ())
+        self.assertEqual([len(stage[2].waits) for stage in stages], [1, 1, 1])
+
+
 class TestWindowWalkSkipsSupersededBackups(CustomTestCase):
     """SGLANG_HICACHE_SWA_SKIP_SUPERSEDED_BACKUP: the device window walk backs up
     synchronously only the slices a boundary still needs."""
@@ -1618,7 +1775,7 @@ class TestCopyAheadSelection(CustomTestCase):
         cache.pp_size = pp_size
         return cache
 
-    def test_only_raiden_write_back_single_pipeline_caches_copy_ahead(self):
+    def test_only_raiden_write_back_caches_copy_ahead(self):
         with tpu_envs.SGLANG_TPU_HICACHE_WRITE_BACK_COPY_AHEAD_TOKENS.override(None):
             cache = self._cache_with(_FakeRaidenController(host_capacity=8))
             attach_copy_ahead(cache=cache, chunked_prefill_size=2048)
@@ -1637,9 +1794,11 @@ class TestCopyAheadSelection(CustomTestCase):
             attach_copy_ahead(cache=cache, chunked_prefill_size=2048)
             self.assertIsNone(cache._write_back_copy_ahead)
 
+            # A pipeline stage keeps the same window.
             cache = self._cache_with(_FakeRaidenController(host_capacity=8), pp_size=2)
             attach_copy_ahead(cache=cache, chunked_prefill_size=2048)
-            self.assertIsNone(cache._write_back_copy_ahead)
+            self.assertIsInstance(cache._write_back_copy_ahead, WriteBackCopyAhead)
+            self.assertEqual(cache._write_back_copy_ahead.copy_ahead_tokens, 8192)
 
         with tpu_envs.SGLANG_TPU_HICACHE_WRITE_BACK_COPY_AHEAD_TOKENS.override(0):
             cache = self._cache_with(_FakeRaidenController(host_capacity=8))
@@ -1656,6 +1815,12 @@ class TestCopyAheadSelection(CustomTestCase):
                 cache = self._cache_with(_FakeRaidenController(host_capacity=8))
                 attach_copy_ahead(cache=cache, chunked_prefill_size=2048)
                 self.assertEqual(cache._write_back_copy_ahead.free_ahead_tokens, 100)
+                # It reads the stage's own finished forwards: off on a stage.
+                cache = self._cache_with(
+                    _FakeRaidenController(host_capacity=8), pp_size=2
+                )
+                attach_copy_ahead(cache=cache, chunked_prefill_size=2048)
+                self.assertEqual(cache._write_back_copy_ahead.free_ahead_tokens, 0)
 
 
 if __name__ == "__main__":

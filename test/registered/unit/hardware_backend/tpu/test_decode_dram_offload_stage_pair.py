@@ -2226,6 +2226,99 @@ class TestStagePushesASharedPrefixByItself(_StagePushOpsFixture, CustomTestCase)
         self.assertFalse(self.ops.still_pushable(fork))
 
 
+class TestStageCopiesTheBeginningTheChipsStillHold(
+    _StagePushOpsFixture, CustomTestCase
+):
+    """Under write_back a node has a host copy once it left the chips. The end
+    of a cold branch is then in host RAM while the beginning a warmer branch
+    shares is on the chips alone: not whole in host RAM, the branch would not
+    be pushed and host eviction would take its end. The stage copies that
+    beginning to host RAM without waiting and pushes the branch once it landed."""
+
+    def setUp(self):
+        super().setUp()
+        # The older sessions are stored and out of the way.
+        for seq in (1, 2):
+            _, candidate = self._coldest()
+            self.assertTrue(self.ops.begin(candidate, seq))
+            self.ops.finish(seq, True)
+        self.shared = list(range(400, 404))
+        self.cold = self.shared + [1, 2, 3, 4]
+        self.warm = self.shared + [5, 6, 7, 8]
+        for room, tokens in ((3, self.cold), (4, self.warm)):
+            insert_tokens(self.cache, self.allocator, tokens)
+            self.ops.note_decode_of(
+                pushed_req(room=room, tokens=tokens), recalled=False
+            )
+        # Only the end of the cold branch leaves the chips.
+        self.cache.evict(EvictParams(num_tokens=4))
+        self.fork = root_node(self.cache, self.shared[0])
+        self.full = lambda node: node.component_data[ComponentType.FULL]
+
+    def _acks_land(self):
+        self.cache.check_hicache_events()
+
+    def test_the_beginning_is_copied_then_the_branch_is_pushed_whole(self):
+        self.assertIsNone(self.full(self.fork).host_value)
+        self.assertIsNotNone(self.full(self.fork).value)
+        used = self.host.used
+
+        # Nothing to push yet: the copy was issued, and nothing waited for it.
+        self.assertEqual(self.ops.pick(4), [])
+        self.assertEqual(self.ops.stats["prefix_copies"], 1)
+        self.assertEqual(self.host.used, used + len(self.shared))
+        self.assertIsNotNone(self.fork.write_through_pending_id)
+        # Asked again before the copy landed, it copies nothing more.
+        self.assertEqual(self.ops.pick(4), [])
+        self.assertEqual(self.ops.stats["prefix_copies"], 1)
+
+        self._acks_land()
+        self.assertIsNone(self.fork.write_through_pending_id)
+        # Pinned: host eviction reclaims first what is on the chips too.
+        self.assertGreater(self.full(self.fork).host_lock_ref, 0)
+        # The room it asks for comes from an older session instead.
+        self.assertGreater(self.cache.evict_host(len(self.shared)), 0)
+        self.assertIsNotNone(self.full(self.fork).host_value)
+
+        ((_, candidate),) = self.ops.pick(4)
+        self.assertEqual(candidate.num_tokens, len(self.cold))
+        self.assertFalse(candidate.staged)
+        self.assertTrue(self.ops.still_pushable(candidate))
+        self.assertTrue(self.ops.begin(candidate, 3))
+        sent = self.ops._ctx.channel.send_stage_push.call_args.kwargs
+        self.assertEqual(list(sent["tokens"]), self.cold)
+        # The push holds the path; the stage's own pin is gone.
+        self.assertEqual(self.ops._prefix_pins, {})
+        self.ops.finish(3, True)
+        self.assertEqual(self.full(self.fork).host_lock_ref, 0)
+        # The beginning stays on the chips for the warmer branch.
+        self.assertIsNotNone(self.full(self.fork).value)
+        self.assertEqual(self.ops.stats["not_resumable"], 0)
+
+    def test_the_pin_goes_with_the_leaf(self):
+        self.assertEqual(self.ops.pick(4), [])
+        self._acks_land()
+        self.assertGreater(self.full(self.fork).host_lock_ref, 0)
+        # A request takes the branch up again: no longer a leaf about to leave.
+        self.ops._drop_prefix_pins(keep=())
+        self.assertEqual(self.full(self.fork).host_lock_ref, 0)
+        self.assertEqual(self.ops._prefix_pins, {})
+
+    def test_nothing_is_copied_without_free_room_for_it(self):
+        self.host.used = self.HOST_CAPACITY - len(self.shared) + 1
+        self.assertEqual(self.ops.pick(4), [])
+        self.assertEqual(self.ops.stats["prefix_copies"], 0)
+        self.assertIsNone(self.full(self.fork).host_value)
+        # As before: the branch cannot resume from host RAM.
+        self.assertEqual(self.ops.stats["not_resumable"], 1)
+
+    def test_a_write_through_tree_copies_nothing(self):
+        self.cache.is_write_back = False
+        self.assertEqual(self.ops.pick(4), [])
+        self.assertEqual(self.ops.stats["prefix_copies"], 0)
+        self.assertEqual(self.ops.stats["not_resumable"], 1)
+
+
 class TestStagePushesTheWindowsInsideABranch(_StagePushOpsFixture, CustomTestCase):
     """A hybrid model resumes only where a window ends. The prefill keeps the
     window of every evicted node, so a push brings the windows that end

@@ -318,7 +318,11 @@ class TestRuntimeEnvironment(unittest.TestCase):
         self.assertEqual(args["attention_backend"], "pallas_tpu_rpa_batched")
         self.assertTrue(args["disable_overlap_schedule"])
         self.assertEqual(args["chunked_prefill_size"], 8192)
-        self.assertEqual(args["hicache_write_policy"], "write_through")
+        # The TP8 prefill's policy, with a window sized for a stage's small pool.
+        self.assertEqual(args["hicache_write_policy"], "write_back")
+        window = int(env["SGLANG_TPU_HICACHE_WRITE_BACK_COPY_AHEAD_TOKENS"])
+        self.assertEqual(window % args["page_size"], 0)
+        self.assertGreater(window, 4 * args["chunked_prefill_size"])
         self.assertEqual(args["tpu_compile_tokens"], [1024, 2048, 4096, 8192])
         self.assertEqual(env["SGLANG_TPU_MUSE_PP_PREFILL"], "1")
         self.assertEqual(env["SGLANG_HICACHE_SWA_HOST_KEEP_CHAINED"], "1")

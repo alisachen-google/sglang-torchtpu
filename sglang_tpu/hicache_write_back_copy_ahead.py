@@ -63,6 +63,15 @@ window victims early, at the HiCache poll, under these rules:
     formation and, on the P/D prefill, on each pass of the result wait, whose passes
     the ranks leave together (the readiness of the result is MIN-reduced).
 Only the Full pool has a reserve; a window pool's shortfall is evicted as before.
+
+Pipeline stages each keep a window too. A stage decides everything here from
+its tree, its allocator and the acks its poll finished, and those are the same
+on every stage at the same step: stage 0 counts the ready acks and the count
+travels down the pipeline (``_sync_hicache_ready_counts``), a later stage waits
+for its own copy of an ack stage 0 counted, and an eviction that waits for
+window copies waits for all of them. No stage reads whether its own copy has
+landed. Free-ahead does, through the stage's fence (which of its forwards have
+finished), so it stays off under pipeline parallelism.
 """
 
 from __future__ import annotations
@@ -543,10 +552,10 @@ def attach_copy_ahead(
         return
     from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
 
-    if cache.pp_size > 1 or not isinstance(cache.tree_core, UnifiedTreeCore):
+    if not isinstance(cache.tree_core, UnifiedTreeCore):
         logger.warning(
-            "HiCache write_back copy-ahead needs the Python tree core and no "
-            "pipeline parallelism; evictions back up their victims synchronously."
+            "HiCache write_back copy-ahead needs the Python tree core; evictions "
+            "back up their victims synchronously."
         )
         return
     copy_ahead_tokens = resolve_copy_ahead_tokens(
@@ -570,6 +579,14 @@ def attach_copy_ahead(
         else None
     )
     free_ahead_tokens = resolve_free_ahead_tokens(page_size=cache.page_size)
+    if free_ahead_tokens > 0 and cache.pp_size > 1:
+        # It demotes by what this stage's own forwards have finished, which
+        # the other stages do not share: their trees would part.
+        logger.warning(
+            "HiCache write_back free-ahead is off under pipeline parallelism; "
+            "the copy-ahead window still runs."
+        )
+        free_ahead_tokens = 0
     cache._write_back_copy_ahead = WriteBackCopyAhead(
         cache=cache,
         copy_ahead_tokens=copy_ahead_tokens,

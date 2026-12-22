@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import msgspec
 
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+from sglang.srt.mem_cache.unified_cache.cache_action import BackupKV
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang_tpu.disaggregation.decode_dram_offload import (
@@ -316,10 +317,16 @@ class StagePushOps:
         self._announced: set = set()
         self._push_while_idle = tpu_envs.SGLANG_PD_OFFLOAD_PUSH_WHILE_IDLE.get()
         self._stage_idle = tpu_envs.SGLANG_PD_OFFLOAD_STAGE_IDLE_DEVICE_SESSIONS.get()
+        # Leaf id -> (leaf, host locks) of the copies ``_copy_chip_prefix`` made
+        # of the beginning of its path.
+        self._prefix_pins: dict[int, tuple[Any, list[Any]]] = {}
         self.stats = dict.fromkeys(
             (
                 "staged",
                 "staging_failed",
+                # Nodes copied to host RAM for a branch whose beginning was on
+                # the chips alone.
+                "prefix_copies",
                 # Leaves passed over, each time a stage looked for a push.
                 "skipped_in_use",
                 "not_resumable",
@@ -442,6 +449,7 @@ class StagePushOps:
     def release_all(self) -> None:
         if self._pushes:
             raise RuntimeError("stage pushes are in flight; the engine is not idle")
+        self._drop_prefix_pins(keep=())
         self._routes.clear()
         self._pushed_len.clear()
         self._covered.clear()
@@ -489,6 +497,58 @@ class StagePushOps:
             int(share * ctx.swa_host_pool.size) // ctx.window_tokens,
         )
         return tokens, windows
+
+    def _copy_chip_prefix(self, leaf: Any) -> bool:
+        """Whether nodes of the path of ``leaf`` are being copied to host RAM.
+
+        Under write_back a node has a host copy once it left the chips, so the
+        end of a cold branch is in host RAM while the beginning a warmer
+        branch shares is on the chips alone: the branch is not whole in host
+        RAM, and host eviction would take its end with no push. Those nodes
+        are copied as the copy-ahead window copies its victims: issued here,
+        finished by the step's poll, which finishes the same acks on every
+        stage, and nothing waits. The copies stay pinned while the leaf is
+        about to leave, since host eviction reclaims first the host copy of
+        what is on the chips too. Only into free room: a copy that had to
+        make room would evict the coldest leaf, this one."""
+        cache = self._ctx.cache
+        if not getattr(cache, "is_write_back", False):
+            return False
+        under_way, on_chips = False, []
+        for node in path_nodes(cache, leaf):
+            data = node.component_data[ComponentType.FULL]
+            if data.host_value is not None:
+                under_way = under_way or node.write_through_pending_id is not None
+            elif data.value is None or node.write_through_pending_id is not None:
+                return False
+            else:
+                on_chips.append(node)
+        if not on_chips:
+            return under_way
+        tokens = sum(len(node.key) for node in on_chips)
+        if tokens > self._ctx.host_pool.available_size():
+            return under_way
+        locks = self._prefix_pins.setdefault(leaf.id, (leaf, []))[1]
+        # From the root: a backup follows its parent's.
+        for node in reversed(on_chips):
+            written = cache._execute_and_commit_kv_backup(
+                BackupKV(node_ids=[node.id]), write_back=False
+            )
+            if written is None or node.id not in cache.ongoing_write_through:
+                break
+            locks.append((node.id, cache.inc_host_lock_ref(node.id).to_dec_params()))
+            self.stats["prefix_copies"] += 1
+            under_way = True
+        cache.flush_pending_backups()
+        return under_way
+
+    def _drop_prefix_pins(self, keep: Sequence[Any]) -> None:
+        """Unpin the copies made for the leaves that are not in ``keep``."""
+        if not self._prefix_pins:
+            return
+        kept = {leaf.id for leaf in keep}
+        for leaf_id in [i for i in self._prefix_pins if i not in kept]:
+            unlock_host_path(self._ctx.cache, self._prefix_pins.pop(leaf_id)[1])
 
     def _own_tokens(self, leaf: Any) -> int:
         """Tokens of the path of ``leaf`` no other branch shares: what host
@@ -773,6 +833,7 @@ class StagePushOps:
         start = 0
         # Every slot walks this list: only the coldest few are looked at.
         leaves = self._about_to_leave(cold)[:_PICK_FROM_COLDEST]
+        self._drop_prefix_pins(keep=leaves)
         while start < len(leaves) and len(picked) < limit:
             # Leaves of one access time are ordered by content, which is the
             # same on every stage.
@@ -783,6 +844,9 @@ class StagePushOps:
             group = []
             for node in leaves[start:end]:
                 tokens = self._held_whole(node)
+                if tokens is None and self._copy_chip_prefix(node):
+                    # Whole in host RAM once those copies land.
+                    continue
                 if tokens is None:
                     # The window at its end is gone from host RAM, or pages of
                     # its tail: the deepest length it can still resume from.
@@ -1060,6 +1124,10 @@ class StagePushOps:
             staged=candidate.staged,
         )
         self._pushes[seq] = push
+        # The push holds the path now.
+        pins = self._prefix_pins.pop(node.id, None)
+        if pins is not None:
+            unlock_host_path(ctx.cache, pins[1])
         if self._tracer is not None:
             self._tracer.emit(
                 "push_begun",

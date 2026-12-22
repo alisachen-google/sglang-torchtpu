@@ -258,9 +258,9 @@ _PP_CHUNK_TARGET_MS = "182"
 # Draft KV crosses from 8 heads on one TensorCore to one head per decode rank; fp8 token-major
 # pages pack two heads into each word, which the transfer cannot split.
 _PP_DRAFT_KV_DTYPE = "bfloat16"
-# Host RAM behind a PP8 prefill, GB per rank. A stage's device pool holds 2.8M tokens and
-# write_through keeps the same tokens in host RAM, so the prefill reaches only its host pool
-# (72 GB: about 12.3M tokens); a TP8 prefill reaches 18.5M and the decode's DRAM. A replay's
+# Host RAM behind a PP8 prefill, GB per rank. A stage's device pool holds 2.8M tokens and its
+# host pool what left it (write_back, 72 GB: about 12.3M tokens), less the copy-ahead window,
+# which is on both; a TP8 prefill reaches 18.5M and the decode's DRAM. A replay's
 # first turns alone are 17M tokens at 84 lanes, and what does not fit is computed again, each
 # recompute evicting a prompt a queued turn still needs. So most of the decode's host RAM goes
 # to the branches the stages push (50 GB a rank: about 8M tokens a decode) and the decode's own
@@ -276,6 +276,13 @@ _PP_STAGE_STORE_GB = 50
 # 128 pages) the 272 windows of a decode were all taken with 71% of its pages used, and
 # what was evicted for a window was a session's end with everything behind it.
 _PP_STAGE_PAGES_PER_WINDOW_PAGE = 10
+# Tokens a stage keeps copied to host ahead of its device eviction. A stage's device pool is
+# small against what a step brings back from host RAM (a step with a reload takes 175K tokens
+# at the median, 467K at p90 and 790K at most, 40 lanes), and what an eviction takes past the
+# window is copied while the stage waits. The four-chunk default (32,768) would leave 80% of
+# those tokens to that wait; this leaves under 3% (replayed on the steps of two runs). The
+# window is on the device and in host RAM at once, so it is what write_back does not add.
+_PP_COPY_AHEAD_TOKENS = 786432
 _OFFLOAD_ENV = "SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM"
 # The P/D decode drafts with the fused DFlash2 step kernels: the draft step, its fp8 head
 # with exact top-k, and the draft KV write each run as one program. They read and write the
@@ -394,9 +401,8 @@ def _apply_pp_prefill(config: dict, mode: str) -> None:
         # Requests in the pipeline: eight chunks in flight and one to enter, about two short
         # turns a chunk. A step still holds at most 16.
         max_running_requests=32,
-        # The write policy served under pipeline parallelism (the PP8 + HiCache nightly);
-        # write_back's copy-ahead window does not run there, so it would stall on evictions.
-        hicache_write_policy="write_through",
+        # write_back as on a TP8 prefill (the base profile): what is on the device is not
+        # in host RAM too, so the two pools add up.
         hicache_size=_PP_PREFILL_HICACHE_GB,
         pp_max_micro_batch_size=16,
         torch_compile_max_bs=16,
@@ -412,6 +418,7 @@ def _apply_pp_prefill(config: dict, mode: str) -> None:
         SGLANG_TPU_MUSE_PP_PREFILL="1",
         SGLANG_PP_LAYER_PARTITION="7,8,8,8,8,8,8,7",
         SGLANG_TPU_PP_CHUNK_TARGET_MS=_PP_CHUNK_TARGET_MS,
+        SGLANG_TPU_HICACHE_WRITE_BACK_COPY_AHEAD_TOKENS=str(_PP_COPY_AHEAD_TOKENS),
         # Keep a window to resume from every 32K tokens; those are pushed too.
         SGLANG_HICACHE_SWA_HOST_KEEP_CHAINED="1",
         # The expert-sorted gather hides under the first expert dot on SparseCore.
