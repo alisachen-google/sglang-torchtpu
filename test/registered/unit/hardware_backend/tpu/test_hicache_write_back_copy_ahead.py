@@ -12,6 +12,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
+import random
 import unittest
 from collections import defaultdict
 from array import array
@@ -281,8 +282,9 @@ def _attach_write_back(
     host_capacity: int,
     copy_ahead_tokens: int,
     swa_host_capacity: int = 0,
+    controller_cls: type = _FakeRaidenController,
 ) -> _FakeRaidenController:
-    controller = _FakeRaidenController(
+    controller = controller_cls(
         host_capacity=host_capacity, swa_host_capacity=swa_host_capacity
     )
     cache.cache_controller = controller
@@ -1846,6 +1848,260 @@ class TestWindowCopyHoldsNoPath(CustomTestCase):
         self.assertIn("1 acked after", waited.output[-1])
         self.assertIn("in flight now 0 (0 tokens)", waited.output[-1])
         self.assertIn("1 evictions waited for 1 window copies", waited.output[-1])
+
+
+class _ReadTrackingController(_FakeRaidenController):
+    """Remembers the device pages each copy reads until its future is ready."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.reads: list = []
+
+    def start_writing(self) -> None:
+        pages = frozenset(
+            int(i) for _, device, _ in self.write_queue for i in device.tolist()
+        )
+        queued = len(self.ack_write_queue)
+        super().start_writing()
+        if len(self.ack_write_queue) > queued:
+            self.reads.append((self.ack_write_queue[-1].finish_event, pages))
+
+    def pages_being_read(self) -> set:
+        self.reads = [
+            (future, pages) for future, pages in self.reads if not future.ready
+        ]
+        return set().union(*(pages for _, pages in self.reads))
+
+    def futures_under_way(self) -> list:
+        return [future for future, _ in self.reads if not future.ready]
+
+
+class _Traffic:
+    """One engine under scripted traffic: conversations that grow and fork,
+    requests that hold a path for a while, evictions, and copies that land when
+    the script says. Every free of a device page is checked against the copies
+    still reading."""
+
+    def __init__(self, test, *, pool: int, host: int, window: int):
+        self.test = test
+        self.pool = pool
+        self.cache, self.allocator = _build_cache(kv_size=pool)
+        self.controller = _attach_write_back(
+            self.cache,
+            host_capacity=host,
+            copy_ahead_tokens=window,
+            controller_cls=_ReadTrackingController,
+        )
+        self.frees = 0
+        # (tokens, receipt) of the paths requests hold.
+        self.held: list = []
+        orig_free = self.allocator.free
+
+        def free(indices, *args, **kwargs):
+            under_copy = self.controller.pages_being_read() & {
+                int(i) for i in indices.tolist()
+            }
+            test.assertFalse(under_copy, f"pages freed under a copy: {under_copy}")
+            self.frees += 1
+            return orig_free(indices, *args, **kwargs)
+
+        self.allocator.free = free
+
+    def _leaf(self, tokens: list) -> int | None:
+        match = self.cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", tokens)))
+        )
+        node = self.cache.tree_core.node_by_id(match.last_device_node)
+        return None if node is self.cache.tree_core.root_node else node.id
+
+    def insert(self, tokens: list) -> None:
+        """Pages for the whole prompt; the tree gives back those it has already."""
+        short = len(tokens) - self.allocator.available_size()
+        if short > 0:
+            self.cache.evict(EvictParams(num_tokens=short))
+        value = self.allocator.alloc(len(tokens))
+        if value is None:
+            return
+        self.cache.insert(InsertParams(key=RadixKey(array("q", tokens)), value=value))
+
+    def _device_pages(self) -> list:
+        pages = []
+        stack = list(self.cache.tree_core.root_node.children.values())
+        while stack:
+            node = stack.pop()
+            value = node.component_data[FULL].value
+            if value is not None:
+                pages.extend(int(i) for i in value.tolist())
+            stack.extend(node.children.values())
+        return pages
+
+    def hold(self, tokens: list) -> None:
+        leaf = self._leaf(tokens)
+        if leaf is not None:
+            self.held.append((leaf, self.cache.inc_lock_ref(leaf).to_dec_params()))
+
+    def release(self) -> None:
+        if self.held:
+            self.cache.dec_lock_ref(*self.held.pop(0))
+
+    def evict(self, tokens: int) -> int:
+        return self.cache.evict(EvictParams(num_tokens=tokens)).num_tokens_evicted
+
+    def land(self, rng: random.Random) -> None:
+        for future in self.controller.futures_under_way():
+            if rng.random() < 0.5:
+                future.ready = True
+
+    def poll(self) -> None:
+        self.cache.check_hicache_events()
+
+    def check(self) -> None:
+        cache, core = self.cache, self.cache.tree_core
+        cache.sanity_check()
+        # Every page is the tree's once or free: none lost, none handed out twice.
+        pages = self._device_pages()
+        self.test.assertEqual(len(pages), len(set(pages)))
+        self.test.assertEqual(len(pages) + self.allocator.available_size(), self.pool)
+        for ack_id in cache._write_back_copy_ahead.pending_node_ids:
+            node = core.node_by_id(ack_id)
+            self.test.assertFalse(node.evicted)
+            self.test.assertNotIn(node, core.evictable_device_leaves)
+        # A copy holds no Full lock: only the requests' paths are protected.
+        held = set()
+        for leaf, _ in self.held:
+            node = core.node_by_id(leaf)
+            while node is not core.root_node:
+                held.add(node)
+                node = node.parent
+        self.test.assertEqual(
+            cache.full_protected_size(), sum(len(node.key) for node in held)
+        )
+
+    def shape(self) -> tuple:
+        """The tree as another stage must have it too, without node ids."""
+        core = self.cache.tree_core
+        pending = self.cache._write_back_copy_ahead.pending_node_ids
+        nodes = []
+        stack = [(core.root_node, ())]
+        while stack:
+            node, path = stack.pop()
+            for child in node.children.values():
+                key = path + tuple(child.key.token_ids)
+                nodes.append(
+                    (
+                        key,
+                        child.evicted,
+                        child.backuped,
+                        child in core.evictable_device_leaves,
+                        child.write_through_pending_id is not None,
+                        child.id in pending,
+                    )
+                )
+                stack.append((child, key))
+        return (
+            tuple(sorted(nodes)),
+            self.cache.full_evictable_size(),
+            self.allocator.available_size(),
+            self.controller.host.used,
+        )
+
+
+class TestWindowCopyUnderRandomTraffic(CustomTestCase):
+    """Scripted random traffic over the window: no page is freed while a copy
+    reads it, the tree's own invariants hold after every step, and pipeline
+    stages whose copies land at different times keep the same tree."""
+
+    setUp = TestWriteBackCopyAhead.setUp
+
+    STEPS = 400
+
+    @staticmethod
+    def _script(seed: int, steps: int):
+        """(operation, argument) pairs; the same for every stage of a pipeline."""
+        rng = random.Random(seed)
+        conversations = [[10 + i] * 4 for i in range(3)]
+        for _ in range(steps):
+            roll = rng.random()
+            if roll < 0.40:
+                # A turn: one conversation grows, or forks at an earlier point.
+                at = rng.randrange(len(conversations))
+                base = conversations[at]
+                if rng.random() < 0.3 and len(base) > 6:
+                    base = base[: rng.randrange(3, len(base) - 1)]
+                grown = base + [rng.randrange(1, 9)] * rng.randrange(2, 9)
+                if len(grown) > 40:
+                    grown = [10 + rng.randrange(6)] * 4
+                if rng.random() < 0.5:
+                    conversations[at] = grown
+                else:
+                    conversations.append(grown)
+                    del conversations[:-6]
+                yield "insert", grown
+            elif roll < 0.55:
+                yield "hold", rng.choice(conversations)
+            elif roll < 0.72:
+                yield "release", None
+            elif roll < 0.90:
+                yield "evict", rng.randrange(4, 28)
+            else:
+                yield "poll", None
+
+    def _run(self, engines: list, seed: int) -> None:
+        landings = [random.Random(seed * 100 + i) for i in range(len(engines))]
+        evicted = 0
+        for operation, argument in self._script(seed, self.STEPS):
+            results = []
+            for engine in engines:
+                if operation == "insert":
+                    engine.insert(argument)
+                elif operation == "hold":
+                    engine.hold(argument)
+                elif operation == "release":
+                    engine.release()
+                elif operation == "evict":
+                    results.append(engine.evict(argument))
+            # Copies land at their own times on each stage; stage 0 polls first.
+            for engine, rng in zip(engines, landings):
+                engine.land(rng)
+            for engine in engines:
+                engine.poll()
+            for engine in engines:
+                engine.check()
+            self.assertEqual(len(set(results)), min(1, len(results)))
+            evicted += sum(results[:1])
+            shapes = [engine.shape() for engine in engines]
+            for shape in shapes[1:]:
+                self.assertEqual(shape, shapes[0])
+        # The script did evict, through the window and past it.
+        self.assertGreater(evicted, 200)
+        for engine in engines:
+            self.assertGreater(engine.frees, 50)
+            self.assertGreater(engine.cache._write_back_copy_ahead.num_backups, 20)
+
+    def test_no_page_is_freed_under_a_copy(self):
+        for seed in (1, 2, 3):
+            with self.subTest(seed=seed):
+                self._run([_Traffic(self, pool=96, host=128, window=24)], seed)
+
+    def test_host_pressure_on_the_copies(self):
+        # A host pool smaller than the chip pool: copies compete for host room
+        # and the duplicates outside the window are reclaimed.
+        for seed in (4, 5):
+            with self.subTest(seed=seed):
+                self._run([_Traffic(self, pool=96, host=64, window=24)], seed)
+
+    def test_pipeline_stages_stay_in_step(self):
+        relay = _Relay()
+        for seed in (6, 7):
+            with self.subTest(seed=seed):
+                # Host room for everything: the stages here share one process's
+                # node ids, which a host reclaim's cross-stage check compares.
+                engines = [
+                    _Traffic(self, pool=96, host=4096, window=24) for _ in range(3)
+                ]
+                for rank, engine in enumerate(engines):
+                    relay.join(engine.cache, rank=rank, size=len(engines))
+                self._run(engines, seed)
 
 
 class TestWindowWalkSkipsSupersededBackups(CustomTestCase):
