@@ -259,6 +259,8 @@ class _PushState(msgspec.Struct):
     tokens: int = 0
     # The session was only on the device, where it still is.
     staged: bool = False
+    # A request returned to the branch while it was being pushed.
+    returned: bool = False
 
 
 class StagePushOps:
@@ -334,6 +336,8 @@ class StagePushOps:
                 "not_resumable",
                 "retried",
                 "stored_tokens",
+                # Stored pushes whose branch a request took back meanwhile.
+                "stored_taken_back",
                 # Host eviction of this stage: tokens the decode holds, and the
                 # ones it took with no copy left anywhere.
                 "evicted_stored_tokens",
@@ -437,8 +441,14 @@ class StagePushOps:
             # recalled or not, it drops first when it needs room. So the branch
             # counts as held here alone and is pushed again before it leaves;
             # a push of what the store still has moves only its new end.
+            path = path_nodes(self._ctx.cache, node)
             pushed = self._pushed_len.pop(node, None) is not None
-            self._covered.difference_update(path_nodes(self._ctx.cache, node))
+            self._covered.difference_update(path)
+            for push in self._pushes.values():
+                # The answer its push in flight ends with is for the branch
+                # as it was before the request took it.
+                if any(push.leaf is taken for taken in path):
+                    push.returned = True
             if pushed or on_decode:
                 # Pushed again with the content and length of an earlier
                 # push (a recalled branch is a new node with both), it is a
@@ -1231,7 +1241,14 @@ class StagePushOps:
         channel.forget_victim(seq)
         unlock_host_path(self._ctx.cache, push.locks)
         if stored:
-            self._covered.update(path_nodes(self._ctx.cache, push.leaf))
+            if push.returned:
+                # Stored, and taken back since: the decode may have offered
+                # it to that request already, and drops it first then. Held
+                # here alone as after any take-back, it is proposed again
+                # before it leaves; the decode reads only what it lacks.
+                self.stats["stored_taken_back"] += 1
+            else:
+                self._covered.update(path_nodes(self._ctx.cache, push.leaf))
             self.stats["stored_tokens"] += push.tokens
             self._declined.pop(push.leaf, None)
         else:
