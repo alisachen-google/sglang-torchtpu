@@ -1544,10 +1544,15 @@ class _StagePushOpsFixture:
     """One stage's push ops on a real tree that holds two sessions in host
     RAM, ``a`` colder than ``b``."""
 
+    # Tokens the chips and the host pool hold.
+    KV_SIZE, HOST_CAPACITY = 64, 32
+
     def setUp(self):
         from sglang_tpu.disaggregation.decode_dram_offload import stage_prefill_ops
 
-        self.cache, self.allocator = full_cache(kv_size=64, host_capacity=32)
+        self.cache, self.allocator = full_cache(
+            kv_size=self.KV_SIZE, host_capacity=self.HOST_CAPACITY
+        )
         self.host = self.cache.cache_controller.host
         channel = MagicMock()
         channel.stage_decode_peers.return_value = (1, {0: "tcp://d0"})
@@ -1807,9 +1812,10 @@ class TestStagePushesWhatIsAboutToLeave(_StagePushOpsFixture, CustomTestCase):
         self.assertTrue(self.ops.begin(candidate, seq))
         self.ops.finish(seq, True)
 
-    def test_the_lead_is_half_of_the_pool_unless_set(self):
+    def test_the_lead_is_half_of_a_pool_the_chips_can_fill(self):
         """What arrives between two pushes must fit it: at a quarter, eight
-        prompts admitted together evicted finished ones not yet within it."""
+        prompts admitted together evicted finished ones not yet within it.
+        Here the chips hold 64 tokens, twice the host pool."""
         with tpu_envs.SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS.override(0):
             self.assertEqual(self.ops._lead()[0], 16)
             self.assertEqual(self._leaves(self.ops.pick(4)), [self.a_leaf, self.b_leaf])
@@ -1865,6 +1871,161 @@ class TestStagePushesWhatIsAboutToLeave(_StagePushOpsFixture, CustomTestCase):
         self.assertNotIn(self.a_leaf, self.ops._covered)
         with tpu_envs.SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS.override(32):
             self.assertIn(self.a_leaf, self._leaves(self.ops.pick(4)))
+
+
+class TestTheLeadIsWhatTheChipsHold(_StagePushOpsFixture, CustomTestCase):
+    """A session within the lead is in host RAM and on the decode at once,
+    and with the lead at half of a large pool every finished turn was within
+    it: the store held copies of what the prefill had and dropped them before
+    the prefill did (seen: 99% of what it offered back was still here). What
+    is written to host RAM between two pushes comes off the chips, so the
+    lead is the chip pool (here 16 tokens, a quarter of the host pool)."""
+
+    KV_SIZE, HOST_CAPACITY = 16, 64
+
+    def setUp(self):
+        super().setUp()
+        self.a_leaf = root_node(self.cache, self.a[0])
+        self.b_leaf = root_node(self.cache, self.b[0])
+        patcher = patch.object(prefill_dram_victim_pusher, "_PUSH_FULL_FREE_TOKENS", 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _leaves(self):
+        return [candidate.leaf for _, candidate in self.ops.pick(4)]
+
+    def test_the_lead_is_the_chip_pool_of_the_real_allocator(self):
+        self.assertEqual(self.allocator.size_full, 16)
+        self.assertEqual(self.ops._ctx.host_pool.size, 64)
+        self.assertEqual(self.ops._lead(), (16, 0))
+
+    def test_nothing_is_pushed_while_the_lead_is_free(self):
+        # Two sessions of 8 tokens: 48 of 64 free.
+        self.assertEqual(self._leaves(), [])
+        self.host.alloc(32)
+        self.assertEqual(self._leaves(), [])
+
+    def test_only_the_cold_end_within_the_chip_pool_is_pushed(self):
+        # 9 tokens free: the coldest session makes it 17, past the lead. At
+        # half of the pool (32) the warm session went too.
+        self.host.alloc(39)
+        self.assertEqual(self._leaves(), [self.a_leaf])
+        self.host.alloc(2)
+        self.assertEqual(self._leaves(), [self.a_leaf, self.b_leaf])
+
+    def test_a_pool_smaller_than_two_chip_pools_keeps_half_of_itself_warm(self):
+        self.allocator.size = 48
+        self.assertEqual(self.allocator.size_full, 48)
+        self.assertEqual(self.ops._lead(), (32, 0))
+
+    def test_the_chip_pool_is_read_when_asked(self):
+        """The allocator can be resized after the stage was built."""
+        self.allocator.size = 8
+        self.assertEqual(self.ops._lead(), (8, 0))
+        self.host.alloc(47)
+        # One token free and 8 wanted: the coldest session is enough.
+        self.assertEqual(self._leaves(), [self.a_leaf])
+
+    def test_the_lead_can_still_be_set(self):
+        with tpu_envs.SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS.override(40):
+            self.assertEqual(self.ops._lead(), (40, 0))
+
+    def test_the_floor_holds_on_a_small_chip_pool(self):
+        with patch.object(prefill_dram_victim_pusher, "_PUSH_FULL_FREE_TOKENS", 24):
+            self.assertEqual(self.ops._lead(), (24, 0))
+
+
+class TestTheLeadOnTheAllocatorOfATpuStage(CustomTestCase):
+    """A hybrid model's device allocator has a full-attention pool and a
+    smaller window pool: the lead is the tokens of the full one
+    (``size_full``; ``size`` is the smaller of the two)."""
+
+    def _allocator(self):
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+
+        from sglang_tpu.tpu_platform import TpuSRTPlatform
+        from sglang_tpu.unified_kv_pool import (
+            AttnLayerSpec,
+            TpuUnifiedSWAKVPool,
+            TpuUnifiedSWATokenToKVPoolAllocator,
+        )
+
+        pool = TpuUnifiedSWAKVPool(
+            size=128,
+            page_size=4,
+            dtype=torch.bfloat16,
+            full=AttnLayerSpec(1, 128, [0, 3]),
+            swa=AttnLayerSpec(1, 128, [1, 2]),
+            device="cpu",
+        )
+        with patch(
+            "sglang.srt.mem_cache.allocator.swa.current_platform", TpuSRTPlatform()
+        ):
+            allocator = TpuUnifiedSWATokenToKVPoolAllocator(
+                size=128,
+                page_size=4,
+                dtype=torch.bfloat16,
+                device="meta",
+                kvcache=pool,
+                need_sort=False,
+            )
+        self.assertIsInstance(allocator, SWATokenToKVPoolAllocator)
+        return allocator
+
+    def test_the_stage_reads_the_full_pool_of_the_real_allocator(self):
+        from sglang_tpu.disaggregation.decode_dram_offload import stage_prefill_ops
+
+        allocator = self._allocator()
+        self.assertEqual(allocator.size_full, 128)
+        cache, _ = full_cache(kv_size=64, host_capacity=512)
+        # The tree's own attribute, as the stage reads it.
+        self.assertTrue(hasattr(cache, "token_to_kv_pool_allocator"))
+        cache.token_to_kv_pool_allocator = allocator
+        with (
+            patch.object(stage_prefill_ops, "stage_pool_layout", _layout),
+            patch.object(prefill_dram_victim_pusher, "_PUSH_FULL_FREE_TOKENS", 0),
+        ):
+            ops = stage_prefill_ops.StagePushOps(
+                offload_context(cache=cache, channel=MagicMock()),
+                stage=0,
+                stages=1,
+                serving=lambda: True,
+            )
+            self.assertEqual(ops._lead(), (128, 0))
+            # A window pool smaller than the full one: not the lead.
+            allocator._size_swa = 32
+            self.assertEqual((allocator.size, allocator.size_full), (32, 128))
+            self.assertEqual(ops._lead(), (128, 0))
+
+    def test_the_window_lead_is_the_same_share_of_the_window_pool(self):
+        """The windows of what arrives: a lead of a quarter of the full pool
+        keeps a quarter of the window pool free or on the decode, at most
+        half of it."""
+        from sglang_tpu.disaggregation.decode_dram_offload import stage_prefill_ops
+
+        cache, allocator = hybrid_cache(window=2 * HYBRID_PAGE)
+        with (
+            patch.object(stage_prefill_ops, "stage_pool_layout", _layout),
+            patch.object(prefill_dram_victim_pusher, "_PUSH_FULL_FREE_TOKENS", 0),
+            patch.object(prefill_dram_victim_pusher, "_PUSH_SWA_FREE_WINDOWS", 0),
+        ):
+            ops = stage_prefill_ops.StagePushOps(
+                offload_context(
+                    cache=cache, channel=MagicMock(), page_size=HYBRID_PAGE
+                ),
+                stage=0,
+                stages=1,
+                serving=lambda: True,
+            )
+            ctx = ops._ctx
+            window = ctx.window_tokens
+            self.assertEqual((ctx.host_pool.size, ctx.swa_host_pool.size), (4096, 1024))
+            allocator.size_full = 1024
+            self.assertEqual(ops._lead(), (1024, 256 // window))
+            allocator.size_full = 1 << 20
+            self.assertEqual(ops._lead(), (2048, 512 // window))
+            with tpu_envs.SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS.override(4096):
+                self.assertEqual(ops._lead(), (4096, 512 // window))
 
 
 class TestStagePushesASharedPrefixByItself(_StagePushOpsFixture, CustomTestCase):

@@ -186,14 +186,26 @@ _READY_TIMEOUT_S = 30.0
 # tokens earlier (128000 of 131072 shared tokens, against 130048 locally).
 # A window is two pages on gpt-oss, so every node end costs 6% more pages.
 _WINDOW_SPACING_TOKENS = 2048
-# Arbitrary: the share of a stage's host pool, counted from its cold end,
-# that is kept free or on the decode already. It must hold what arrives
-# between two pushes: the prompts admitted together and, larger, the recalls
-# that land together (a pulled session of 600K tokens lands in seconds). At
-# a quarter of a pool of 15 prompts with 8 served at a time, the next 8
-# evicted three finished prompts that were not yet within the lead (seen:
-# one session computed again in each of three rounds). At half, a replay of
-# an AgentX run found 0.4 points fewer prompt tokens than at a quarter.
+# The lead: the tokens of a stage's host pool, counted from its cold end,
+# that are kept free or on the decode already. It must hold what arrives
+# between two pushes: the prompts that finish together and the recalls that
+# land together (a pulled session of 600K tokens lands in seconds). At a
+# quarter of a pool of 15 prompts with 8 served at a time, the next 8 evicted
+# three finished prompts that were not yet within the lead (seen: one session
+# computed again in each of three rounds). What finishes together is what
+# the chips hold, so the lead is the chip pool, and no more than this share
+# of the host pool (arbitrary: a pool smaller than two chip pools keeps half
+# of itself warm).
+#
+# Not more than that: a session within the lead is in host RAM and on the
+# decode at once. With the lead at half of a pool of 10.6M tokens under 64
+# lanes, every finished turn was within it (seen: pushed 13 s after its
+# turn, 99% of what the store offered back was still here), each turn of a
+# session of 500K tokens landed 2,000 pages again, and the store turned over
+# 30 times in 45 minutes: it evicted a session 74 s after its push, before
+# host RAM dropped it (129 s), and held nothing host RAM did not. In a
+# replay of that run's arrivals the store adds 0.2 to 0.6 points of found
+# prompt tokens at that lead and 5 to 6 at the chip pool (2.8M).
 _PUSH_LEAD_POOL_FRACTION = 0.5
 # Arbitrary: how many of the coldest host-backed leaves a stage looks at for
 # its proposals of a slot; what eviction left of one session is several.
@@ -430,8 +442,8 @@ class StagePushOps:
         """Whether to push now. Ahead of the first eviction: a push takes a
         ring for its verdict and seconds for its pages, and until it settles
         its path is locked, so that eviction takes the next session instead.
-        Begun with ``_PUSH_LEAD_POOL_FRACTION`` of the pool still free, it
-        is stored before the pool is full."""
+        Begun with the lead (``_lead``) still free, it is stored before the
+        pool is full."""
         ctx = self._ctx
         lead, _ = self._lead()
         return ctx.host_pool.available_size() < lead or (
@@ -444,17 +456,24 @@ class StagePushOps:
         """(tokens, windows) of the host pools that are kept either free or
         on the decode already, counted from the cold end."""
         ctx = self._ctx
-        # Set, the lead in tokens; unset, a share of the pool, or the floor
-        # for prompts of a few thousand tokens.
+        # Set, the lead in tokens; unset, what the chips hold, at most a
+        # share of the pool, or the floor for prompts of a few thousand
+        # tokens. The chip pool is read when asked: it can be resized.
         tokens = tpu_envs.SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS.get() or max(
             prefill_dram_victim_pusher._PUSH_FULL_FREE_TOKENS,
-            int(_PUSH_LEAD_POOL_FRACTION * ctx.host_pool.size),
+            min(
+                int(_PUSH_LEAD_POOL_FRACTION * ctx.host_pool.size),
+                int(ctx.cache.token_to_kv_pool_allocator.size_full),
+            ),
         )
         if ctx.swa_host_pool is None or not ctx.window_tokens:
             return tokens, 0
+        # The same share of the window pool as of the full pool: the windows
+        # of what arrives.
+        share = min(_PUSH_LEAD_POOL_FRACTION, tokens / ctx.host_pool.size)
         windows = max(
             prefill_dram_victim_pusher._PUSH_SWA_FREE_WINDOWS,
-            int(_PUSH_LEAD_POOL_FRACTION * ctx.swa_host_pool.size) // ctx.window_tokens,
+            int(share * ctx.swa_host_pool.size) // ctx.window_tokens,
         )
         return tokens, windows
 

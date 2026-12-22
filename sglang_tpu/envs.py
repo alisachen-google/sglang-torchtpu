@@ -591,8 +591,9 @@ class TpuEnvs:
     # many windows long a stored branch is taken to be. 0: from the stride at
     # which the prefill keeps windows (SGLANG_HICACHE_SWA_RESUME_STRIDE).
     SGLANG_PD_OFFLOAD_STAGE_PAGES_PER_WINDOW_PAGE = EnvInt(0)
-    # A pipeline prefill starts pushing cold branches once its full-attention
-    # host pool has fewer free tokens than this. 0: a quarter of the pool.
+    # A pipeline prefill keeps this many tokens of its full-attention host
+    # pool, counted from the cold end, free or on the decode already. 0: what
+    # the chips hold, at most half of the pool.
     SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS = EnvInt(0)
     # Debugging: a pipeline prefill hashes the bytes of every host page it
     # pushes to decode DRAM and of every page it recalls, and counts the
