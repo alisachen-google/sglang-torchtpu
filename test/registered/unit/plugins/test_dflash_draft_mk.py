@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 import torch
 import torch._dynamo.config
+from jax.experimental.pallas import tpu as pltpu
 
 from sglang.srt.models.dflash import _grouped_conv
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -28,6 +29,7 @@ from sglang_tpu.megakernels.dflash_megakernel.config import (
 )
 from sglang_tpu.megakernels.dflash_megakernel.kernel import (
     _qk_norm_and_neox_rope,
+    _swa_attention,
     dflash_scratch_vmem_bytes,
 )
 from sglang_tpu.megakernels.dflash_megakernel.ops import (
@@ -325,6 +327,126 @@ def test_non_causal_swa_attention_boundary_and_window(kv_dtype: str, swa: int) -
         )
         > 1e-3
     )
+
+
+@pytest.mark.parametrize("kv_dtype", ["fp8_e4m3", "bfloat16"])
+@pytest.mark.parametrize("ctx_lens", [(0, 5), (64, 131), (300, 257)])
+def test_swa_attention_kernel_reads_either_pool_dtype(
+    kv_dtype: str, ctx_lens: tuple[int, int]
+) -> None:
+    """The kernel's window attention reads K and V of a page from a 32-bit lane in either
+    pool dtype (a byte each in fp8, 16 bits each in bf16) and matches the reference: an
+    empty context, one inside the window, and one the window has slid along."""
+    cfg = DFlashMKConfig(
+        tp=1,
+        n_layers=1,
+        hidden=1024,
+        q_heads=2,
+        kv_heads=1,
+        head_dim=128,
+        inter_local=512,
+        block_size=4,
+        conv_taps=2,
+        conv_groups=64,
+        conv_group_size=16,
+        vocab_size=512,
+        v_local=512,
+        v_pad=512,
+        top_k=4,
+        page_size=64,
+        sliding_window=128,
+        max_pages_per_req=6,
+        kv_chunk_pages=2,
+        kv_dtype=kv_dtype,
+        n_req=2,
+        rows=8,
+        ring_slots=6,
+        stream_depth=4,
+    ).validate()
+    hd, ps, cp = cfg.head_dim, cfg.page_size, cfg.kv_chunk_pages
+    dt = jnp.float8_e4m3fn if kv_dtype == "fp8_e4m3" else jnp.bfloat16
+    rng = np.random.default_rng(29 + sum(ctx_lens))
+    num_pages = 2 * cfg.max_pages_per_req + 1
+    # K and V differ in every element, so a read of the wrong half of a lane shows.
+    kv_np = rng.standard_normal((num_pages, ps, 1, cfg.kv_packing, hd)) * 0.5
+    kv_np[:, :, :, 2:, :] = 0.0
+    kv_buf = jnp.asarray(kv_np, dt)
+    assert (cfg.kv_heads_packed, cfg.kv_packing) == (1, 2 if dt == jnp.bfloat16 else 4)
+    # Each request has its own pages, listed out of pool order.
+    page_indices = jnp.asarray(
+        np.concatenate(
+            [
+                1 + rng.permutation(cfg.max_pages_per_req),
+                1 + cfg.max_pages_per_req + rng.permutation(cfg.max_pages_per_req),
+            ]
+        ),
+        jnp.int32,
+    )
+    kv_lens = jnp.asarray([n + cfg.block_size for n in ctx_lens], jnp.int32)
+    q = jnp.asarray(rng.standard_normal((cfg.rows, cfg.q_dim)) * 0.5, jnp.bfloat16)
+    k = jnp.asarray(rng.standard_normal((cfg.rows, hd)) * 0.5, jnp.bfloat16)
+    v = jnp.asarray(rng.standard_normal((cfg.rows, hd)) * 0.5, jnp.bfloat16)
+    # The kernel holds its own block's K and V already rounded to the pool dtype.
+    k_own, v_own = (x.astype(dt).astype(jnp.float32) for x in (k, v))
+
+    def _run(kv_hbm, lens_r, pages_r, q_r, k_r, v_r, out_r, chunk_r, sems_r):
+        _swa_attention(
+            kv_hbm=kv_hbm,
+            kv_lens_ref=lens_r,
+            page_indices_ref=pages_r,
+            q_ref=q_r,
+            k_ref=k_r,
+            v_ref=v_r,
+            attn_out_ref=out_r,
+            kv_chunk_ref=chunk_r,
+            kv_sems_ref=sems_r,
+            cfg=cfg,
+        )
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    out = pl.pallas_call(
+        _run,
+        out_shape=jax.ShapeDtypeStruct((cfg.rows, cfg.q_dim), jnp.float32),
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            vmem,
+            vmem,
+            vmem,
+        ],
+        out_specs=vmem,
+        scratch_shapes=[
+            pltpu.VMEM((2, cp, ps, cfg.kv_heads_packed, cfg.kv_packing, hd), dt),
+            pltpu.SemaphoreType.DMA((2, cp)),
+        ],
+        interpret=True,
+    )(kv_buf, kv_lens, page_indices, q.astype(jnp.float32), k_own, v_own)
+
+    ref = _ref_swa_attention(
+        q.reshape(cfg.rows, cfg.q_heads, hd),
+        k[:, None, :],
+        v[:, None, :],
+        kv_buf,
+        kv_lens,
+        page_indices,
+        cfg=cfg,
+    )
+    got = np.asarray(out, np.float32)
+    assert np.all(np.isfinite(got))
+    np.testing.assert_allclose(got, np.asarray(ref, np.float32), rtol=0.0, atol=2e-2)
+    if max(ctx_lens) > 0:
+        # Reading V where K is (or the reverse) is far outside the tolerance.
+        swapped = _ref_swa_attention(
+            q.reshape(cfg.rows, cfg.q_heads, hd),
+            k[:, None, :],
+            v[:, None, :],
+            kv_buf[:, :, :, jnp.asarray([1, 0, *range(2, cfg.kv_packing)]), :],
+            kv_lens,
+            page_indices,
+            cfg=cfg,
+        )
+        assert float(np.max(np.abs(got - np.asarray(swapped, np.float32)))) > 0.1
 
 
 def test_non_causal_swa_unaligned_3chunk_and_no_oob_reads() -> None:

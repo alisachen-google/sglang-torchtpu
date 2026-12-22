@@ -328,7 +328,7 @@ class TestRuntimeEnvironment(unittest.TestCase):
         self.assertFalse([k for k in env if k.startswith("SGLANG_TPU_MUSE_MK_")])
         gather = [f for f in env["LIBTPU_INIT_ARGS"].split() if "offload_gather" in f]
         self.assertEqual(gather, ["--xla_tpu_offload_gather_to_sparsecore=true"])
-        # The decode is the TP8 profile, on the unfused draft path (bf16 draft KV).
+        # The decode is the TP8 profile.
         self.assertEqual(decode["server_args"]["tp_size"], 8)
         self.assertNotIn("pp_size", decode["server_args"])
         self.assertEqual(decode["runtime_env"]["SGLANG_TPU_MUSE_MEGAKERNEL"], "1")
@@ -352,7 +352,19 @@ class TestRuntimeEnvironment(unittest.TestCase):
         window_tokens, page_tokens = 2048, 256
         self.assertLessEqual(ratio * window_tokens, 21_000)
         self.assertGreaterEqual(ratio * window_tokens // page_tokens, 64)
-        self.assertNotIn("SGLANG_TPU_DFLASH_DRAFT_MEGAKERNEL", decode["runtime_env"])
+        # The fused DFlash2 draft kernels run on the decode's bf16 draft pool, as behind a
+        # megakernel prefill on its fp8 one; a PP stage never drafts.
+        for key in (
+            "SGLANG_TPU_DFLASH_DRAFT_MEGAKERNEL",
+            "SGLANG_TPU_DFLASH_FUSED_HEAD_TOPK",
+            "SGLANG_TPU_DFLASH_FUSED_KV_WRITER",
+        ):
+            self.assertEqual(decode["runtime_env"].get(key), "1")
+            self.assertNotIn(key, prefill["runtime_env"])
+        with mock.patch.dict(os.environ, {**pp, "MUSE_PD_PROFILE": "8:8:64"}):
+            wide = agentic.get_config(24, mode="decode")
+        # 8-token verify keeps the unfused draft path, as behind a megakernel prefill.
+        self.assertNotIn("SGLANG_TPU_DFLASH_DRAFT_MEGAKERNEL", wide["runtime_env"])
         # Overrides written for the TP8 prefill fail at once, not after the model load.
         for mode, bad in (
             ("prefill", {"MUSE_PD_ARGS_JSON": '{"ep_size": 8}'}),

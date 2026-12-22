@@ -47,6 +47,9 @@ _OP_NS = "sglang_tpu_pallas"
 MAX_DRAFT_ROWS = 64
 MAX_DRAFT_REQUESTS = 16
 SUPPORTED_BLOCK_SIZES = (4, 8)
+# Element types of the token-major draft KV pool the kernels read and write: K and V of a
+# head share a 32-bit lane, a byte each (fp8) or 16 bits each (bf16).
+DRAFT_KV_POOL_DTYPES = (torch.float8_e4m3fn, torch.bfloat16)
 
 
 def max_draft_requests(block_size: int) -> int:
@@ -478,9 +481,10 @@ def check_draft_model(
     tp_rank, tp = get_group_rank_size(fc.tp_group)
     if tp != 8:
         raise NotImplementedError(f"the DFlash draft megakernel needs TP 8, got {tp}")
-    if kv_pool.store_dtype != torch.float8_e4m3fn:
+    if kv_pool.store_dtype not in DRAFT_KV_POOL_DTYPES:
         raise NotImplementedError(
-            f"the DFlash draft megakernel needs an fp8 draft KV pool, got {kv_pool.store_dtype}"
+            "the DFlash draft megakernel needs an fp8 or a bf16 draft KV pool, "
+            f"got {kv_pool.store_dtype}"
         )
     if isinstance(kv_pool, TpuSeqAlongLaneKVPool):
         raise NotImplementedError(

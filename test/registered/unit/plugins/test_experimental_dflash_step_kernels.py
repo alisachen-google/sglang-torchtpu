@@ -1115,7 +1115,8 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
                 check_draft_model(draft, kv_pool=kv_pool_ok, host_len_slack=6)
 
     def test_check_draft_model_rejects_packed_kv_and_excess_slack(self):
-        """check_draft_model enforces unpacked fp8 KV and host_len_slack <= 258."""
+        """check_draft_model enforces unpacked token-major fp8 or bf16 KV and
+        host_len_slack <= 258."""
         cfg = DFlashMKConfig.for_muse_spark(b=1)
         draft = _check_draft_model_stub(cfg)
         # [pages, tokens per page, packed KV heads, K/V lanes per head, head_dim].
@@ -1160,6 +1161,36 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
             self.assertEqual(geom.aux_start, 3 * (cfg.hidden // cfg.tp))
             self.assertEqual(geom.aux_width, cfg.hidden // cfg.tp)
             self.assertEqual(geom.window, cfg.sliding_window)
+            # A bf16 pool (the decode's behind a PP8 prefill) keeps K and V of a head in
+            # one 32-bit lane as well, 16 bits each: the same kernels, the same geometry.
+            bf16_pages = torch.empty(
+                (3, cfg.page_size, 1, 2, cfg.head_dim), device="meta"
+            )
+            kv_pool_bf16 = SimpleNamespace(
+                store_dtype=torch.bfloat16,
+                kv_pack_heads=1,
+                page_size=cfg.page_size,
+                kv_buffer=[bf16_pages],
+            )
+            self.assertEqual(
+                check_draft_model(draft, kv_pool=kv_pool_bf16, host_len_slack=258),
+                geom,
+            )
+            # Its pages are two lanes a head, not the fp8 pool's four.
+            kv_pool_bf16.kv_buffer = [pages]
+            with self.assertRaisesRegex(NotImplementedError, "KV page layout"):
+                check_draft_model(draft, kv_pool=kv_pool_bf16, host_len_slack=4)
+            for other in (torch.float16, torch.float32, torch.float8_e5m2):
+                kv_pool_other = SimpleNamespace(
+                    store_dtype=other,
+                    kv_pack_heads=1,
+                    page_size=cfg.page_size,
+                    kv_buffer=[bf16_pages],
+                )
+                with self.assertRaisesRegex(
+                    NotImplementedError, "fp8 or a bf16 draft KV pool"
+                ):
+                    check_draft_model(draft, kv_pool=kv_pool_other, host_len_slack=4)
             # An HF window one token wider than the kernel's is another model.
             draft.get_attention_sliding_window_size = lambda: cfg.sliding_window
             with self.assertRaisesRegex(NotImplementedError, "sliding-window"):
@@ -1250,21 +1281,23 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
 
     @parameterized.expand(
         [
-            ("untiled_b1_bs4", 1, 4),
-            ("row_tiled_b8_bs4", 8, 4),
-            ("bs8_b1", 1, 8),
-            ("bs8_b2", 2, 8),
+            ("untiled_b1_bs4", 1, 4, torch.float8_e4m3fn),
+            ("row_tiled_b8_bs4", 8, 4, torch.float8_e4m3fn),
+            ("bs8_b1", 1, 8, torch.float8_e4m3fn),
+            ("bs8_b2", 2, 8, torch.float8_e4m3fn),
+            # The decode's draft pool behind a PP8 prefill.
+            ("bf16_pool_b1_bs4", 1, 4, torch.bfloat16),
+            ("bf16_pool_b16_bs4", 16, 4, torch.bfloat16),
+            ("bf16_pool_b8_bs8", 8, 8, torch.bfloat16),
         ]
     )
     @unittest.skipUnless(_HAS_PALLAS_EXPORT, "requires JAX and TorchTPU")
     def test_draft_op_exports_from_serving_operands(
-        self, _name: str, n_req: int, block_size: int
+        self, _name: str, n_req: int, block_size: int, kv_dtype: torch.dtype
     ):
         """The draft megakernel program builds from per-rank operands shaped like the
         ones the draft step passes, and returns one row per draft slot."""
-        cfg = draft_config(
-            n_req=n_req, tp=8, kv_dtype=torch.float8_e4m3fn, block_size=block_size
-        )
+        cfg = draft_config(n_req=n_req, tp=8, kv_dtype=kv_dtype, block_size=block_size)
         rows = n_req * cfg.block_size
         fp8 = torch.float8_e4m3fn
         layer_shapes = {
@@ -1290,7 +1323,7 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
                 for name in LAYER_WEIGHT_NAMES
                 for _ in range(cfg.n_layers)
             ),
-            *(_meta(_kv_pool_shape(cfg), fp8) for _ in range(cfg.n_layers)),
+            *(_meta(_kv_pool_shape(cfg), kv_dtype) for _ in range(cfg.n_layers)),
         )
         with _cpu_export():
             torch_ops._draft_callable.cache_clear()
@@ -1310,11 +1343,17 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
             ],
         )
 
+    @parameterized.expand(
+        [("fp8_pool", torch.float8_e4m3fn), ("bf16_pool", torch.bfloat16)]
+    )
     @unittest.skipUnless(_HAS_PALLAS_EXPORT, "requires JAX and TorchTPU")
-    def test_writer_op_exports_from_serving_operands(self):
+    def test_writer_op_exports_from_serving_operands(
+        self, _name: str, kv_dtype: torch.dtype
+    ):
         """The fused writer program builds from the commit program's per-rank operands
-        (two spans per request) and returns the fence tail before the aliased pools."""
-        cfg = draft_config(n_req=3, tp=8, kv_dtype=torch.float8_e4m3fn)
+        (two spans per request) and returns the fence tail before the aliased pools,
+        in the pool's dtype."""
+        cfg = draft_config(n_req=3, tp=8, kv_dtype=kv_dtype)
         rows = cfg.n_req * cfg.block_size
         fp8 = torch.float8_e4m3fn
         aux_width = 5 * cfg.hidden // cfg.tp
@@ -1329,7 +1368,7 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
             *(_meta((cfg.hidden, cfg.qkv_dim), fp8) for _ in range(cfg.n_layers)),
             *(_meta((1, cfg.qkv_dim), torch.float32) for _ in range(cfg.n_layers)),
             *(_meta((cfg.head_dim,)) for _ in range(cfg.n_layers)),
-            *(_meta(_kv_pool_shape(cfg), fp8) for _ in range(cfg.n_layers)),
+            *(_meta(_kv_pool_shape(cfg), kv_dtype) for _ in range(cfg.n_layers)),
         )
         with _cpu_export():
             torch_ops._writer_callable.cache_clear()
@@ -1346,7 +1385,7 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
             torch_ops._writer_callable.cache_clear()
         self.assertEqual(
             [(tuple(out.shape), out.dtype) for out in outputs],
-            [((1,), torch.float32)] + [(_kv_pool_shape(cfg), fp8)] * cfg.n_layers,
+            [((1,), torch.float32)] + [(_kv_pool_shape(cfg), kv_dtype)] * cfg.n_layers,
         )
 
     @parameterized.expand(

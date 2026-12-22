@@ -278,9 +278,11 @@ _PP_STAGE_STORE_GB = 50
 _PP_STAGE_PAGES_PER_WINDOW_PAGE = 10
 _OFFLOAD_ENV = "SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM"
 # The P/D decode drafts with the fused DFlash2 step kernels: the draft step, its fp8 head
-# with exact top-k, and the draft KV write each run as one program. Verify widths the
-# kernels were validated at on the P/D decode (128K and 256K accuracy rounds and AgentX
-# replay at caps 6 to 16); a batch above the kernels' row limit keeps the unfused path.
+# with exact top-k, and the draft KV write each run as one program. They read and write the
+# draft pool the prefill program gives the decode: fp8 behind a megakernel prefill, bf16
+# behind the PP8 prefill (_PP_DRAFT_KV_DTYPE). Verify widths the kernels were validated at
+# on the P/D decode (128K and 256K accuracy rounds and AgentX replay at caps 6 to 16); a
+# batch above the kernels' row limit keeps the unfused path.
 _PD_DRAFT_KERNEL_VERIFY_WIDTHS = (4,)
 _PD_DRAFT_KERNEL_ENV = {
     "SGLANG_TPU_DFLASH_DRAFT_MEGAKERNEL": "1",
@@ -350,8 +352,7 @@ def _megakernel_pd_config(mode: str) -> dict:
         args.update(deepcopy(_ROLES["decode"]["server_args"]))
         # HiCache needs the radix tree, which a decode only keeps when asked.
         args["disaggregation_decode_enable_radix_cache"] = True
-        # The kernels are validated on an fp8 draft pool only.
-        if verify in _PD_DRAFT_KERNEL_VERIFY_WIDTHS and program != _PD_PP_PREFILL:
+        if verify in _PD_DRAFT_KERNEL_VERIFY_WIDTHS:
             env.update(_PD_DRAFT_KERNEL_ENV)
     if program == _PD_PP_PREFILL:
         _apply_pp_prefill(config, mode)
