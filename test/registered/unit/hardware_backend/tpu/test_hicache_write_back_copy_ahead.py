@@ -391,7 +391,11 @@ class TestWriteBackCopyAhead(CustomTestCase):
         self.assertFalse(cache.tree_core.is_backuped(c))
         for node_id in (a, b):
             self.assertTrue(cache.tree_core.is_backuped(node_id))
-            self.assertGreater(_node(cache, node_id).component_data[FULL].lock_ref, 0)
+            # Held on the device by the copy itself, with no Full lock.
+            self.assertEqual(_node(cache, node_id).component_data[FULL].lock_ref, 0)
+            self.assertNotIn(
+                _node(cache, node_id), cache.tree_core.evictable_device_leaves
+            )
         # In-flight copies count against the window: nothing more is issued.
         cache.check_hicache_events()
         self.assertEqual(controller.host.used, 16)
@@ -487,13 +491,19 @@ class TestWriteBackCopyAhead(CustomTestCase):
         self.assertEqual(_node(cache, child).parent.id, parent)
 
         cache.check_hicache_events()
-        # The child's lock covers its path, so the parent waits for the ack.
-        self.assertEqual(cache._write_back_copy_ahead.pending_node_ids, {child})
+        # The child's copy holds nothing above the child, so the parent, the
+        # next victim once the child is gone, is copied in the same step.
+        self.assertEqual(cache._write_back_copy_ahead.pending_node_ids, {child, parent})
         controller.land_all()
         cache.check_hicache_events()
 
-        self.assertEqual(cache._write_back_copy_ahead.pending_node_ids, {parent})
+        self.assertEqual(cache._write_back_copy_ahead.pending_node_ids, set())
         self.assertTrue(cache.tree_core.is_backuped(parent))
+        # The eviction order is unchanged: the child leaves first.
+        self.assertEqual(cache.evict(EvictParams(num_tokens=8)).num_tokens_evicted, 8)
+        self.assertTrue(_node(cache, child).evicted)
+        self.assertFalse(_node(cache, parent).evicted)
+        self.assertEqual(controller.waits, [])
 
     def test_window_copies_the_device_eviction_order_under_session_coverage(self):
         # Covered leaves go last on device by default; host-only coverage keeps
@@ -911,7 +921,10 @@ class TestWriteBackCopyAhead(CustomTestCase):
         self.assertEqual(controller.host.used, full_used_before)
         self.assertEqual(controller.swa_host.used, swa_used_before + 8)
         self.assertEqual(_node(cache, prefix).component_data[FULL].host_lock_ref, 1)
-        self.assertGreater(_node(cache, prefix).component_data[FULL].lock_ref, 0)
+        # The copy reads the window slice: that is locked, the Full path is not.
+        self.assertEqual(_node(cache, prefix).component_data[FULL].lock_ref, 0)
+        self.assertGreater(_node(cache, prefix).component_data[SWA].lock_ref, 0)
+        self.assertNotIn(_node(cache, prefix), cache.tree_core.evictable_device_leaves)
 
         # Still in flight: no second backup is queued.
         backups = copy_ahead.num_backups
@@ -1475,10 +1488,13 @@ class TestPipelineStages(CustomTestCase):
                 (
                     _node(cache, n).evicted,
                     cache.tree_core.is_backuped(n),
-                    _node(cache, n).component_data[FULL].lock_ref,
+                    # Whether an eviction can take it now.
+                    _node(cache, n) in cache.tree_core.evictable_device_leaves,
                 )
                 for n in nodes
             ),
+            # What an admission counts on.
+            cache.full_evictable_size(),
             # By place: node ids come from one counter for the whole process.
             tuple(
                 place
@@ -1500,24 +1516,27 @@ class TestPipelineStages(CustomTestCase):
         first, behind, ahead = stages
 
         self._poll(stages)
-        _, pending, _, _ = self._assert_in_step(stages)
+        _, credit, pending, _, _ = self._assert_in_step(stages)
         self.assertEqual(pending, (0, 1))
+        # The copies under way take nothing from what an admission counts on.
+        self.assertEqual(credit, 24)
 
         # Landed on a later stage only: stage 0 counted nothing, so that stage
-        # finishes nothing by itself and its victims stay locked.
+        # finishes nothing by itself and its victims stay held.
         ahead[2].land_all()
         self._poll(stages)
-        nodes, pending, _, _ = self._assert_in_step(stages)
+        nodes, credit, pending, _, _ = self._assert_in_step(stages)
         self.assertEqual(pending, (0, 1))
-        self.assertGreater(nodes[0][2], 0)
+        self.assertFalse(nodes[0][2])
+        self.assertEqual(credit, 24)
 
         # Landed on stage 0: every stage finishes those acks at this poll. The
         # stage whose copies are still under way waits for them, its own.
         first[2].land_all()
         self._poll(stages)
-        nodes, pending, _, _ = self._assert_in_step(stages)
+        nodes, _, pending, _, _ = self._assert_in_step(stages)
         self.assertEqual(pending, ())
-        self.assertEqual([lock for _, _, lock in nodes], [0, 0, 0])
+        self.assertEqual([leaf for _, _, leaf in nodes], [True, True, True])
         self.assertEqual(first[2].waits, [])
         self.assertEqual(ahead[2].waits, [])
         self.assertGreater(len(behind[2].waits), 0)
@@ -1528,7 +1547,7 @@ class TestPipelineStages(CustomTestCase):
             self.assertEqual(
                 cache.evict(EvictParams(num_tokens=16)).num_tokens_evicted, 16
             )
-        nodes, _, _, _ = self._assert_in_step(stages)
+        nodes, _, _, _, _ = self._assert_in_step(stages)
         self.assertEqual([evicted for evicted, _, _ in nodes], [True, True, False])
         self.assertEqual([len(stage[2].waits) for stage in stages], waited)
 
@@ -1538,7 +1557,7 @@ class TestPipelineStages(CustomTestCase):
         stages = self._stages(leaves=1)
         first, behind, ahead = stages
         self._poll(stages)
-        _, pending, _, _ = self._assert_in_step(stages)
+        _, _, pending, _, _ = self._assert_in_step(stages)
         self.assertEqual(pending, (0,))
 
         # The copy has landed on one stage only and no poll has counted it. An
@@ -1549,8 +1568,8 @@ class TestPipelineStages(CustomTestCase):
             self.assertEqual(
                 cache.evict(EvictParams(num_tokens=8)).num_tokens_evicted, 8
             )
-        nodes, pending, _, _ = self._assert_in_step(stages)
-        self.assertEqual(nodes, ((True, True, 0),))
+        nodes, _, pending, _, _ = self._assert_in_step(stages)
+        self.assertEqual(nodes, ((True, True, False),))
         self.assertEqual(pending, ())
         self.assertEqual(len(first[2].waits), 1)
         self.assertEqual(len(behind[2].waits), 1)
@@ -1559,6 +1578,31 @@ class TestPipelineStages(CustomTestCase):
         # The next poll finds nothing left to count on any stage.
         self._poll(stages)
         self._assert_in_step(stages)
+
+    def test_an_eviction_of_the_whole_credit_keeps_the_stages_in_step(self):
+        stages = self._stages()
+        ahead = stages[-1]
+        self._poll(stages)
+        # Landed on one stage, counted by none: every stage still offers the
+        # same pages to an admission, the two under way included.
+        ahead[2].land_all()
+        _, credit, pending, _, _ = self._assert_in_step(stages)
+        self.assertEqual(pending, (0, 1))
+        self.assertEqual(credit, 24)
+
+        for cache, _, _, _ in stages:
+            self.assertEqual(
+                cache.evict(EvictParams(num_tokens=credit)).num_tokens_evicted, credit
+            )
+
+        nodes, credit, pending, _, _ = self._assert_in_step(stages)
+        self.assertEqual(nodes, ((True, True, False),) * 3)
+        self.assertEqual(credit, 0)
+        self.assertEqual(pending, ())
+        self.assertEqual(
+            [cache._write_back_copy_ahead.num_eviction_waits for cache, *_ in stages],
+            [1, 1, 1],
+        )
 
     def test_a_victim_past_the_window_is_copied_at_its_eviction_on_every_stage(self):
         stages = self._stages()
@@ -1573,10 +1617,235 @@ class TestPipelineStages(CustomTestCase):
             self.assertEqual(
                 cache.evict(EvictParams(num_tokens=24)).num_tokens_evicted, 24
             )
-        nodes, pending, _, _ = self._assert_in_step(stages)
-        self.assertEqual(nodes, ((True, True, 0),) * 3)
+        nodes, _, pending, _, _ = self._assert_in_step(stages)
+        self.assertEqual(nodes, ((True, True, False),) * 3)
         self.assertEqual(pending, ())
         self.assertEqual([len(stage[2].waits) for stage in stages], [1, 1, 1])
+
+
+class TestWindowCopyHoldsNoPath(CustomTestCase):
+    """A window copy keeps its victim on the device until its ack and holds
+    nothing else. With a request-style lock it held the victim's whole path:
+    on the PP8 prefill, where an ack takes longest, 68% of a stage pool read
+    as locked (31% without the window) and admission, which counts free plus
+    evictable pages, kept requests waiting 10.3 s (1.9 s)."""
+
+    setUp = TestWriteBackCopyAhead.setUp
+
+    def _branches(self, *, copy_ahead_tokens: int = 8):
+        """A 24-token trunk with two 8-token branches; the older one's copy is
+        under way."""
+        cache, allocator = _build_cache()
+        controller = _attach_write_back(
+            cache, host_capacity=64, copy_ahead_tokens=copy_ahead_tokens
+        )
+        trunk = _insert(cache, allocator, [1] * 24)
+        tip = _insert(cache, allocator, [1] * 24 + [2] * 8)
+        other = _insert(cache, allocator, [1] * 24 + [3] * 8)
+        self.assertEqual(_node(cache, tip).parent.id, trunk)
+        self.assertEqual(_node(cache, other).parent.id, trunk)
+        return cache, allocator, controller, trunk, tip, other
+
+    def _protected(self, cache) -> int:
+        return cache.tree_core.component_protected_size_[FULL]
+
+    def test_a_copy_under_way_takes_nothing_from_the_evictable_ledger(self):
+        cache, _, controller, trunk, tip, other = self._branches()
+        credit = cache.full_evictable_size()
+        self.assertEqual(credit, 40)
+
+        cache.check_hicache_events()
+
+        self.assertEqual(cache._write_back_copy_ahead.pending_node_ids, {tip})
+        # A path lock would leave 8 of the 40 tokens to an admission.
+        self.assertEqual(cache.full_evictable_size(), credit)
+        self.assertEqual(self._protected(cache), 0)
+        for node_id in (trunk, tip, other):
+            self.assertEqual(_node(cache, node_id).component_data[FULL].lock_ref, 0)
+        leaves = cache.tree_core.evictable_device_leaves
+        # The victim stays: its copy still reads its pages. Its trunk stays
+        # behind it; the other branch is as evictable as before.
+        self.assertNotIn(_node(cache, tip), leaves)
+        self.assertNotIn(_node(cache, trunk), leaves)
+        self.assertIn(_node(cache, other), leaves)
+        cache.sanity_check()
+
+        controller.land_all()
+        cache.check_hicache_events()
+
+        self.assertIn(_node(cache, tip), leaves)
+        self.assertEqual(cache.full_evictable_size(), credit)
+        cache.sanity_check()
+
+    def test_an_eviction_delivers_the_pages_an_admission_counted_on(self):
+        cache, allocator, _, trunk, tip, other = self._branches()
+        copy_ahead = cache._write_back_copy_ahead
+        cache.check_hicache_events()
+        credit = cache.full_evictable_size()
+        free = allocator.available_size()
+
+        result = cache.evict(EvictParams(num_tokens=credit))
+
+        # All of it: the other branch at once (copied where it is evicted), the
+        # victim once its copy has landed, then the trunk behind them.
+        self.assertEqual(result.num_tokens_evicted, credit)
+        self.assertEqual(allocator.available_size(), free + credit)
+        for node_id in (trunk, tip, other):
+            self.assertTrue(_node(cache, node_id).evicted)
+            self.assertTrue(cache.tree_core.is_backuped(node_id))
+        self.assertEqual(copy_ahead.pending_node_ids, set())
+        self.assertEqual(copy_ahead.num_eviction_waits, 1)
+
+    def test_the_pages_a_copy_reads_stay_until_its_ack(self):
+        cache, _, controller, _, tip, other = self._branches()
+        copy_ahead = cache._write_back_copy_ahead
+        cache.check_hicache_events()
+        window_copy = controller.ack_write_queue[0].finish_event
+        pages = _node(cache, tip).component_data[FULL].value.clone()
+
+        # Enough is evictable without the victim: it is passed over, not waited
+        # for and not freed.
+        result = cache.evict(EvictParams(num_tokens=8))
+
+        self.assertEqual(result.num_tokens_evicted, 8)
+        self.assertTrue(_node(cache, other).evicted)
+        self.assertFalse(_node(cache, tip).evicted)
+        self.assertTrue(
+            torch.equal(_node(cache, tip).component_data[FULL].value, pages)
+        )
+        self.assertFalse(window_copy.ready)
+        self.assertNotIn(window_copy, controller.waits)
+        self.assertEqual(copy_ahead.pending_node_ids, {tip})
+        self.assertEqual(copy_ahead.num_eviction_waits, 0)
+
+        # Now only the victim and its trunk are left: the eviction waits for
+        # the copy before it frees a page of them.
+        result = cache.evict(EvictParams(num_tokens=8))
+
+        self.assertEqual(result.num_tokens_evicted, 8)
+        self.assertIn(window_copy, controller.waits)
+        self.assertTrue(_node(cache, tip).evicted)
+        self.assertEqual(copy_ahead.num_eviction_waits, 1)
+
+    def test_a_request_and_a_copy_hold_the_victim_each_on_its_own(self):
+        cache, _, controller, trunk, tip, other = self._branches()
+        cache.check_hicache_events()
+        leaves = cache.tree_core.evictable_device_leaves
+
+        # A request takes the victim's path and gives it back while the copy
+        # is still under way: the release must not offer the victim.
+        receipt = cache.inc_lock_ref(tip).to_dec_params()
+        self.assertEqual(cache.full_evictable_size(), 8)
+        cache.dec_lock_ref(tip, receipt)
+        self.assertEqual(cache.full_evictable_size(), 40)
+        self.assertEqual(self._protected(cache), 0)
+        self.assertNotIn(_node(cache, tip), leaves)
+        cache.sanity_check()
+
+        # The copy lands while a request holds the path: the ack must not
+        # release the request's lock.
+        receipt = cache.inc_lock_ref(tip).to_dec_params()
+        controller.land_all()
+        cache.check_hicache_events()
+        # With the victim in use the window moved on to the other branch.
+        self.assertEqual(cache._write_back_copy_ahead.pending_node_ids, {other})
+        self.assertIsNone(_node(cache, tip).write_through_pending_id)
+        self.assertEqual(_node(cache, tip).component_data[FULL].lock_ref, 1)
+        self.assertEqual(_node(cache, trunk).component_data[FULL].lock_ref, 1)
+        self.assertNotIn(_node(cache, tip), leaves)
+        self.assertEqual(cache.full_evictable_size(), 8)
+
+        cache.dec_lock_ref(tip, receipt)
+        self.assertIn(_node(cache, tip), leaves)
+        self.assertNotIn(_node(cache, other), leaves)
+        self.assertEqual(cache.full_evictable_size(), 40)
+        self.assertEqual(self._protected(cache), 0)
+        cache.sanity_check()
+
+    def test_a_split_under_a_copy_keeps_both_halves_until_the_ack(self):
+        cache, allocator = _build_cache()
+        controller = _attach_write_back(cache, host_capacity=64, copy_ahead_tokens=16)
+        whole = _insert(cache, allocator, [1] * 8 + [2] * 8)
+        cache.check_hicache_events()
+        self.assertEqual(cache._write_back_copy_ahead.pending_node_ids, {whole})
+
+        # A second conversation shares the first 8 tokens: the node splits
+        # while its copy reads all 16.
+        sibling = _insert(cache, allocator, [1] * 8 + [3] * 8)
+        head = _node(cache, whole).parent
+        self.assertEqual(len(head.key), 8)
+        self.assertEqual(_node(cache, sibling).parent, head)
+        leaves = cache.tree_core.evictable_device_leaves
+        self.assertEqual(head.write_through_pending_id, whole)
+        self.assertNotIn(head, leaves)
+        self.assertNotIn(_node(cache, whole), leaves)
+        self.assertEqual(self._protected(cache), 0)
+
+        # The other half of the split cannot leave before the copy lands either.
+        result = cache.evict(EvictParams(num_tokens=8))
+        self.assertEqual(result.num_tokens_evicted, 8)
+        self.assertTrue(_node(cache, sibling).evicted)
+        self.assertFalse(_node(cache, whole).evicted)
+        self.assertFalse(head.evicted)
+
+        controller.land_all()
+        cache.check_hicache_events()
+
+        self.assertIsNone(head.write_through_pending_id)
+        self.assertIsNone(_node(cache, whole).write_through_pending_id)
+        self.assertIn(_node(cache, whole), leaves)
+        self.assertTrue(head.backuped)
+        self.assertTrue(cache.tree_core.is_backuped(whole))
+        cache.sanity_check()
+
+    def test_a_copy_locks_only_the_window_slices_it_reads(self):
+        cache, allocator = _build_swa_cache(kv_size=64, sliding_window_size=4)
+        controller = _attach_write_back(
+            cache, host_capacity=64, swa_host_capacity=64, copy_ahead_tokens=16
+        )
+        trunk = _insert(cache, allocator, [1] * 16)
+        tip = _insert(cache, allocator, [1] * 16 + [2] * 8)
+        other = _insert(cache, allocator, [1] * 16 + [3] * 8)
+        credit = cache.full_evictable_size()
+
+        cache.check_hicache_events()
+
+        self.assertIn(tip, cache._write_back_copy_ahead.pending_node_ids)
+        self.assertNotIn(trunk, cache._write_back_copy_ahead.pending_node_ids)
+        self.assertEqual(cache.full_evictable_size(), credit)
+        self.assertEqual(self._protected(cache), 0)
+        # The 8-token victim covers the 4-token window by itself.
+        self.assertGreater(_node(cache, tip).component_data[SWA].lock_ref, 0)
+        self.assertEqual(_node(cache, trunk).component_data[SWA].lock_ref, 0)
+        for node_id in (trunk, tip, other):
+            self.assertEqual(_node(cache, node_id).component_data[FULL].lock_ref, 0)
+        self.assertNotIn(_node(cache, tip), cache.tree_core.evictable_device_leaves)
+
+        controller.land_all()
+        cache.check_hicache_events()
+
+        self.assertEqual(_node(cache, tip).component_data[SWA].lock_ref, 0)
+        self.assertIn(_node(cache, tip), cache.tree_core.evictable_device_leaves)
+        self.assertIsNotNone(_node(cache, tip).component_data[SWA].host_value)
+        cache.sanity_check()
+
+    def test_the_window_logs_its_copies_acks_and_waits(self):
+        cache, allocator = _build_cache()
+        _attach_write_back(cache, host_capacity=64, copy_ahead_tokens=8)
+        _insert(cache, allocator, [1] * 8)
+
+        with patch.object(copy_ahead_module, "_LOG_INTERVAL_S", 0.0):
+            with self.assertLogs(copy_ahead_module.logger, level="INFO") as issued:
+                cache.check_hicache_events()
+            cache.evict(EvictParams(num_tokens=8))
+            with self.assertLogs(copy_ahead_module.logger, level="INFO") as waited:
+                cache.check_hicache_events()
+
+        self.assertIn("1 copies issued (8 tokens)", issued.output[-1])
+        self.assertIn("in flight now 1 (8 tokens)", issued.output[-1])
+        self.assertIn("1 acked after", waited.output[-1])
+        self.assertIn("in flight now 0 (0 tokens)", waited.output[-1])
+        self.assertIn("1 evictions waited for 1 window copies", waited.output[-1])
 
 
 class TestWindowWalkSkipsSupersededBackups(CustomTestCase):

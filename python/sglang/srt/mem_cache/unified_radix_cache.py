@@ -2406,9 +2406,22 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
     def _execute_and_commit_kv_backup(
-        self, action: BackupKV, write_back: bool = False
+        self,
+        action: BackupKV,
+        write_back: bool = False,
+        *,
+        hold_path: bool = True,
     ) -> Optional[int]:
-        """Full-KV tokens queued (0 is success); None if no host copy was queued."""
+        """Full-KV tokens queued (0 is success); None if no host copy was queued.
+
+        A copy that is not an eviction's own (``write_back=False``) is locked
+        until its ack. ``hold_path=False`` is for a copy made ahead of the
+        node's eviction: it takes no Full lock, so the node's path stays in the
+        evictable ledger an admission reads. The node stays on the device by
+        its pending mark (never a device leaf under one), and the auxiliary
+        components keep their locks, which span the slices the copy reads and
+        not the path. An eviction that needs the node finishes the ack first.
+        """
         if self.buffer_pipeline is not None:
             # Buffer mode bypasses the host-backup contiguity below: nothing
             # is ever host-backuped here. Contiguity comes from end-to-end
@@ -2433,7 +2446,8 @@ class UnifiedRadixCache(BasePrefixCache):
             self.tree_core.commit_backup(node_id, host_indices, comp_xfers)
             lock_params = None
             if not write_back:
-                lock_params = self.inc_lock_ref(node_id).to_dec_params()
+                skipped = () if hold_path else (BASE_COMPONENT_TYPE,)
+                lock_params = self.inc_lock_ref(node_id, skipped).to_dec_params()
             publish_node_ids = self._backup_publish_node_ids(node_id, comp_xfers)
             self._track_write_through_node(
                 node_id, lock_params, publish_node_ids=publish_node_ids

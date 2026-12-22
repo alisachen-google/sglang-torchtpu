@@ -13,13 +13,14 @@ How: ``WriteBackCopyAhead`` keeps the next ``copy_ahead_tokens`` of KV in
      device until then. Once per scheduler step, after the cache's own ack
      poll, it walks the two orders the eviction takes (FULL device leaves by
      eviction priority, a parent once its last device child is covered; and,
-     with its own share of the window, the SWA LRU) and issues a
-     write-through style backup, locked until its ack, for every victim in
-     the window without a host copy. The per-step poll reaps the acks and
-     releases the locks, so an eviction demotes those victims without
-     waiting; a victim past the window takes the synchronous path, which
-     does not wait for window copies. An eviction that comes up short behind
-     window copies waits for them once and walks again.
+     with its own share of the window, the SWA LRU) and issues a host copy
+     for every victim in the window without one. Until its ack the copy
+     keeps the victim on the device by its pending mark, with no Full lock
+     (see "What a window copy holds"). The per-step poll reaps the acks, so
+     an eviction demotes those victims without waiting; a victim past the
+     window takes the synchronous path, which does not wait for window
+     copies. An eviction that comes up short behind window copies waits for
+     them once and walks again.
      AFTER UnifiedRadixCache.init_hicache (attach the window), REPLACE
      UnifiedRadixCache._evict (skip the trailing drain; retry once behind
      window copies), AFTER UnifiedRadixCache.check_hicache_events (refill the
@@ -40,6 +41,21 @@ same victim again. Outside the window it is an ordinary duplicate, so the host
 pins at most ``copy_ahead_tokens`` of duplicates. A window of 0 keeps the
 synchronous policy.
 
+What a window copy holds. The copy reads the victim's Full device pages and the
+window slices of the nodes within one sliding window above it, so those must stay
+where they are until the ack; nothing else needs to. A request-style lock would
+hold more: it locks the victim's whole path to the root and moves it out of the
+evictable ledger, and admission (free plus evictable pages) then sees every
+conversation with a copy under way as memory in use. Measured on the PP8
+prefill, where an ack takes longest: 68% of the stage pool read as locked
+against 31% without the window at the same requests in flight, and a request
+waited 10.3 s for admission against 1.9 s. So the copy takes no Full lock
+(``hold_path=False``): the victim is no device leaf while its copy is pending,
+its ancestors are none while it is on the device, and the auxiliary components
+lock only the slices the copy reads. The Full ledger does not move, the window
+walks on to a parent in the same step, and an admission counts on pages an
+eviction can deliver, at once or after the wait above.
+
 Free-ahead (``SGLANG_TPU_HICACHE_FREE_AHEAD=<tokens>``, off by default) keeps that
 many Full-KV tokens of device pages free, so an allocation rarely finds a shortfall
 and the eviction rarely runs on the batch-formation path. ``free_ahead`` demotes
@@ -53,8 +69,8 @@ window victims early, at the HiCache poll, under these rules:
     (``_evict_device_next_node``, hence ``_device_eviction_key``), and the walk stops
     at the first victim that is not ready: the demoted nodes are a prefix of what an
     eviction of the same size would take. The walk offers only unlocked device
-    leaves, so a node a running or queued request (or a copy in flight) locks is
-    never demoted.
+    leaves, so a node a running or queued request locks, or a copy in flight
+    reads, is never demoted.
   * A victim whose pages the KV free fence would hold (written since the oldest
     running forward's batch formed) also stops the walk: its pages would not count
     toward the reserve until that forward retires.
@@ -116,6 +132,8 @@ _DEFAULT_CHUNK_TOKENS = 4096
 _SWA_WINDOW_DIVISOR = 4
 # Default independent SWA copy-ahead budget on the unified KV pool.
 _DEFAULT_UNIFIED_SWA_COPY_AHEAD_TOKENS = 131072
+# Seconds between two lines of the window's own log.
+_LOG_INTERVAL_S = 60.0
 
 
 def resolve_copy_ahead_tokens(
@@ -143,6 +161,25 @@ def resolve_swa_copy_ahead_tokens(
     if tokens <= 0:
         return 0
     return -(-tokens // page_size) * page_size
+
+
+class _WindowLog:
+    """What the window did since its last log line. Host-side counts only: nothing
+    here feeds a decision, so the stages need not agree on it."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.since = time.perf_counter()
+        self.copies = 0
+        self.tokens = 0
+        self.acks = 0
+        self.ack_seconds = 0.0
+        self.ack_longest = 0.0
+        self.waits = 0
+        self.wait_copies = 0
+        self.wait_seconds = 0.0
 
 
 class WriteBackCopyAhead:
@@ -180,6 +217,11 @@ class WriteBackCopyAhead:
         self._host_locks: dict[int, DecLockRefParams] = {}
         self.num_backups = 0
         self.num_tokens = 0
+        # Evictions that came up short behind window copies and waited for them.
+        self.num_eviction_waits = 0
+        # ack id -> when its copy was issued, for the log's ack times.
+        self._issued_at: dict[int, float] = {}
+        self._log = _WindowLog()
 
     @property
     def pending_node_ids(self) -> set[int]:
@@ -195,7 +237,43 @@ class WriteBackCopyAhead:
         if tokens is not None:
             self._inflight_tokens[ack_id in self._swa_pending] -= tokens
             self.num_acks_finished += 1
+            issued = self._issued_at.pop(ack_id, None)
+            if issued is not None:
+                took = time.perf_counter() - issued
+                self._log.acks += 1
+                self._log.ack_seconds += took
+                self._log.ack_longest = max(self._log.ack_longest, took)
         self._swa_pending.discard(ack_id)
+
+    def note_eviction_wait(self, *, copies: int, seconds: float) -> None:
+        """An eviction waited ``seconds`` for ``copies`` window copies."""
+        self.num_eviction_waits += 1
+        self._log.waits += 1
+        self._log.wait_copies += copies
+        self._log.wait_seconds += seconds
+
+    def _maybe_log(self) -> None:
+        log = self._log
+        elapsed = time.perf_counter() - log.since
+        if elapsed < _LOG_INTERVAL_S:
+            return
+        logger.info(
+            "HiCache copy-ahead over %.0fs: %d copies issued (%d tokens), %d acked "
+            "after %.0f ms mean, %.0f ms longest; in flight now %d (%d tokens); "
+            "%d evictions waited for %d window copies (%.0f ms)",
+            elapsed,
+            log.copies,
+            log.tokens,
+            log.acks,
+            1000.0 * log.ack_seconds / log.acks if log.acks else 0.0,
+            1000.0 * log.ack_longest,
+            len(self._pending),
+            sum(self._pending.values()),
+            log.waits,
+            log.wait_copies,
+            1000.0 * log.wait_seconds,
+        )
+        log.reset()
 
     def window_ack_of(self, node_id: int) -> set[int]:
         """The window ack ``node_id`` is pending under, if any; a barrier backup
@@ -316,7 +394,8 @@ class WriteBackCopyAhead:
                 swa_cap = self.swa_copy_ahead_tokens
         self._prune_acked()
         window: set[int] = set()
-        # Copies in flight are locked, so neither walk sees them: subtract them.
+        # Neither walk sees a copy in flight (its victim is no device leaf and
+        # its window slices are locked): subtract them.
         self._caps = {False: full_cap, True: swa_cap}
         full_budget = self._caps[False] - self._inflight(swa=False)
         if full_budget > 0:
@@ -325,6 +404,7 @@ class WriteBackCopyAhead:
         if swa_budget > 0:
             self._cover_swa(core=core, budget=swa_budget, window=window)
         self._release_host_locks(window=window)
+        self._maybe_log()
 
     def _release_host_locks(self, *, window: Optional[set[int]]) -> None:
         """Unpin copies whose node left the device and, given the walked
@@ -378,6 +458,9 @@ class WriteBackCopyAhead:
             window.add(node.id)
             self._keep_copied(node, swa=False)
             # The parent is the next victim once its last device child is gone.
+            # A copy just issued for the child holds no Full lock on it, so it
+            # joins in this walk; an auxiliary lock that reaches it (a child
+            # shorter than the sliding window) keeps it out until the ack.
             parent = node.parent
             if (
                 parent is not None
@@ -469,10 +552,10 @@ class WriteBackCopyAhead:
             swa_tokens = 0
             if cache.is_swa_enabled and cache.tree_core.has_swa_host_pool:
                 swa_tokens = self._reserve_swa_host(node)
-            # Locked until the ack, like a write-through backup, so no eviction
-            # frees pages the DMA still reads; the ack releases the lock.
+            # Pending until the ack, so no eviction frees pages the DMA still
+            # reads, and with no Full lock: the path stays evictable to admission.
             written = cache._execute_and_commit_kv_backup(
-                BackupKV(node_ids=[node.id]), write_back=False
+                BackupKV(node_ids=[node.id]), write_back=False, hold_path=False
             )
             if written is None or node.id not in cache.ongoing_write_through:
                 # Nothing queued (no host room, or nothing left to copy): keep the
@@ -480,11 +563,14 @@ class WriteBackCopyAhead:
                 if node.backuped and node.id not in self._host_locks:
                     self._host_locks[node.id] = self._pin_full_host(node)
                 return
-            # An incremental backup writes 0 Full tokens, but its pending ack locks
+            # An incremental backup writes 0 Full tokens, but its pending ack holds
             # the node's Full device slots until it lands: count them against the cap.
             inflight_tokens = written if written > 0 else full_tokens
             self._pending[node.id] = inflight_tokens
             self._inflight_tokens[swa] += inflight_tokens
+            self._issued_at[node.id] = time.perf_counter()
+            self._log.copies += 1
+            self._log.tokens += inflight_tokens
             if swa:
                 self._swa_pending.add(node.id)
             self.num_backups += 1
@@ -620,13 +706,17 @@ def evict_with_copy_ahead(
     cache._evict_components(
         request_by_type, tracker, demand=demand, satisfied=satisfied
     )
-    # Short behind window copies' locks would retract a request: wait for them
-    # once and walk again with the same request (the tracker is cumulative).
+    # Short behind window copies would retract a request the admission let in on
+    # their pages: wait for them once and walk again with the same request (the
+    # tracker is cumulative).
     copy_ahead = cache._write_back_copy_ahead
-    if copy_ahead.pending_node_ids and _is_short(
-        cache, request_by_type, tracker, demand, satisfied
-    ):
-        copy_ahead.wait_for_acks(window_acks=copy_ahead.pending_node_ids)
+    pending = copy_ahead.pending_node_ids
+    if pending and _is_short(cache, request_by_type, tracker, demand, satisfied):
+        wait_start = time.perf_counter()
+        copy_ahead.wait_for_acks(window_acks=pending)
+        copy_ahead.note_eviction_wait(
+            copies=len(pending), seconds=time.perf_counter() - wait_start
+        )
         cache._evict_components(
             request_by_type, tracker, demand=demand, satisfied=satisfied
         )

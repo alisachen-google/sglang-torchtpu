@@ -2259,6 +2259,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         )
         node.write_back_queued = True
         self._write_back_queued_count += 1
+        # Its copy, if it has one, is now the walk's own: a device leaf again.
+        self._update_evictable_leaf_sets(node)
         if covered:
             for covered_node in covered:
                 if covered_node is not node:
@@ -2872,7 +2874,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def _is_device_leaf(self, node: UnifiedTreeNode) -> bool:
         """D-leaf: Full device value present, no child with Full KV on device,
-        unlocked, not root.
+        unlocked, no host copy in flight, not root.
 
         Only the Full (base) component is required; auxiliary components
         (Mamba, SWA) are not mandatory for D-leaf membership."""
@@ -2881,12 +2883,24 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             return False
         if any(cd.lock_ref > 0 for cd in node.component_data):
             return False
+        if self._is_read_by_host_copy(node):
+            return False
         if any(
             child.component_data[ct].value is not None
             for child in node.children.values()
         ):
             return False
         return True
+
+    def _is_read_by_host_copy(self, node: UnifiedTreeNode) -> bool:
+        """A host copy that is not the running walk's own still reads the
+        node's device slots. The mark alone keeps the node on the device: a
+        copy made ahead of the node's eviction takes no Full lock, so the
+        node and its path stay in the evictable ledger while it is under way."""
+        return (
+            node.write_through_pending_id is not None
+            and not self._is_round_write_pending(node)
+        )
 
     def _is_round_write_pending(self, node: UnifiedTreeNode) -> bool:
         """The node's pending write belongs to the running walk's batch."""
@@ -2903,10 +2917,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             or node.evicted
             or node.write_back_queued
             or any(cd.lock_ref > 0 for cd in node.component_data)
-            or (
-                node.write_through_pending_id is not None
-                and not self._is_round_write_pending(node)
-            )
+            or self._is_read_by_host_copy(node)
         ):
             return False
         return all(
@@ -3343,6 +3354,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     "write-through ack"
                 )
             marked.append((self._depth_from_root(node), node_id))
+            # The mark takes the node off the device-leaf set, whether or not
+            # the copy also locks it.
+            self._update_evictable_leaf_sets(node)
         marked.sort()
         return [node_id for _, node_id in marked]
 
@@ -3430,6 +3444,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 if not queued_copy:
                     # The backed-up copy becomes a tracked duplicate only now.
                     self._update_duplicate_tracking(node)
+                # Nothing reads its device slots now: a device leaf again,
+                # unless a lock (released after this) still holds it.
+                self._update_evictable_leaf_sets(node)
             # A queued SWA backup can cover an ancestor whose settled Full
             # host copy was reclaimed before this ack. Do not republish it.
             if node.backuped:
@@ -3830,7 +3847,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             n = self._node_arena.get(node_id)
             if n is None or n not in all_node_set:
                 E(f"[Ongoing] write_through node {nid} not in tree")
-            elif n.component_data[FCT].lock_ref <= 0:
+            elif (
+                n.component_data[FCT].lock_ref <= 0
+                and n.write_through_pending_id is None
+            ):
+                # Held by its lock, or (a copy made ahead of its eviction) by
+                # its pending mark.
                 E(
                     f"[Ongoing] write_through node {nid} lock_ref={n.component_data[FCT].lock_ref}"
                 )

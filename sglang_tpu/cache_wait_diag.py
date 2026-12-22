@@ -220,13 +220,15 @@ def install(cache_cls=None) -> None:
     sync_backup = _timed("backup_sync", orig_backup, tokens_of=lambda r: r or 0)
     async_backup = _timed("backup_async", orig_backup, tokens_of=lambda r: r or 0)
 
-    def _execute_and_commit_kv_backup(self, action, write_back=False):
+    def _execute_and_commit_kv_backup(self, action, write_back=False, **kwargs):
         if write_back and _enabled():
             try:
                 _count_sync_backup_reasons(self, action)
             except Exception:  # log-only
                 pass
-        return (sync_backup if write_back else async_backup)(self, action, write_back)
+        return (sync_backup if write_back else async_backup)(
+            self, action, write_back, **kwargs
+        )
 
     cache_cls._execute_and_commit_kv_backup = _execute_and_commit_kv_backup
 
