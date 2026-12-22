@@ -4,6 +4,7 @@ by reclaiming copies the device still holds, a READY that does not match the
 plan, and a read that fails after it started. Every path must leave the
 prefill computing the prompt, with no page leaked and no lock held."""
 
+import os
 import unittest
 from array import array
 from datetime import timedelta
@@ -641,13 +642,19 @@ class TestDecodeQueueHooks(DecodeQueueHooksFixture, CustomTestCase):
                 upstream.assert_called_once()
 
     def test_decode_never_caches_its_own_generation_requests(self):
-        req = SimpleNamespace(skip_radix_cache_insert=False)
-        upstream = MagicMock(return_value="added")
-        self.assertEqual(
-            dram_offload_hooks._decode_add(upstream, "queue", req, 1, key=2), "added"
-        )
-        self.assertTrue(req.skip_radix_cache_insert)
-        upstream.assert_called_once_with("queue", req, 1, key=2)
+        # Behind a tensor-parallel and behind a pipeline-parallel prefill alike.
+        for pipeline in ("0", "1"):
+            with self.subTest(pipeline=pipeline), patch.dict(
+                os.environ, {"SGLANG_RAIDEN_PIPELINE_TRANSFER": pipeline}
+            ):
+                req = SimpleNamespace(skip_radix_cache_insert=False)
+                upstream = MagicMock(return_value="added")
+                self.assertEqual(
+                    dram_offload_hooks._decode_add(upstream, "queue", req, 1, key=2),
+                    "added",
+                )
+                self.assertTrue(req.skip_radix_cache_insert)
+                upstream.assert_called_once_with("queue", req, 1, key=2)
 
 
 class TestEnginesAreValidatedAtStart(CustomTestCase):

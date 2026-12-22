@@ -436,11 +436,12 @@ def _release_all(extension: DramOffloadExtension) -> None:
 def _decode_add(
     upstream: Callable, queue: DecodePreallocQueue, req: Any, *args, **kwargs
 ):
-    """Wraps ``DecodePreallocQueue.add``: the decode caches only pushed
-    sessions. Behind a pipeline prefill the pushed sessions are outside the
-    radix cache, which then caches the decode's own requests as upstream."""
-    if not tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get():
-        req.skip_radix_cache_insert = True
+    """Wraps ``DecodePreallocQueue.add``: the decode never caches its own
+    requests, behind either prefill. Its host RAM is the prefill's extension:
+    a finished request's KV is freed, not copied to the decode's host cache
+    (one prompt of device-to-host copy an admission, on the scheduler's path),
+    and the next turn's KV comes from the prefill, which holds or recalls it."""
+    req.skip_radix_cache_insert = True
     return upstream(queue, req, *args, **kwargs)
 
 
