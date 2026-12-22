@@ -677,6 +677,63 @@ class TestPipelinePrefillAgainstTensorParallelDecode(CustomTestCase):
             [s.extension.workers.push.stats["started"] for s in pair.stages], [2, 2]
         )
 
+    def test_a_branch_taken_back_before_its_push_was_answered_is_pushed_again(self):
+        """The decode stored a push and offered the branch to a returning
+        request before the stages heard its answer. It drops first what it
+        offered, so the answer does not make the branch held there: the
+        stages push it again once it is cold, as after any take-back."""
+        pair = _Pair(self)
+        self._serve_and_push(pair)
+        pair.decode_transfers("received")
+        pair.stage_transfers("sent")
+        pair.decode_step()
+        landing = pair.decode.extension.landing
+        self.assertEqual(landing.store.used_pages, 16)
+        # The answer is late on every stage; the session returns meanwhile.
+        late = [
+            patch.object(stage.channel, "victim_reply", return_value=None)
+            for stage in pair.stages
+        ]
+        for patcher in late:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        tokens = self.SESSION + [1, 2, 3, 4]
+        pair.request(7, tokens)
+        pair.decode.extension.source.offer_stage_prefix(
+            room=7, tokens=tokens[:-1], scope=(None, None)
+        )
+        pair.decode_asks_for(7)
+        (leaf,) = landing.store._leaves
+        self.assertLess(leaf.stamp, 0)
+        pair.ring_step(3 * LAG + 4, ready={"rid-7"})
+        self.assertIn((0, ["rid-7"]), pair.popped)
+        for stage in pair.stages:
+            self.assertEqual(stage.extension.workers.push.stats["stored"], 0)
+        for patcher in late:
+            patcher.stop()
+        pair.ring_step(LAG + 2)
+        for stage in pair.stages:
+            self.assertEqual(stage.extension.workers.push.stats["stored"], 1)
+        # Stored, and not held: the branch is proposed again and begun on
+        # every stage. The decode has every page, reads none, and keeps it.
+        pair.ring_step(LAG + 3)
+        self.assertEqual(
+            [s.extension.workers.push.stats["started"] for s in pair.stages], [2, 2]
+        )
+        self.assertEqual(
+            [s.extension.push.stats["stored_taken_back"] for s in pair.stages], [1, 1]
+        )
+        pair.decode_step()
+        self.assertEqual(landing.stats["held"], 1)
+        self.assertGreater(leaf.stamp, 0)
+        pair.ring_step(LAG + 2)
+        for stage in pair.stages:
+            self.assertEqual(stage.extension.workers.push.stats["stored"], 2)
+        pair.ring_step(LAG + 3)
+        self.assertEqual(
+            [s.extension.workers.push.stats["started"] for s in pair.stages], [2, 2]
+        )
+
     def test_the_decode_builds_its_stage_pools_at_the_first_request(self):
         # Staging off: an idle pair would push its session, a message too.
         name = "SGLANG_PD_OFFLOAD_STAGE_IDLE_DEVICE_SESSIONS"
@@ -1985,6 +2042,34 @@ class TestStagePushesWhatIsAboutToLeave(_StagePushOpsFixture, CustomTestCase):
         self.assertEqual(self._leaves(self.ops.pick(4)), [self.b_leaf])
         with tpu_envs.SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS.override(32):
             self.assertEqual(self._leaves(self.ops.pick(4)), [self.b_leaf, self.a_leaf])
+
+    def test_a_branch_taken_back_during_its_push_is_not_counted_as_held(self):
+        """The answer to a push is for the branch as it was when the push
+        began. A request that took the branch back since may have been
+        offered it by the decode, which drops it first then."""
+        ((key, first),) = self.ops.pick(4)
+        self.assertTrue(self.ops.begin(first, 1))
+        self.ops.note_decode_of(pushed_req(room=5, tokens=self.a), recalled=False)
+        self.ops.finish(1, True)
+        self.assertNotIn(self.a_leaf, self.ops._covered)
+        self.assertNotIn(self.a_leaf, self.ops._pushed_len)
+        self.assertEqual(self.ops.stats["stored_taken_back"], 1)
+        # Not room on the decode: the walk goes on to the other session, and
+        # with a lead that reaches both the branch is a new proposal.
+        self.assertEqual(self._leaves(self.ops.pick(4)), [self.b_leaf])
+        with tpu_envs.SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS.override(32):
+            again = self.ops.pick(4)
+        self.assertEqual(self._leaves(again), [self.b_leaf, self.a_leaf])
+        self.assertNotEqual(again[1][0], key)
+
+    def test_a_push_answered_before_a_request_returns_is_held(self):
+        ((_, first),) = self.ops.pick(4)
+        self.assertTrue(self.ops.begin(first, 1))
+        # Another session's request arrives during the push.
+        self.ops.note_decode_of(pushed_req(room=5, tokens=self.b), recalled=False)
+        self.ops.finish(1, True)
+        self.assertIn(self.a_leaf, self.ops._covered)
+        self.assertEqual(self.ops.stats["stored_taken_back"], 0)
 
     def test_a_recalled_branch_is_the_stages_again(self):
         self.ops.note_decode_of(pushed_req(room=5, tokens=self.a), recalled=True)
