@@ -279,10 +279,12 @@ _PP_STAGE_PAGES_PER_WINDOW_PAGE = 10
 # Tokens a stage keeps copied to host ahead of its device eviction. A stage's device pool is
 # small against what a step brings back from host RAM (a step with a reload takes 175K tokens
 # at the median, 467K at p90 and 790K at most, 40 lanes), and what an eviction takes past the
-# window is copied while the stage waits. The four-chunk default (32,768) would leave 80% of
-# those tokens to that wait; this leaves under 3% (replayed on the steps of two runs). The
-# window is on the device and in host RAM at once, so it is what write_back does not add.
-_PP_COPY_AHEAD_TOKENS = 786432
+# window is copied while the stage waits. On separate full and window pools a quarter of the
+# value covers the sliding-window order, so this keeps 786,432 tokens of the full order
+# copied: the four-chunk default (32,768) would leave 80% of the evicted tokens to that wait,
+# this leaves under 3% (replayed on the steps of two runs). The window is on the device and
+# in host RAM at once, so it is what write_back does not add.
+_PP_COPY_AHEAD_TOKENS = 1048576
 _OFFLOAD_ENV = "SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM"
 # The P/D decode drafts with the fused DFlash2 step kernels: the draft step, its fp8 head
 # with exact top-k, and the draft KV write each run as one program. They read and write the
