@@ -1143,6 +1143,17 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         kv_args.ib_device = get_disagg().disaggregation_ib_device
         kv_args.gpu_id = get_device().gpu_id
+        # Measurement only (not for merge): the size of one copy onto this
+        # decode's chips, set here so that sglang_tpu stays byte-identical and
+        # its compile archive is reused. The tunable itself is bc6f2c1067.
+        _copy_mib = os.environ.get("SGLANG_RAIDEN_DECODE_COPY_MIB")
+        if _copy_mib:
+            from sglang_tpu.disaggregation.raiden import copy_bound
+
+            copy_bound.DECODE_COPY_BYTES = max(1, int(_copy_mib)) * 1024**2
+            logger.info(
+                "[raiden-landing] copy size set to %s MiB for this run", _copy_mib
+            )
         kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
         kv_manager = kv_manager_class(
             kv_args,
