@@ -222,9 +222,13 @@ in use.
 What differs from the tensor-parallel pairing:
 
 - The decode cannot load a stage's page into its own HBM. The pushed branches
-  are outside its radix cache, a recall is matched in their own index, and on
-  a recall turn the decode receives the whole prompt from the prefill, as for
-  any other request. Its radix cache holds its own requests, as upstream.
+  are outside its radix cache, a recall is matched in their own index, and a
+  recall does not change what the decode receives from the prefill. Its radix
+  cache holds the prompts it served, on its chips only: a later turn of the
+  conversation receives the pages after the prefix found there (`this decode
+  holds N tokens, receives M pages`), and a kept prefix is freed when the chips
+  need the room, never copied to the decode's host RAM, at its eviction or
+  ahead of it (this cache gets no copy-ahead window).
 - The stages agree as they do on finished transfers: each publishes its votes
   to stage zero, whose verdict travels down the pipeline with the release
   consensus, so every stage takes a step of a push or a recall in the same

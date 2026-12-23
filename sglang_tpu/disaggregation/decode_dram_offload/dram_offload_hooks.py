@@ -20,6 +20,7 @@ startup_validation.py refuses the settings the offload does not support.
 from __future__ import annotations
 
 import functools
+import logging
 import time
 import weakref
 from typing import Any, Callable, Optional, Union
@@ -54,6 +55,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
     deletion_orphans_host_only_child,
     draft_swa_host_pool,
     draft_sidecar_host_pools,
+    drop_device_leaf,
     offer_limit,
     swa_host_pool,
     traced_path,
@@ -80,6 +82,8 @@ from sglang_tpu.disaggregation.decode_dram_offload.startup_validation import (
 )
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.tpu_dma_hybrid_cache_controller import TpuDMAHybridCacheController
+
+logger = logging.getLogger(__name__)
 
 _is_installed = False
 
@@ -124,6 +128,11 @@ class DecodeDramOffloadExtension(msgspec.Struct, frozen=True):
 
     landing: DecodeDramVictimReceiver
     source: DecodeDramPrefixOfferer
+    # Whether the decode keeps the prompts it served in its radix cache, on its
+    # chips only (``_stage_decode_extension``). Only where no pushed page is in
+    # that cache: there what the decode keeps and what the prefill stored in
+    # its DRAM share no node, no page and no pool.
+    serves_from_chips: bool = False
 
 
 class PipelinePrefillOffloadExtension(msgspec.Struct, frozen=True):
@@ -344,7 +353,15 @@ def _stage_decode_extension(
     decode_queue: Any,
 ) -> DecodeDramOffloadExtension:
     """The decode of a pipeline-parallel prefill: pushed branches go to pools
-    in the prefill stages' layouts, outside this decode's radix cache."""
+    in the prefill stages' layouts, outside this decode's radix cache.
+
+    That cache is then the decode's alone, and keeps the prompts it served on
+    its chips (``serves_from_chips``): a request of the same conversation finds
+    its prefix there and the prefill sends the pages after it. The decode's
+    host RAM stays the prefill's extension: a kept prefix is never copied to
+    it, neither when the chips need the room (``_evict_device_leaf`` frees it)
+    nor ahead of that (no copy-ahead window, which this cache would otherwise
+    get as a write-back cache)."""
     from sglang_tpu.disaggregation.decode_dram_offload.stage_pool_builder import (
         build_stage_pool,
         stage_pool_layout,
@@ -375,6 +392,12 @@ def _stage_decode_extension(
         resume_stride_tokens=srt_envs.SGLANG_HICACHE_SWA_RESUME_STRIDE.get(),
     )
 
+    cache._write_back_copy_ahead = None
+    if manager.attn_tp_rank == 0:
+        logger.info(
+            "[dram-offload] the decode keeps the prompts it served on its chips: "
+            "an eviction frees them, none is copied to host RAM (no copy-ahead)"
+        )
     return DecodeDramOffloadExtension(
         landing=landing,
         source=DecodeStageBranchOfferer(
@@ -383,6 +406,7 @@ def _stage_decode_extension(
             receiver=landing,
             owned_rooms=functools.partial(_owned_rooms, decode_queue),
         ),
+        serves_from_chips=True,
     )
 
 
@@ -391,6 +415,14 @@ def _extension(cache: Any) -> Optional[DramOffloadExtension]:
     if isinstance(controller, TpuDMAHybridCacheController):
         return controller.decode_dram_extension
     return None
+
+
+def _serves_from_chips(cache: Any) -> bool:
+    extension = _extension(cache)
+    return (
+        isinstance(extension, DecodeDramOffloadExtension)
+        and extension.serves_from_chips
+    )
 
 
 def _settle_host_transfers(extension: DramOffloadExtension) -> None:
@@ -436,12 +468,17 @@ def _release_all(extension: DramOffloadExtension) -> None:
 def _decode_add(
     upstream: Callable, queue: DecodePreallocQueue, req: Any, *args, **kwargs
 ):
-    """Wraps ``DecodePreallocQueue.add``: the decode never caches its own
-    requests, behind either prefill. Its host RAM is the prefill's extension:
-    a finished request's KV is freed, not copied to the decode's host cache
-    (one prompt of device-to-host copy an admission, on the scheduler's path),
-    and the next turn's KV comes from the prefill, which holds or recalls it."""
-    req.skip_radix_cache_insert = True
+    """Wraps ``DecodePreallocQueue.add``: whether the decode's radix cache
+    keeps the request when it finishes.
+
+    Behind a pipeline prefill it does, on the chips only (``serves_from_chips``).
+    Behind a tensor-parallel prefill the pushed sessions are in that cache, in
+    the decode's host pool: a request kept beside them would share their nodes
+    and be written back among their pages, so its KV is freed at its finish
+    and the next turn's KV comes whole from the prefill, which holds or
+    recalls it."""
+    if not _serves_from_chips(queue.tree_cache):
+        req.skip_radix_cache_insert = True
     return upstream(queue, req, *args, **kwargs)
 
 
@@ -718,9 +755,13 @@ def _release_memory_occupation_weights(upstream: Callable, updater: Any, recv_re
 def _evict_device_leaf(upstream: Callable, cache: Any, node_id: Any, tracker: Any):
     """Wraps ``UnifiedRadixCache._evict_device_leaf``: skip a node id the
     walk deleted earlier in the same walk, and keep an unbacked leaf on the
-    device while its deletion would orphan a host-only child."""
+    device while its deletion would orphan a host-only child. A decode that
+    serves from its chips frees the leaf where a write-back cache would copy
+    it to host RAM first."""
     if deletion_orphans_host_only_child(cache, node_id) in (None, True):
         return None
+    if _serves_from_chips(cache):
+        return drop_device_leaf(cache, node_id, tracker)
     return upstream(cache, node_id, tracker)
 
 

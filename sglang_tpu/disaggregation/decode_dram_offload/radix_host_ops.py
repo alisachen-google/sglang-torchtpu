@@ -549,3 +549,15 @@ def deletion_orphans_host_only_child(cache: Any, node_id: Any) -> Optional[bool]
             for child in node.children.values()
         )
     )
+
+
+def drop_device_leaf(cache: Any, node_id: Any, tracker: Any) -> None:
+    """Evict a device leaf of a write-back cache without its host copy: the
+    pages are freed and a leaf with no host copy is deleted, as the tree does
+    it under write-through. The eviction step of
+    ``UnifiedRadixCache._evict_device_leaf`` with that one difference, so no
+    backup is handed back to the walk and the host pool is neither written
+    nor evicted for it."""
+    result = cache.tree_core.evict_device_leaf(node_id, False)
+    cache._apply_eviction_result(result)
+    cache._accumulate_tracker(tracker, result.tracker)

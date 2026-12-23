@@ -12,8 +12,9 @@ How: every stage pushes its share of a branch to the decode rank that hosts
      the same page ids in the index and read each hosted stage's pages into
      that stage's pool. A request is matched against the index, not against
      the radix cache: the decode offers the page ids, each stage reads its own
-     share back from its hosting rank, and the decode itself still receives
-     the whole prompt from the prefill.
+     share back from its hosting rank. What the decode itself receives from
+     the prefill is apart from that: the pages after the prefix its own radix
+     cache holds on its chips (dram_offload_hooks._stage_decode_extension).
 
 The decode's ranks are tensor-parallel, so they agree with the blocking
 collectives of rank_lockstep.RankLockstep. This module holds no torch and no
