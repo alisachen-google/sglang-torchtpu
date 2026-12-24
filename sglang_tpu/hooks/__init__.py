@@ -111,6 +111,7 @@ from sglang_tpu.hooks.pp_output_copy import (
     send_copied_outputs,
     send_copied_prefill_outputs,
 )
+from sglang_tpu.hooks.prefill_hol_bypass import hook_specs as prefill_hol_bypass_hooks
 from sglang_tpu.hooks.profiler_options import (
     init_tpu_profile_options,
     start_tpu_profile_with_options,
@@ -601,6 +602,8 @@ HOOKS.extend(expert_location_hooks())
 
 HOOKS.extend(qwen3_5_hooks())
 HOOKS.extend(gpt_oss_bf16_ep_hooks())
+
+HOOKS.extend(prefill_hol_bypass_hooks())
 
 _registered = False
 
