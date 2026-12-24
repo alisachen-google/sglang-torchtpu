@@ -26,6 +26,7 @@ from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_relay
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.scheduler_components import pp_form_diag
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.utils import (
     GenerationBatchResult,
@@ -165,6 +166,9 @@ class SchedulerPPMixin:
     # requests' host prefixes under the result wait of the PP P/D prefill loop,
     # which sets it. None on every other loop and layout.
     pp_load_ahead = None
+    # PPFORM lines (measurement only): event_loop_pp_disagg_prefill sets it on
+    # the first stage with SGLANG_PP_PREFILL_FORM_DIAG; None everywhere else.
+    _pp_form_diag: Optional[pp_form_diag.PPFormDiag] = None
 
     @DynamicGradMode()
     def event_loop_pp(self: Scheduler):
@@ -460,6 +464,9 @@ class SchedulerPPMixin:
         self._pp_next_vote_id = 0
         transferred_rids: PPReleaseConsensus = {}
         send_transfer_work = []
+        # PPFORM lines (measurement only); None but on the first stage with
+        # the env on. Each `mark` names the loop segment that starts there.
+        diag = self._pp_form_diag = pp_form_diag.maybe_create_pp_form_diag(self)
 
         while True:
             server_is_idle = True
@@ -476,6 +483,8 @@ class SchedulerPPMixin:
                 d2h_event = None
                 next_batch_result = None
 
+                if diag is not None:
+                    diag.mark(pp_form_diag.SEG_INGEST)
                 self._pp_pd_begin_control_step(mb_id)
 
                 self._pp_mark_capacity_digest()
@@ -488,8 +497,12 @@ class SchedulerPPMixin:
                 if not self.pp_group.is_last_rank:
                     self._pp_commit_comm_work(self.send_req_work)
 
+                if diag is not None:
+                    diag.mark(pp_form_diag.SEG_BOOT)
                 self.process_bootstrapped_queue()
 
+                if diag is not None:
+                    diag.mark(pp_form_diag.SEG_VOTE)
                 transferred_rids = self._pp_pd_get_prefill_transferred_ids()
                 self._pp_commit_comm_work(send_transfer_work)
 
@@ -501,26 +514,40 @@ class SchedulerPPMixin:
                 # Release before admission so this iteration may reuse the rows,
                 # and after the control send: a release may wait on the device,
                 # which the next stage's launch unblocks.
+                if diag is not None:
+                    diag.mark(pp_form_diag.SEG_RELEASE)
                 released = self.process_disagg_prefill_transfer_queue(transferred_rids)
                 self._pp_pd_forget_transfer_votes(transferred_rids)
                 self._pp_pd_trace_released_rows(released)
+                if diag is not None:
+                    diag.released(released, transferred_rids)
+                    diag.mark(pp_form_diag.SEG_CHUNK)
 
                 self.process_pending_chunked_abort()
                 self.process_prefill_chunk(
                     last_batch=self.last_batch, running_batch=self.running_batch
                 )
+                if diag is not None:
+                    diag.mark(pp_form_diag.SEG_HIEVT)
                 self._process_hicache_events()
                 batch = None
+                if diag is not None:
+                    diag.mark(pp_form_diag.SEG_FORM)
                 if self.pause_state.may_launch():
                     prefill_plan = self.get_new_batch_prefill(self.running_batch)
                     batch = prefill_plan.batch_to_run
                     self.running_batch = prefill_plan.running_batch
                     batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
+                elif diag is not None:
+                    diag.stop(pp_form_diag.PAUSED)
                 self.mbs[mb_id] = batch
                 self.running_mbs[mb_id] = self.running_batch
 
                 cur_batch: Optional[ScheduleBatch] = self.mbs[mb_id]
                 self.cur_batch_for_debug = cur_batch
+                if diag is not None:
+                    diag.formed(mb_id, cur_batch)
+                    diag.mark(pp_form_diag.SEG_XCHG)
                 self._pp_begin_iteration(cur_batch is not None)
                 if cur_batch:
                     server_is_idle = False
@@ -528,6 +555,8 @@ class SchedulerPPMixin:
                     self._pp_kv_fence_formed()
 
                 if get_parallel().pp_async_batch_depth > 0:
+                    if diag is not None:
+                        diag.mark(pp_form_diag.SEG_SLOT)
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
                             next_first_rank_mb_id,
@@ -535,8 +564,12 @@ class SchedulerPPMixin:
                             before_forward=True,
                         )
                     )
+                    if diag is not None:
+                        diag.mark(pp_form_diag.SEG_XCHG)
                 self._pp_commit_proxy_send_work()
                 if cur_batch:
+                    if diag is not None:
+                        diag.mark(pp_form_diag.SEG_LAUNCH)
                     if self.enable_staging:
                         self.maybe_prefetch_staging_for_batch(cur_batch)
                     result, self.launch_event = self._pp_launch_batch(
@@ -548,11 +581,17 @@ class SchedulerPPMixin:
                     )
                     self._pp_kv_fence_launched()
                     self._pp_pd_stage_ready(mb_id, cur_batch, result)
+                    if diag is not None:
+                        diag.launched(mb_id, cur_batch)
+                if diag is not None:
+                    diag.mark(pp_form_diag.SEG_HANDOFF)
                 send_after_launch = self._pp_hands_off_after_launch()
                 if send_after_launch:
                     self._pp_send_proxy(result if cur_batch else None)
                 if get_parallel().pp_async_batch_depth > 0:
                     self._pp_pd_send_deferred_output(next_first_rank_mb_id)
+                if diag is not None:
+                    diag.mark(pp_form_diag.SEG_SLOT)
                 if get_parallel().pp_async_batch_depth == 0:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
@@ -564,6 +603,8 @@ class SchedulerPPMixin:
                 self._pp_load_ahead_step(cur_batch, self.mbs[next_mb_id] is not None)
                 if self.mbs[next_mb_id] is not None:
                     d2h_event.synchronize()
+                    if diag is not None:
+                        diag.mark(pp_form_diag.SEG_RESULT)
                     if self.pp_load_ahead is not None:
                         # Before the result's insert can reach a loaded node.
                         self.pp_load_ahead.land()
@@ -573,6 +614,8 @@ class SchedulerPPMixin:
                     )
                     self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
 
+                if diag is not None:
+                    diag.mark(pp_form_diag.SEG_CTL)
                 control = self._pp_pd_send_control(
                     recv_reqs, [transferred_rids], before_forward=False
                 )
@@ -590,6 +633,8 @@ class SchedulerPPMixin:
                 self.running_batch.batch_is_full = False
 
                 self.invariant_checker.run(CheckPhase.BUSY, cur_batch)
+                if diag is not None:
+                    diag.mark(pp_form_diag.SEG_OTHER)
 
             # When the server is idle, self-check and re-init some states
             if server_is_idle:
@@ -1065,6 +1110,10 @@ class SchedulerPPMixin:
                 req.pp_drain_vote_id = self._pp_take_vote_id()
             keys.append(req.pp_drain_vote_id)
         votes = self._pp_transfer_votes
+        # PPFORM lines (measurement only): when this stage voted, and when
+        # the first stage saw every stage's vote. Test stages borrow this
+        # method without the mixin's default.
+        diag = getattr(self, "_pp_form_diag", None)
         if votes is not None:
             for key, poll in zip(keys, polls, strict=True):
                 # A failure after a success vote (an abort) still wins.
@@ -1072,6 +1121,8 @@ class SchedulerPPMixin:
                     votes[key] = 1
                 elif poll == KVPoll.Success and key not in votes:
                     votes[key] = 0
+            if diag is not None:
+                diag.votes_polled(votes, keys)
         if not self.pp_group.is_first_rank:
             return self._pp_recv_pyobj_from_prev_stage()
         consensus: PPReleaseConsensus = {}
@@ -1080,6 +1131,8 @@ class SchedulerPPMixin:
                 stage_votes = votes.collect(key)
                 if None not in stage_votes:
                     consensus[key] = any(stage_votes)
+            if diag is not None:
+                diag.consensus_formed(consensus)
         if get_parallel().attn_tp_size * get_parallel().attn_cp_size > 1:
             consensus = attn_cp_tp_broadcast_pyobj(consensus)
         return consensus

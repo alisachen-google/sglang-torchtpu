@@ -262,6 +262,7 @@ from sglang.srt.managers.schedule_policy import (
     SchedulePolicy,
     mamba_prefill_chunk_grid,
 )
+from sglang.srt.managers.scheduler_components import pp_form_diag
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -4897,9 +4898,14 @@ class Scheduler(
             # request clears the flag elsewhere, so admission would stay shut.
             running_batch.batch_is_full = False
 
+        # PPFORM (measurement only): None but on a pipeline prefill's first
+        # stage with SGLANG_PP_PREFILL_FORM_DIAG; told the exit a pass takes.
+        diag = self._pp_form_diag
         if (
             running_batch.batch_is_full or len(self.waiting_queue) == 0
         ) and self.chunked_req is None:
+            if diag is not None:
+                diag.stop(pp_form_diag.BATCH_FULL)
             return None, running_batch
 
         running_bs = len(running_batch.reqs)
@@ -4914,6 +4920,8 @@ class Scheduler(
                 ),
             )
         ):
+            if diag is not None:
+                diag.stop(pp_form_diag.MIN_FREE_SLOTS)
             return None, running_batch
 
         num_allocatable_reqs = self.get_num_allocatable_reqs(
@@ -4936,6 +4944,8 @@ class Scheduler(
             and not self.enable_priority_preemption
         ):
             running_batch.batch_is_full = True
+            if diag is not None:
+                diag.stop_rows(running_bs, running_batch)
             return None, running_batch
 
         # Get priority queue
@@ -4957,6 +4967,8 @@ class Scheduler(
             # If we are testing retraction and the running batch size exceeds
             # TEST_RETRACT_NO_PREFILL_BS, we skip the prefill to keep the requests
             # in the waiting queue.
+            if diag is not None:
+                diag.stop(pp_form_diag.TEST_RETRACT)
             return None, running_batch
 
         # Determine chunked_prefill_size for this batch
@@ -5076,14 +5088,20 @@ class Scheduler(
         )
         for req in candidates:
             if bounded_active and not self.policy.allows_admission(req):
+                if diag is not None:
+                    diag.stop(pp_form_diag.POLICY_BOUND, req, adder)
                 break
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
             if chunk_parked or adder.budget_state() == AddReqResult.OTHER:
+                if diag is not None and not chunk_parked:
+                    diag.stop(pp_form_diag.PASS_BUDGET, req, adder)
                 break
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
                 if bounded_active:
                     self.policy.mark_admission_skipped(req)
+                if diag is not None:
+                    diag.stop(pp_form_diag.LORA_SKIP, req, adder)
                 continue
 
             # A forward batch runs one pooling mode, so setwise readout requests
@@ -5095,6 +5113,8 @@ class Scheduler(
             ):
                 if bounded_active:
                     self.policy.mark_admission_skipped(req)
+                if diag is not None:
+                    diag.stop(pp_form_diag.POOL_MODE_SKIP, req, adder)
                 continue
             # Chunk sharing passes over a request too long for what the continuing
             # chunk left this pass, instead of ending admission at it.
@@ -5103,6 +5123,8 @@ class Scheduler(
             ):
                 if bounded_active:
                     self.policy.mark_admission_skipped(req)
+                if diag is not None:
+                    diag.stop(pp_form_diag.SHARE_SKIP, req, adder)
                 continue
 
             running_bs = len(running_batch.reqs)
@@ -5123,6 +5145,10 @@ class Scheduler(
                 if not self.enable_priority_preemption or not adder.preempt_to_schedule(
                     req
                 ):
+                    if diag is not None:
+                        diag.stop_rows(
+                            running_bs, running_batch, req, adder, num_held_rows
+                        )
                     break
 
             if (
@@ -5138,6 +5164,8 @@ class Scheduler(
                     # skip staging requests that are ongoing prefetch
                     if bounded_active:
                         self.policy.mark_admission_skipped(req)
+                    if diag is not None:
+                        diag.stop(pp_form_diag.STORAGE_PREFETCH, req, adder)
                     continue
                 # Pop the L3-loaded span. Unified cache exposes its absolute
                 # start so cache-mode L2/L3 attribution survives L3-tail eviction.
@@ -5159,6 +5187,8 @@ class Scheduler(
             if adder.should_defer(req):
                 if defer_cow_slot:
                     self._drop_unadmitted_match(req)
+                if diag is not None:
+                    diag.stop(pp_form_diag.ADDER_DEFER, req, adder, True)
                 break
             if self.enable_hicache_storage and (
                 self._prefetch_after_device_hit_loss(req)
@@ -5167,6 +5197,8 @@ class Scheduler(
                     self._drop_unadmitted_match(req)
                 if bounded_active:
                     self.policy.mark_admission_skipped(req)
+                if diag is not None:
+                    diag.stop(pp_form_diag.PREFETCH_AFTER_HIT_LOSS, req, adder, True)
                 continue
             if self.enable_hicache_storage and buffer_pipeline is not None:
                 staging_ready = buffer_pipeline.prepare_staged_prefetch(req)
@@ -5176,6 +5208,8 @@ class Scheduler(
                         self._drop_unadmitted_match(req)
                     if bounded_active:
                         self.policy.mark_admission_skipped(req)
+                    if diag is not None:
+                        diag.stop(pp_form_diag.STORAGE_STAGING, req, adder, True)
                     continue
             res = adder.add_one_req(
                 req,
@@ -5200,6 +5234,8 @@ class Scheduler(
                 added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
                 if not added:
                     self._drop_unadmitted_match(req)
+                    if diag is not None:
+                        diag.stop_add_result(res, req, adder)
                 if res == AddReqResult.UNSCHEDULABLE and not added:
                     # Nothing holding memory will give it back: waiting would
                     # keep the request queued forever.
@@ -5207,6 +5243,10 @@ class Scheduler(
                     continue
                 break
 
+        if diag is not None and chunk_parked:
+            diag.stop(
+                pp_form_diag.chunk_parked_reason(adder), self.chunked_req, adder, True
+            )
         for req in unschedulable:
             if self.disaggregation_mode == DisaggregationMode.PREFILL:
                 # As a queued abort: the sender goes before the KV it reads.

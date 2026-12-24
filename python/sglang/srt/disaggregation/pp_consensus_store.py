@@ -4,6 +4,7 @@ import logging
 import os
 import queue
 import threading
+import time
 from enum import IntEnum
 from typing import Any, Dict, List, Optional, Union
 
@@ -39,6 +40,10 @@ class _ReplicationOp(msgspec.Struct, array_like=True, frozen=True):
     value: Optional[int] = None
 
 
+# Arbitrary bound on the stamps of `track_peer_put_times`, far above the keys
+# of the transfers in flight.
+_MAX_PEER_PUT_TIMES = 4096
+
 _encoder = msgspec.msgpack.Encoder()
 _decoder = msgspec.msgpack.Decoder(_ReplicationOp)
 
@@ -58,6 +63,9 @@ class PPConsensusStore:
         self._local_map: Dict[Any, Any] = {}
         self._peer_map: Dict[int, Dict[Any, Any]] = {}
         self._cache_lock = threading.Lock()
+        # Rank 0, measurement only (`track_peer_put_times`): when the latest
+        # peer PUT of each key arrived. None unless asked for.
+        self._peer_put_times: Optional[Dict[Any, float]] = None
         self._replication_queue: Optional[queue.Queue] = None
         self._zmq_ctx: Optional[zmq.Context] = None
         self._socket: Optional[zmq.Socket] = None
@@ -191,10 +199,33 @@ class PPConsensusStore:
             logger.debug("recv put rank=%s %s = %s", op.rank, op.key, op.value)
             with self._cache_lock:
                 self._peer_map.setdefault(op.rank, {})[op.key] = op.value
+                if self._peer_put_times is not None:
+                    self._note_peer_put(op.key)
         else:
             logger.debug("recv delete rank=%s %s", op.rank, op.key)
             with self._cache_lock:
                 self._peer_map.get(op.rank, {}).pop(op.key, None)
+
+    def track_peer_put_times(self) -> None:
+        """Stamp each peer PUT with the host clock from now on (rank 0)."""
+        with self._cache_lock:
+            if self._peer_put_times is None:
+                self._peer_put_times = {}
+
+    def _note_peer_put(self, key: Any) -> None:
+        times = self._peer_put_times
+        if len(times) >= _MAX_PEER_PUT_TIMES and key not in times:
+            # Keys nobody popped (a vote that arrived after its release).
+            times.clear()
+        times[key] = time.perf_counter()
+
+    def pop_last_peer_put_time(self, key: Any) -> Optional[float]:
+        """`time.perf_counter()` of the latest peer PUT of ``key`` since
+        `track_peer_put_times`, forgetting it; None without one."""
+        with self._cache_lock:
+            if self._peer_put_times is None:
+                return None
+            return self._peer_put_times.pop(key, None)
 
     def _recv_loop(self) -> None:
         assert self._pp_rank == 0

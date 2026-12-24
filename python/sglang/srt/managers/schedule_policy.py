@@ -1079,6 +1079,10 @@ class PrefillAdder:
         # The unfinished chunked request could not run this pass; only one is
         # tracked, and others would take its room, so none is admitted.
         self.chunked_req_waits = False
+        # Which check of `add_one_req` refused the request it saw last, where
+        # the result alone does not tell; read by the PPFORM lines
+        # (measurement only).
+        self.refusal: Optional[str] = None
         self.log_hit_tokens = 0
         self.reprocessed_log_hit_tokens = 0
         self.log_device_hit_tokens = 0
@@ -2028,6 +2032,7 @@ class PrefillAdder:
         truncation_align_size: Optional[int],
         chunk_tokens_cap: Optional[int] = None,
     ):
+        self.refusal = None
         if (x := self.prefill_max_requests) is not None and len(self.can_run_list) >= x:
             return AddReqResult.OTHER
 
@@ -2047,6 +2052,7 @@ class PrefillAdder:
                 and self.tree_cache.buffer_pipeline is not None
             ):
                 self.tree_cache.buffer_pipeline.defer_staged_admission(req, "mamba")
+            self.refusal = "state_slots"
             return AddReqResult.NO_TOKEN
 
         # The temporary pin excludes this prefix from the evictable budget.
@@ -2132,6 +2138,7 @@ class PrefillAdder:
                         chunk_limit=admission.chunk_limit,
                     )
                     if not self.memory_budget.prepare_load_back(**load_budget):
+                        self.refusal = "load_back_budget"
                         self._defer_staged_for_capacity_if_idle(
                             req, pool="load_back_budget"
                         )
@@ -2146,6 +2153,7 @@ class PrefillAdder:
                             )
                         )
                 if loaded is None:
+                    self.refusal = "load_retry"
                     return AddReqResult.OTHER
                 req.host_loaded_length, req.last_node = loaded
                 state_slots = self._state_slots_for_req(req)
@@ -2289,6 +2297,7 @@ class PrefillAdder:
             host_hit_tokens=host_hit_length,
         )
         if not can_admit:
+            self.refusal = "prefill_budget"
             return self._refused()
         if chunk_tokens_cap is not None and chunk_tokens_limit is not None:
             # Per-request cap from dynamic chunking, below the batch budget.
@@ -2364,6 +2373,7 @@ class PrefillAdder:
                 cached_tokens=prefix_len,
             )
         ):
+            self.refusal = "prefill_alloc"
             return AddReqResult.NO_TOKEN
 
         if (verdict := self._check_prefill_tile_budget(tile_tokens)) is not None:

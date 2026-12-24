@@ -800,6 +800,13 @@ class Envs:
     # PP disaggregated prefill: one log line per released request on the first
     # stage with its row-hold phases (launch, result, transfer done, release).
     SGLANG_PP_PREFILL_ROW_TRACE = EnvBool(True)
+    # PP disaggregated prefill, measurement only: "PPFORM" log lines from the first
+    # stage (its attention rank 0). Per launched micro-batch, the host time since the
+    # previous launch split over the loop's segments; per run of batch-formation
+    # passes that launched nothing with work queued, the exit they took and the
+    # state they saw; per released request, its hold split at the stages' release
+    # consensus. Host clocks and existing counters only.
+    SGLANG_PP_PREFILL_FORM_DIAG = EnvBool(False)
     # PP rank 0 posts its output recv only after its own forward. Enable it if PP
     # hangs or stalls on kernels that need every SM (e.g. flashinfer MLA).
     SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD = EnvBool(False)
