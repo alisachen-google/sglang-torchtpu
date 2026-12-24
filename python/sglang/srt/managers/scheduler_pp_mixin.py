@@ -161,6 +161,10 @@ class SchedulerPPMixin:
     _pp_release_reqs_awaiting_verdict: Tuple[ReleaseMemoryOccupationReqInput, ...] = ()
     # The TPU KV free fence the PP loops drive; maybe_init_kv_free_fence sets it.
     pp_kv_free_fence = None
+    # TPU, buffered hand-off only (sglang_tpu/pp_load_ahead.py): loads queued
+    # requests' host prefixes under the result wait of the PP P/D prefill loop,
+    # which sets it. None on every other loop and layout.
+    pp_load_ahead = None
 
     @DynamicGradMode()
     def event_loop_pp(self: Scheduler):
@@ -382,6 +386,29 @@ class SchedulerPPMixin:
         relay and an older micro-batch's results only delays the next stage."""
         return bool(getattr(self._pp_wave, "hands_off_after_launch", False))
 
+    def _pp_load_ahead_step(
+        self: Scheduler, cur_batch: ScheduleBatch | None, result_wait: bool
+    ) -> None:
+        """Load the next queued requests' host prefixes under the result wait
+        that follows. Every stage calls this at the same point of the same
+        iteration with the same queue, batch and flags."""
+        if self.pp_load_ahead is None:
+            return
+        chunked = self.chunked_req
+        self.pp_load_ahead.step(
+            self.waiting_queue,
+            formed=len(cur_batch.reqs) if cur_batch else 0,
+            # The pass formed a batch and then refused a request for memory, or
+            # parked the continuing chunk. A pass the running cap stopped forms
+            # nothing: that is the wait a load should use.
+            blocked=(cur_batch is not None and self.running_batch.batch_is_full)
+            or (
+                chunked is not None
+                and (cur_batch is None or chunked not in cur_batch.reqs)
+            ),
+            result_wait=result_wait,
+        )
+
     def _pp_output_send_deferred(self: Scheduler) -> bool:
         """Over the wave the last stage sends the previous outputs after it
         has queued this forward: the send copies them off the device, and the
@@ -422,6 +449,11 @@ class SchedulerPPMixin:
 
         """
         self.init_pp_loop_state()
+        if self._pp_hands_off_after_launch():
+            # Only the TPU buffered hand-off launches this way.
+            from sglang_tpu.pp_load_ahead import attach_pp_load_ahead
+
+            self.pp_load_ahead = attach_pp_load_ahead(self)
 
         # PD additional state initialization
         self._pp_transfer_votes = self._pp_pd_create_transfer_votes()
@@ -529,8 +561,12 @@ class SchedulerPPMixin:
                         )
                     )
                 # post-process the coming microbatch
+                self._pp_load_ahead_step(cur_batch, self.mbs[next_mb_id] is not None)
                 if self.mbs[next_mb_id] is not None:
                     d2h_event.synchronize()
+                    if self.pp_load_ahead is not None:
+                        # Before the result's insert can reach a loaded node.
+                        self.pp_load_ahead.land()
                     self._pp_process_batch_result(
                         self.mbs[next_mb_id],
                         next_batch_result,
