@@ -53,6 +53,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
 from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
     DramOffloadWorkerContext,
 )
+from sglang_tpu.disaggregation.decode_dram_offload.recall_time import PullTime
 from sglang_tpu.disaggregation.decode_dram_offload.stage_layout_store import (
     _page_digests,
 )
@@ -1294,8 +1295,11 @@ class StageRecallOps:
         # Room -> the seconds the pipeline would take to compute what this
         # stage lacks of the offered prefix; None without an estimate.
         self._limit_s: Dict[int, Optional[float]] = {}
-        # Seconds a recalled page took lately, from the ask to the last byte.
-        self._page_s: Optional[float] = None
+        # What a pull takes here, from the ask to the last byte, by the
+        # stage's recent pulls.
+        self._pull_time = PullTime()
+        # With a trace: room -> (started, slow) of its last traced vote.
+        self._traced_votes: dict[int, tuple[bool, bool]] = {}
         self._tracer = ctx.tracer
         self._draft_pool, self._draft_swa_pool = draft_pools
         # The requests of the bootstrap queue; the same on every stage at a slot.
@@ -1319,6 +1323,10 @@ class StageRecallOps:
                 "unused_tokens",
                 "landed_ms",
                 "landed_max_ms",
+                # The parts of this stage's estimate of a pull: a stage that
+                # votes a recall too slow shows why, with or without a trace.
+                "pull_fixed_ms",
+                "pull_page_us",
             ),
             0,
         )
@@ -1408,17 +1416,57 @@ class StageRecallOps:
         if limit is None:
             return False
         if not started:
-            return self._page_s is not None and self._page_s * pages > limit
-        pull = self._pulls.get(room)
-        return (
-            pull is not None
-            and pull.landed_at is None
-            and time.monotonic() - pull.asked_at > limit
+            # Without a pull so far there is nothing to expect: it is begun.
+            seconds = self._pull_time.seconds(pages)
+        else:
+            pull = self._pulls.get(room)
+            waiting = pull is not None and pull.landed_at is None
+            seconds = time.monotonic() - pull.asked_at if waiting else None
+        slow = seconds is not None and seconds > limit
+        if self._tracer is not None:
+            self._trace_vote(room, pages, started, seconds, limit, slow)
+        return slow
+
+    def _trace_vote(
+        self,
+        room: int,
+        pages: int,
+        started: bool,
+        seconds: Optional[float],
+        limit: float,
+        slow: bool,
+    ) -> None:
+        """What this stage's vote on a recall rests on. It is asked every
+        slot: one line when first asked before the pull, one when that answer
+        changes, one when the pull has taken too long. ``seconds``: before
+        the pull, what it is expected to take (``fixed`` plus ``page_ms`` a
+        page, up to the largest recent pull); during it, the time gone by
+        since the ask."""
+        if (started and not slow) or self._traced_votes.get(room) == (started, slow):
+            return
+        self._traced_votes[room] = (started, slow)
+        fixed, per_page = self._pull_time.parts or (None, None)
+        self._tracer.emit(
+            "recall_time",
+            room=room,
+            pages=pages,
+            started=started,
+            seconds="" if seconds is None else round(seconds, 3),
+            limit=round(limit, 3),
+            slow=slow,
+            fixed="" if fixed is None else round(fixed, 3),
+            page_ms="" if per_page is None else round(1e3 * per_page, 4),
         )
 
+    def _publish_pull_time(self) -> None:
+        fixed, per_page = self._pull_time.parts
+        self.stats["pull_fixed_ms"] = round(1e3 * fixed, 1)
+        self.stats["pull_page_us"] = round(1e6 * per_page, 1)
+
     def skipped(self) -> None:
-        if self._page_s is not None:
-            self._page_s *= _ESTIMATE_DECAY
+        if self._pull_time.parts is not None:
+            self._pull_time.shrink(_ESTIMATE_DECAY)
+            self._publish_pull_time()
 
     def note_admitted(self, req: Any) -> None:
         """At a request's first checkpoint: what it was served from."""
@@ -1499,7 +1547,15 @@ class StageRecallOps:
         if done and pull.landed_at is None:
             pull.landed_at = time.monotonic()
             took = pull.landed_at - pull.asked_at
-            self._page_s = took / len(pull.blocks)
+            self._pull_time.landed(len(pull.blocks), took)
+            self._publish_pull_time()
+            if self._tracer is not None:
+                self._tracer.emit(
+                    "recall_landed",
+                    room=room,
+                    pages=len(pull.blocks),
+                    took=round(took, 3),
+                )
             ms = round(1e3 * took, 1)
             self.stats["landed_ms"] += ms
             self.stats["landed_max_ms"] = max(self.stats["landed_max_ms"], ms)
@@ -1648,7 +1704,7 @@ class StageRecallOps:
 
     def drop_departed(self, queued_reqs: List[Any]) -> None:
         queued = {req.bootstrap_room for req in queued_reqs}
-        for rooms in (self._offered, self._limit_s):
+        for rooms in (self._offered, self._limit_s, self._traced_votes):
             for room in [room for room in rooms if room not in queued]:
                 del rooms[room]
 
