@@ -47,7 +47,9 @@ PREFILL_CONFIG["server_args"].update(
     disaggregation_bootstrap_port=int(os.environ.get("BOOTSTRAP_PORT", "8998")),
     chunked_prefill_size=CHUNK,
     max_prefill_tokens=CHUNK,
-    tpu_compile_tokens=sorted({1024, 2048, 4096, CHUNK}),
+    # PREFILL_CHUNK above one prompt (16384: two 8192-token prompts per stage step) also
+    # keeps the one-prompt bucket, for a step that finds a single prompt waiting.
+    tpu_compile_tokens=sorted({1024, 2048, 4096, min(CHUNK, 8192), CHUNK}),
     # in-flight chunks feeding the 8-stage pipeline (about 9 iterations deep);
     # transferring requests wait outside this cap in the extra slots below
     max_running_requests=int(
