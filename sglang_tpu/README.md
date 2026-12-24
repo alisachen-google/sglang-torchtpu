@@ -238,7 +238,9 @@ What differs from the tensor-parallel pairing:
   twice. Its path stays in the stage's host RAM until the decode answered.
 - A request does not wait for a recall longer than the pipeline would take to
   compute the prefix (the chunk planner's step costs); one expected to take
-  longer is not begun.
+  longer is not begun. A stage expects of a pull a fixed time plus a time per
+  page, fitted over its recent pulls (`recall_time.py`; `recall_pull_fixed_ms`
+  and `recall_pull_page_us` in the counters).
 - A recall reads the whole offered prefix even when a stage still holds part
   of it, and a stored branch is not made the next eviction victim.
 - An engine paused with a push or a recall in flight stays non-idle until the
