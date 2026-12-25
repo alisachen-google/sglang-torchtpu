@@ -160,8 +160,8 @@ class PPLoadAhead:
         result_wait: bool,
     ) -> int:
         """Once an iteration, after its launch. ``formed``: requests in the batch
-        this iteration formed (0: none); ``blocked``: its pass formed a batch
-        and then refused a request for memory, or parked the continuing chunk;
+        this iteration formed (0: none); ``blocked``: its pass refused a
+        request for memory, or parked the continuing chunk;
         ``result_wait``: the loop is about to wait for an older micro-batch's
         result. Returns the loads issued."""
         if self._cache.ongoing_load_back is not self._receipts:
