@@ -732,10 +732,10 @@ class _Recorder:
 class TestLoopHook(CustomTestCase):
     """What the PP P/D prefill loop tells the load-ahead about its iteration."""
 
-    def _scheduler(self, *, full=False, chunked=None, load_ahead=None):
+    def _scheduler(self, *, full=False, short=False, load_ahead=None):
         return SimpleNamespace(
             pp_load_ahead=load_ahead,
-            chunked_req=chunked,
+            last_pass_short_of_memory=short,
             waiting_queue=["q0", "q1"],
             running_batch=SimpleNamespace(batch_is_full=full),
         )
@@ -762,13 +762,28 @@ class TestLoopHook(CustomTestCase):
             self._flags(full, None, result_wait=False),
             {"formed": 0, "blocked": False, "result_wait": False},
         )
-        # A batch formed and a request then refused for memory.
-        self.assertTrue(self._flags(full, batch)["blocked"])
-        # The continuing chunk was parked.
-        parked = self._scheduler(chunked="a", load_ahead=_Recorder())
-        self.assertFalse(self._flags(parked, batch)["blocked"])
-        self.assertTrue(self._flags(parked, SimpleNamespace(reqs=["b"]))["blocked"])
-        self.assertTrue(self._flags(parked, None)["blocked"])
+        # A batch formed and the pass then reached the running cap: no shortage.
+        self.assertFalse(self._flags(full, batch)["blocked"])
+        # A request refused for memory or the continuing chunk parked, with or
+        # without a batch.
+        short = self._scheduler(short=True, load_ahead=_Recorder())
+        self.assertTrue(self._flags(short, batch)["blocked"])
+        self.assertTrue(self._flags(short, None)["blocked"])
+
+    def test_the_pass_reports_only_memory(self):
+        """The scheduler's flag follows its own memory verdict: cleared at the
+        start of a pass, set where a request is refused for memory or the
+        continuing chunk is parked, and not where the running cap stops it."""
+        import inspect
+
+        from sglang.srt.managers.scheduler import Scheduler
+
+        source = inspect.getsource(Scheduler._get_new_batch_prefill_raw)
+        flag = "self.last_pass_short_of_memory"
+        self.assertEqual(source.count(flag), 3)
+        self.assertLess(source.index(flag + " = False"), source.index("return "))
+        refused = source.index("res == AddReqResult.NO_TOKEN")
+        self.assertIn(flag + " = True", source[refused : refused + 400])
 
     def test_the_loop_lands_between_the_result_wait_and_the_result(self):
         import inspect

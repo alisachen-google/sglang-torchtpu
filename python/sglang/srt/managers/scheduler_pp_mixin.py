@@ -398,18 +398,13 @@ class SchedulerPPMixin:
         iteration with the same queue, batch and flags."""
         if self.pp_load_ahead is None:
             return
-        chunked = self.chunked_req
         self.pp_load_ahead.step(
             self.waiting_queue,
             formed=len(cur_batch.reqs) if cur_batch else 0,
-            # The pass formed a batch and then refused a request for memory, or
-            # parked the continuing chunk. A pass the running cap stopped forms
-            # nothing: that is the wait a load should use.
-            blocked=(cur_batch is not None and self.running_batch.batch_is_full)
-            or (
-                chunked is not None
-                and (cur_batch is None or chunked not in cur_batch.reqs)
-            ),
+            # Memory only. A pass that stopped at the running cap, with or without
+            # a batch, leaves requests queued with memory to spare: that is the
+            # wait a load should use.
+            blocked=self.last_pass_short_of_memory,
             result_wait=result_wait,
         )
 
