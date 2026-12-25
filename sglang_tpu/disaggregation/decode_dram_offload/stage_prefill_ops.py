@@ -1546,20 +1546,28 @@ class StageRecallOps:
             )
         if done and pull.landed_at is None:
             pull.landed_at = time.monotonic()
-            took = pull.landed_at - pull.asked_at
-            self._pull_time.landed(len(pull.blocks), took)
-            self._publish_pull_time()
-            if self._tracer is not None:
-                self._tracer.emit(
-                    "recall_landed",
-                    room=room,
-                    pages=len(pull.blocks),
-                    took=round(took, 3),
-                )
-            ms = round(1e3 * took, 1)
-            self.stats["landed_ms"] += ms
-            self.stats["landed_max_ms"] = max(self.stats["landed_max_ms"], ms)
+            # A pull whose reads never started is done at once and moved nothing:
+            # its time is not a pull's.
+            if not pull.failed:
+                self._note_landing(room, pull)
         return bool(done) and not pull.failed
+
+    def _note_landing(self, room: int, pull: _Pull) -> None:
+        """What the pull that just landed took: for the estimate, the trace and
+        the counters."""
+        took = pull.landed_at - pull.asked_at
+        self._pull_time.landed(len(pull.blocks), took)
+        self._publish_pull_time()
+        if self._tracer is not None:
+            self._tracer.emit(
+                "recall_landed",
+                room=room,
+                pages=len(pull.blocks),
+                took=round(took, 3),
+            )
+        ms = round(1e3 * took, 1)
+        self.stats["landed_ms"] += ms
+        self.stats["landed_max_ms"] = max(self.stats["landed_max_ms"], ms)
 
     def _start_reads(self, room: int, pull: _Pull, ready: Any) -> bool:
         ctx = self._ctx

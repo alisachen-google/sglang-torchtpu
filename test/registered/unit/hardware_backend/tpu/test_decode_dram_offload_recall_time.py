@@ -375,6 +375,29 @@ class TestAStageVotesByWhatItsPullsTook(CustomTestCase):
             recall._limit_s[9] = self.LIMIT_S + 2.0
             self.assertFalse(recall.too_slow(9, 16, False))
 
+    def test_a_pull_whose_reads_never_started_says_nothing(self):
+        """It is done the moment the decode answers, with nothing moved. After a
+        recall given up, one such sample would shrink the whole history."""
+        pair = self._pair()
+        self._stored_then_returning(pair)
+        before, asked = [], []
+        for stage in pair.stages:
+            recall = stage.extension.recall
+            for pages in (4, 16, 16):
+                recall._pull_time.landed(pages, 1.0)
+            recall.skipped()
+            before.append(recall._pull_time.seconds(16))
+            recall._start_reads = lambda room, *_: asked.append(room)
+        self._decide(pair)
+        self.now += 0.005
+        self._land(pair)
+        self.assertEqual(len(asked), len(pair.stages))
+        for stage, was in zip(pair.stages, before):
+            recall = stage.extension.recall
+            self.assertAlmostEqual(recall._pull_time.seconds(16), was)
+            self.assertEqual(recall.stats["landed_max_ms"], 0)
+            self.assertEqual(host_hit(stage.cache, self.SESSION), 0)
+
     def test_a_request_that_lacks_nothing_is_never_too_slow(self):
         pair = self._pair()
         recall = pair.stages[0].extension.recall
