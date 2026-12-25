@@ -28,7 +28,9 @@ if TYPE_CHECKING:
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
     from sglang.srt.managers.io_struct import ProfileReq
     from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+    from sglang.srt.mem_cache.registry import RadixCacheFactory, TreeCacheBuildContext
     from sglang.srt.model_executor.pool_configurator import MemoryPoolConfigurator
+    from sglang.srt.observability.profiling_session import VendorProfileContext
 
 # Re-export for convenience
 __all__ = [
@@ -163,13 +165,17 @@ class SRTPlatform(DeviceMixin):
         """
         pass
 
-    def get_follower_serving_context(self, server_args) -> AbstractContextManager[bool]:
+    def get_follower_serving_context(
+        self, server_args, *, reserved_metrics_socket=None
+    ) -> AbstractContextManager[bool]:
         """Context held on a ``node_rank >= 1`` node while its schedulers run.
 
         Entered unless a node-local Rust listener owns the node's serving
         port. Yields True when the platform serves that port itself (e.g. it
         forwards it to the node that ``prepare_launch`` made rank 0); core then
-        binds no dummy health server. Leaving the context releases the port.
+        binds no dummy health server. A platform yielding True also serves
+        the dedicated metrics port, adopting the pre-bound socket if supplied.
+        Otherwise leave it open for core. Exit releases all adopted listeners.
         """
         return nullcontext(False)
 
@@ -248,6 +254,16 @@ class SRTPlatform(DeviceMixin):
     # Subsystem factory methods
     # ------------------------------------------------------------------
 
+    def get_vendor_profiler(self, activity: str, context: VendorProfileContext):
+        """Build an optional vendor profiler, with no work until start().
+
+        The profiler owns its artifacts and implements stop(export=...) so
+        rollback can release vendor resources without exporting a trace.
+        Set `replaces_torch_profiler = True` on the returned profiler when it
+        must run in place of the Torch collector.
+        """
+        return None
+
     def get_default_attention_backend(self) -> str:
         """Return the default attention backend name for this platform."""
         raise NotImplementedError
@@ -260,6 +276,12 @@ class SRTPlatform(DeviceMixin):
         """Default multimodal (ViT) attention backend; None keeps the built-in
         per-device choice in ``VisionAttention._determine_attention_backend``."""
         return None
+
+    def get_mm_embed_policy_cls(self, *, default: type) -> type:
+        """Class of the multimodal embed policy (``MultimodalEmbedPolicy``):
+        how prefill encodes multimodal items and places their embeddings.
+        ``default`` is the in-tree policy; a platform may return a subclass."""
+        return default
 
     def get_scheduler_extension_cls(self) -> type:
         """Class of the per-scheduler backend collaborators (SchedulerExtension)."""
@@ -394,6 +416,21 @@ class SRTPlatform(DeviceMixin):
         ``default``, the class ``create_for_backend`` was called on. A backend
         that needs its own controller (e.g. one with no device streams)
         returns a subclass of ``HiCacheController``."""
+        return None
+
+    def get_hicache_radix_cache_factory(
+        self, ctx: TreeCacheBuildContext
+    ) -> Optional[RadixCacheFactory]:
+        """Return a factory for this platform's own HiCache prefix cache, or
+        None for the built-in selection (``UnifiedRadixCache`` with HiCache).
+
+        For an io backend whose host transfers need another tree. Asked by
+        ``default_radix_cache_factory`` when hierarchical caching is on, after
+        the LMCache, external-linker, pure-SWA, and FlexKV caches. The factory is
+        called with ``ctx``, like one given to ``register_radix_cache_backend``,
+        and registers the cache's layer transfer counter with
+        ``ctx.tp_worker`` as the built-in path does.
+        """
         return None
 
     def get_hybrid_cache_controller_cls(self, io_backend: str) -> Optional[type]:
@@ -592,6 +629,20 @@ class SRTPlatform(DeviceMixin):
         """
         return None
 
+    def get_w8a8_block_fp8_linear_fn(
+        self, *, weight_block_size: Optional[list[int]], act_scale_ue8m0: bool
+    ) -> Optional[Callable[..., torch.Tensor]]:
+        """Return this platform's W8A8 block-FP8 dense linear, or None to keep
+        the built-in choice.
+
+        Asked by ``dispatch_w8a8_block_fp8_linear`` once per quantization
+        method, before ``--fp8-gemm-backend`` is read. The function takes the
+        built-in kernels' arguments ``(input, weight, block_size, weight_scale,
+        input_scale=None, bias=None)``. ``weight_block_size`` is None when the
+        caller does not know the layout yet.
+        """
+        return None
+
     # ------------------------------------------------------------------
     # Speculative decoding support (safe conservative defaults)
     # ------------------------------------------------------------------
@@ -709,6 +760,35 @@ class SRTPlatform(DeviceMixin):
     def keeps_swa_index_mapping_on_host(self) -> bool:
         """Whether the SWA allocator's full-to-SWA index mapping is host-resident,
         so SWA segment frees require host indices."""
+        return False
+
+    def swa_pool_page_multiple(self) -> int:
+        """The page count a hybrid-SWA window pool must be a multiple of: a
+        request-cap pool rounds up to it, a ratio-sized pool rounds down."""
+        return 1
+
+    def swa_window_page_size(
+        self, *, attention_backends: tuple, full_page_size: int
+    ) -> int:
+        """The hybrid-SWA window sub-allocator's page, in allocator locations.
+
+        Return a page finer than ``full_page_size`` (it must divide it) only when
+        every backend in ``attention_backends`` (the prefill, decode pair) looks up
+        each window page through its own ``full_to_swa_index_mapping`` slot. A
+        backend that reads one slot per full page serves wrong window KV under a
+        finer page. The pair is the target's; a finer page refuses speculative
+        decoding at startup.
+        """
+        return full_page_size
+
+    def swa_window_page_pd_transfer(self, *, transfer_backend: str) -> bool:
+        """Whether P/D over ``transfer_backend`` serves the finer window page
+        that ``swa_window_page_size`` returns: transfers, decode preallocation
+        and accounting at that page. The in-tree transfer backends stride the
+        window buffer at the full page, so a finer page refuses P/D unless the
+        platform waives it here. The in-tree decode queue still charges window
+        preallocations at the full page, which over-reserves but stays safe.
+        """
         return False
 
     # ------------------------------------------------------------------

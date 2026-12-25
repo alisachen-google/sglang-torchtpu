@@ -27,6 +27,7 @@ when the batch composition changes; only the scheduler-facing result is live bs.
 from __future__ import annotations
 
 import collections
+import functools
 import itertools
 import logging
 import os
@@ -305,6 +306,12 @@ class TpuSpecWorker(BaseSpecWorker):
     # Draft steps by running requests (adaptive_steps); None drafts num_drafts every step.
     _step_schedule: DraftStepSchedule | None = None
     verifier = ChainVerifier()
+
+    @functools.cached_property
+    def _host_metadata_cache(self) -> HostMetadataCache:
+        """Device copies of host metadata (live mask, sampling params). __init__
+        sets it; a worker built without __init__ gets its own on first use."""
+        return HostMetadataCache()
 
     def __init__(
         self,

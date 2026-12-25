@@ -208,7 +208,12 @@ def _charges_dflash_draft_kv_per_token(kvc: KVCacheConfigurator) -> bool:
     )
 
 
-def _dflash_draft_cell_size(kvc: KVCacheConfigurator, *, is_swa: bool = False) -> int:
+def _dflash_draft_cell_size(
+    configurator: MemoryPoolConfigurator,
+    kvc: KVCacheConfigurator,
+    *,
+    is_swa: bool = False,
+) -> int:
     """Bytes/token the DFLASH draft KV pool adds per target row, 0 if none."""
     if not _charges_dflash_draft_kv_per_token(kvc):
         return 0
@@ -224,6 +229,7 @@ def _dflash_draft_cell_size(kvc: KVCacheConfigurator, *, is_swa: bool = False) -
         if draft_model_config is None or layers <= 0:
             raise ValueError("MXINT8 requires resolved DFLASH draft KV geometry")
         cell_size = layers * _mxint8_draft_per_token(
+            configurator,
             kvc,
             draft_model_config.get_num_kv_heads(kvc.draft_attn_tp_size),
             draft_model_config.head_dim,
@@ -304,13 +310,14 @@ def dflash_draft_kv_follows_target_swa(kvc: KVCacheConfigurator) -> bool:
 
 
 def _mxint8_draft_per_token(
-    kvc, head_num: int, head_dim: int, *, is_swa: bool = False
+    configurator: MemoryPoolConfigurator,
+    kvc,
+    head_num: int,
+    head_dim: int,
+    *,
+    is_swa: bool = False,
 ) -> int:
     """Physical bytes/token of a draft layer, before DCP capacity replication."""
-    from sglang_tpu.kv_mxint8 import (
-        cache_bytes_per_token,
-    )
-
     draft_format = _draft_kv_cache_format(kvc)
     if draft_format == "mxint8":
         # A non-MXINT8 target clears kv_full_layout, but its draft still resolves
@@ -327,7 +334,7 @@ def _mxint8_draft_per_token(
                 )
             )
         )
-        return cache_bytes_per_token(
+        return configurator.mxint8_bytes_per_token(
             head_num,
             head_dim,
             kvc.pool_page_size * get_parallel().attn_dcp_size,
@@ -421,6 +428,26 @@ class MemoryPoolConfigurator:
         self, config: MemoryPoolConfig
     ) -> MemoryPoolConfig:
         return config
+
+    def mxint8_bytes_per_token(
+        self,
+        head_num: int,
+        head_dim: int,
+        page_size: int,
+        *,
+        group_size: int,
+        layout: str,
+    ) -> int:
+        """Bytes one token takes in one layer of an MXINT8 KV pool.
+
+        The platform that stores MXINT8 KV defines its page geometry and prices
+        it in the configurator class it returns from
+        ``SRTPlatform.get_pool_configurator_cls``.
+        """
+        raise NotImplementedError(
+            "MXINT8 KV sizing needs the platform's pool configurator "
+            "(SRTPlatform.get_pool_configurator_cls)"
+        )
 
     @staticmethod
     def validate_swa_pool_size(
@@ -544,6 +571,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                         draft_num_layers
                         * get_parallel().attn_dcp_size
                         * _mxint8_draft_per_token(
+                            self,
                             kvc,
                             # Draft heads shard over TP, not target TP / DCP.
                             kvc.model_config.get_num_kv_heads(
@@ -587,7 +615,8 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     target_num_layers=int(num_layers),
                     draft_num_layers=int(draft_num_layers)
                     * kvc.dflash_draft_loc_space_scale,
-                    draft_cell_size_per_token=_dflash_draft_cell_size(kvc) or None,
+                    draft_cell_size_per_token=_dflash_draft_cell_size(self, kvc)
+                    or None,
                 )
 
     def _compute_cell_size(
@@ -602,11 +631,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         default; an EAGLE draft does not replicate its heads and passes 1.
         """
         if self.kv_cache_dtype_str == "mxint8":
-            from sglang_tpu.kv_mxint8 import (
-                cache_bytes_per_token,
-            )
-
-            return num_layers * cache_bytes_per_token(
+            return num_layers * self.mxint8_bytes_per_token(
                 kvc.model_config.get_num_kv_heads(
                     get_parallel().attn_tp_size,
                     get_parallel().attn_dcp_size if dcp_size is None else dcp_size,
@@ -1032,20 +1057,16 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         self._enable_unified_memory = get_memory().enable_unified_memory
 
         if self.kv_cache_dtype_str == "mxint8":
-            from sglang_tpu.kv_mxint8 import (
-                cache_bytes_per_token,
-            )
-
             # The full pool may use the token-blocked page; the SWA pool is a
             # ring over the window and keeps the merged page.
-            self._full_per_token = cache_bytes_per_token(
+            self._full_per_token = self.mxint8_bytes_per_token(
                 model_config.get_num_kv_heads(tp_size, dcp_size),
                 model_config.head_dim,
                 kvc.pool_page_size,
                 group_size=getattr(kvc, "kv_group_size", 32),
                 layout=getattr(kvc, "kv_full_layout", None) or "merged",
             )
-            self._swa_per_token = cache_bytes_per_token(
+            self._swa_per_token = self.mxint8_bytes_per_token(
                 model_config.get_swa_num_kv_heads(tp_size, dcp_size),
                 model_config.swa_head_dim,
                 kvc.pool_page_size,
@@ -1116,11 +1137,15 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         ):
             self._draft_full_per_token = get_parallel().attn_dcp_size * (
                 _mxint8_draft_per_token(
-                    kvc, model_config.get_num_kv_heads(tp_size), model_config.head_dim
+                    self,
+                    kvc,
+                    model_config.get_num_kv_heads(tp_size),
+                    model_config.head_dim,
                 )
             )
             self._draft_swa_per_token = get_parallel().attn_dcp_size * (
                 _mxint8_draft_per_token(
+                    self,
                     kvc,
                     model_config.get_swa_num_kv_heads(tp_size),
                     model_config.swa_head_dim,
@@ -1161,7 +1186,9 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 )
 
         draft_window_only = _dflash_draft_is_window_only(kvc)
-        self._draft_cell_size = _dflash_draft_cell_size(kvc, is_swa=draft_window_only)
+        self._draft_cell_size = _dflash_draft_cell_size(
+            self, kvc, is_swa=draft_window_only
+        )
         self._fused_full_entry = kvc.fused_entry_bytes("full")
         window = kvc.target_window_sub_pool()
         self._fused_swa_entry = (
@@ -1439,8 +1466,18 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
         super().__init__(kvc)
         assert self._full_layers_num > 0
 
+        # With a window page finer than the full one, the cap counts allocator
+        # locations at that page; the pool is sized in per-rank rows, each
+        # standing for swa_widening of them (TPU DCP), and _derive_pool_sizes
+        # floors the pool to the platform's page multiple, so the rows round up
+        # to one. Equal pages keep the cap as it was sized before.
+        finer = kvc.swa_alloc_page_size != kvc.page_size * kvc.swa_widening
+        self._swa_widening = kvc.swa_widening if finer else 1
+        self._swa_row_align_pages = (
+            current_platform.swa_pool_page_multiple() if finer else 1
+        )
         self._swa_cap = compute_swa_request_cap(
-            page_size=kvc.page_size,
+            page_size=kvc.swa_alloc_page_size if finer else kvc.page_size,
             window=kvc.sliding_window_size,
             attn_dp_size=kvc.attn_dp_size,
         )
@@ -1464,12 +1501,19 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
             return False
         return len(kvc.layer_info.full_attention_layer_ids) > 0
 
+    def _swa_cap_rows(self, page_size: int) -> int:
+        """Per-rank SWA rows that hold the cap's allocator locations."""
+        return ceil_align(
+            -(-self._swa_cap // self._swa_widening),
+            page_size * self._swa_row_align_pages,
+        )
+
     def calculate_pool_sizes(
         self, available_bytes: int, page_size: int
     ) -> MemoryPoolConfig:
         # SWA pool sized tightly from the cap; the rest of the budget goes to full.
         available_bytes -= self._dummy_page_bytes(page_size)
-        swa_tokens = ceil_align(self._swa_cap, page_size)
+        swa_tokens = self._swa_cap_rows(page_size)
         fixed_swa_bytes = swa_tokens * self._swa_cell_bytes()
         if self._enable_unified_memory and self._draft_pool_bytes_per_token() > 0:
             full_tokens = self._max_unified_full_tokens(
@@ -1498,7 +1542,7 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
         self, max_total_num_tokens: int, page_size: int
     ) -> MemoryPoolConfig:
         # Constrained max_total goes to the full pool; SWA stays at its cap.
-        swa_tokens = ceil_align(self._swa_cap, page_size)
+        swa_tokens = self._swa_cap_rows(page_size)
         full_tokens = (max_total_num_tokens // page_size) * page_size
         return self._make_pool_config(
             full_tokens, min(swa_tokens, max_total_num_tokens)
