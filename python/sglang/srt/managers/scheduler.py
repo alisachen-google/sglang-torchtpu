@@ -1479,6 +1479,9 @@ class Scheduler(
         self.log_schedule_decisions = get_observability().log_schedule_decisions
         # The running decoding batch for continuous batching
         self.running_batch: ScheduleBatch = ScheduleBatch(reqs=[], batch_is_full=False)
+        # The last prefill pass refused a request, or parked the continuing
+        # chunk, for lack of memory (batch_is_full also covers the running cap).
+        self.last_pass_short_of_memory = False
         # Requests merged into a running batch, until they finish or a retract,
         # preemption or pause takes them out.
         self.running_reqs = KeyedReqList(ListKind.DECODING)
@@ -4883,6 +4886,7 @@ class Scheduler(
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
         running_batch: ScheduleBatch,
     ) -> Tuple[Optional[ScheduleBatch], ScheduleBatch]:
+        self.last_pass_short_of_memory = False
         # Check if the grammar is ready in the grammar queue
         if self.grammar_manager.has_waiting_grammars():
             ready_grammar_requests = self.grammar_manager.get_ready_grammar_requests()
@@ -5030,6 +5034,7 @@ class Scheduler(
         memory_blocked = (
             self.chunked_req is not None and self.chunked_req not in adder.can_run_list
         )
+        self.last_pass_short_of_memory = memory_blocked
 
         if self.enable_lora:
             running_reqs = running_batch.reqs
@@ -5192,7 +5197,7 @@ class Scheduler(
                     running_batch.batch_is_full = adder.batch_is_full_after_rejection(
                         req
                     )
-                    memory_blocked = True
+                    memory_blocked = self.last_pass_short_of_memory = True
                 # revert matched mamba idx to avoid memory leak, if req is not added.
                 # Only free if the slot was freshly allocated in this batch (not
                 # pre-existing from a session). Session-held slots have their own
