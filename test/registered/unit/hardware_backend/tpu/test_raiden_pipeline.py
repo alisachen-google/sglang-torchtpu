@@ -673,6 +673,32 @@ class TestPipelineLifetimes(unittest.TestCase):
         self.assertFalse(pipe.active(7))
         self.assertIn("7", received)
 
+    def test_pending_group_waits_for_follower_deadline_before_acceptance_scan(self):
+        pipe = transfer(attn_tp_size=2, attn_tp_rank=1)
+        request = receive()
+        group = dict(future=None, accepted=True, armed_until=0.0)
+        request.groups[0] = group
+        request.groups = Mock(wraps=request.groups)
+        self.assertTrue(pipe._admit(7, request, ("g", 0)))
+        pipe._poll_receive(7, request)
+        request.groups.values.assert_not_called()
+        self.assertIn((7, "g", 0), pipe.admission)
+        request.deadline = time.monotonic() - 121
+        pipe._poll_receive(7, request)
+        self.assertIn(7, pipe.failed)
+        self.assertNotIn((7, "g", 0), pipe.admission)
+
+    def test_unaccepted_part_cannot_trigger_follower_deadline(self):
+        pipe = transfer(attn_tp_size=2, attn_tp_rank=1)
+        request = receive()
+        request.deadline = time.monotonic() - 121
+        request.parts[0] = dict(future=None, accepted=False, armed_until=0.0)
+        pipe._poll_receive(7, request)
+        self.assertNotIn(7, pipe.failed)
+        request.parts[0]["accepted"] = True
+        pipe._poll_receive(7, request)
+        self.assertIn(7, pipe.failed)
+
     def test_tp_follower_fails_after_the_planning_and_transfer_deadlines(self):
         pipe = transfer(attn_tp_size=2, attn_tp_rank=1)
         request = receive()

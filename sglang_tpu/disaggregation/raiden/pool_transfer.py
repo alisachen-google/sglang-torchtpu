@@ -3067,12 +3067,18 @@ class RaidenPoolTransfer:
                     self._start_stages(room, request)
             if self._stages_landed(request):
                 self.done_recv.add(room)
-        transfers = [*request.parts.values(), *request.groups.values()]
+        # Every receiver polls all rooms. Only followers past the native
+        # deadline need to search the parts and groups for an accepted pull.
         if (
-            (request.accepted or any(state["accepted"] for state in transfers))
-            and mgr.attn_tp_rank != 0
-            and room not in self.done_recv | self.failed
+            mgr.attn_tp_rank != 0
+            and room not in self.done_recv
+            and room not in self.failed
             and time.monotonic() >= request.deadline + mgr._timeout_s
+            and (
+                request.accepted
+                or any(state["accepted"] for state in request.parts.values())
+                or any(state["accepted"] for state in request.groups.values())
+            )
         ):
             # Rank 0 submits by its deadline and the native transfer deadline
             # bounds the landing after that.
@@ -3081,15 +3087,17 @@ class RaidenPoolTransfer:
             room in self.done_recv
             and (not request.parts or self._parts_landed(request))
         )
+        if not settled:
+            return
         now = time.monotonic()
         if (
-            settled
-            and request.future is None
+            request.future is None
             and now >= request.armed_until
             and all(
                 state["future"] is None and now >= state["armed_until"]
                 for state in [
-                    *transfers,
+                    *request.parts.values(),
+                    *request.groups.values(),
                     *request.twins.values(),
                     *request.rings.values(),
                 ]
