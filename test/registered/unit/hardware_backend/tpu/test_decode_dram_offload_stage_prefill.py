@@ -318,9 +318,10 @@ class TestPush(unittest.TestCase):
             [e[3] for e in begun], list(range(1, workers.MAX_INFLIGHT + 1))
         )
 
-    def test_a_verdict_that_finds_every_slot_taken_begins_nothing(self):
-        """The coldest branches change while a verdict is on its way: two sets
-        that each fit are agreed on, and the first one takes every slot."""
+    def test_the_bound_holds_when_the_proposals_change_on_the_way(self):
+        """The coldest branches change while the votes for the first ones are
+        under way. Stage zero decides on what it proposes in that iteration,
+        never more than there are free slots, so a verdict always fits."""
         ring = _Ring()
         most = workers.MAX_INFLIGHT
         for first in (0, most):
@@ -328,7 +329,7 @@ class TestPush(unittest.TestCase):
                 ops.pick_result = [
                     (f"k{n}", f"leaf{n}") for n in range(first, first + most)
                 ]
-            ring.step(1)
+            ring.step(2)
         ring.step(6)
         self.assertEqual(len(ring.same_on_every_stage(self, "begin")), most)
         self.assertEqual([s.push.stats["stale"] for s in ring.stages], [0] * 4)
