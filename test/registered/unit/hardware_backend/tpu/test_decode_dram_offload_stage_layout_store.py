@@ -227,6 +227,44 @@ class TestLandingAndRecall(unittest.TestCase):
                 self.assertIsNone(store.match("other", prompt))
                 self.assertEqual(hashed.call_count, 2)
 
+    def test_miss_stops_the_chain_and_reserve_resumes_it(self):
+        store = StageLayoutStore(page_size=PAGE, pages=16)
+        _land(store, "s", _tokens(1, 2, 9))
+        prompt = array("q", _tokens(1, 2, 3, 4, 5, 6))
+        original = store_module._page_digests
+        expected = list(original("s", prompt, PAGE))
+        seen = []
+
+        def count(*args):
+            for digest in original(*args):
+                seen.append(digest)
+                yield digest
+
+        with patch.object(store_module, "_page_digests", count):
+            self.assertEqual(store.match("s", prompt).num_pages, 2)
+            self.assertEqual(store.explain("s", prompt)["stored_pages"], 2)
+            self.assertFalse(store.holds("s", prompt))
+            self.assertEqual(seen, expected[:3])
+            _land(store, "s", prompt)
+            self.assertEqual(store.match("s", prompt).num_pages, 6)
+            self.assertEqual(seen, expected)
+        self.assertEqual(store.match("s", list(prompt)).num_pages, 6)
+        self.assertEqual(store.match("s", _tokens(1, 2, 9)).num_pages, 3)
+
+    def test_first_miss_and_inflight_landing_do_not_hide_a_later_hit(self):
+        store = StageLayoutStore(page_size=PAGE, pages=8)
+        prompt = _tokens(2, 3, 4, 5)
+        self.assertIsNone(store.match("salt", prompt))
+        landing = store.reserve("salt", list(prompt))
+        self.assertIsNone(store.match("salt", prompt))
+        self.assertEqual(store.explain("salt", prompt)["landing_pages"], 4)
+        store.commit(landing)
+        self.assertEqual(store.match("salt", prompt).num_pages, 4)
+        self.assertIsNone(store.match("other", prompt))
+        self.assertEqual(store.match("salt", prompt).num_pages, 4)
+        store.clear()
+        self.assertIsNone(store.match("salt", prompt))
+
     def test_partial_pages_are_refused(self):
         store = StageLayoutStore(page_size=PAGE, pages=4)
         with self.assertRaises(ValueError):

@@ -39,7 +39,7 @@ import struct
 import sys
 from array import array
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Hashable, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Hashable, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 # Arbitrary: full pages the store holds per page of sliding window, i.e. a
 # stored branch is taken to be this many windows long. A fixed share of the
@@ -190,11 +190,10 @@ def _root_digest(scope: Hashable) -> bytes:
 
 def _page_digests(
     scope: Hashable, tokens: Sequence[int], page_size: int
-) -> List[bytes]:
+) -> Iterator[bytes]:
     """One digest per whole page of ``tokens``, each chained to the pages
     before it, under ``scope`` (what else must be equal for KV to be reused)."""
     digest = _root_digest(scope)
-    out = []
     # The pages as little-endian int64, packed once: a decode hashes every
     # request's prompt on every rank, and packing a million tokens page by
     # page took tens of milliseconds of its loop.
@@ -204,8 +203,26 @@ def _page_digests(
         digest = hashlib.blake2b(
             digest + packed[start : start + page_bytes], digest_size=16
         ).digest()
-        out.append(digest)
-    return out
+        yield digest
+
+
+@dataclass
+class _PromptDigests:
+    """A prefix lookup only needs hashes through the first missing page.
+    A second lookup can follow the same prefix and then continue the chain,
+    e.g. when tracing a landing or reserving the rest of a branch.
+    """
+
+    tokens: Sequence[int]
+    scope: Hashable
+    remaining: Iterator[bytes]
+    prefix: List[bytes] = field(default_factory=list)
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield from self.prefix
+        for digest in self.remaining:
+            self.prefix.append(digest)
+            yield digest
 
 
 def pack_tokens(tokens: Sequence[int]) -> bytes:
@@ -264,7 +281,7 @@ class StageLayoutStore:
         # Pages without children: where eviction starts.
         self._leaves: set = set()
         # (tokens, scope, page digests) of the last branch hashed.
-        self._hashed: Optional[Tuple[Sequence[int], Hashable, List[bytes]]] = None
+        self._hashed: Optional[_PromptDigests] = None
         # Paths pinned now, by an offer or a landing.
         self._open_pins = 0
         self._clock = 0
@@ -347,7 +364,7 @@ class StageLayoutStore:
         nothing is evicted for them."""
         if with_window and not self.window_pages:
             raise ValueError("this store holds no sliding windows")
-        digests = self._digests_of(scope, tokens)
+        digests = list(self._digests_of(scope, tokens))
         if not digests or len(digests) * self.page_size != len(tokens):
             raise ValueError("a pushed branch is a positive number of whole pages")
         level = self._roots.setdefault(_root_digest(scope), {})
@@ -513,20 +530,17 @@ class StageLayoutStore:
                 del self._window_refs[window_id]
                 self._windows.give([window_id])
 
-    def _digests_of(self, scope: Hashable, tokens: Sequence[int]) -> List[bytes]:
-        """``_page_digests``, kept for the last tokens asked about, which the
-        caller does not change meanwhile: admitting a push asks whether the
-        store holds it and then reserves it, and an offer is matched and, with
-        the trace on, explained."""
-        if self._hashed is None or self._hashed[0] is not tokens:
-            self._hashed = (
-                tokens,
-                scope,
-                _page_digests(scope, tokens, self.page_size),
+    def _digests_of(self, scope: Hashable, tokens: Sequence[int]) -> _PromptDigests:
+        """The caller keeps the last prompt unchanged across lookups."""
+        if (
+            self._hashed is None
+            or self._hashed.tokens is not tokens
+            or self._hashed.scope != scope
+        ):
+            self._hashed = _PromptDigests(
+                tokens, scope, iter(_page_digests(scope, tokens, self.page_size))
             )
-        elif self._hashed[1] != scope:
-            return _page_digests(scope, tokens, self.page_size)
-        return self._hashed[2]
+        return self._hashed
 
     def holds(
         self, scope: Hashable, tokens: Sequence[int], *, with_window: bool = False
@@ -671,6 +685,7 @@ class StageLayoutStore:
         """Forget every branch; only with nothing pinned or landing."""
         if self.has_pins():
             raise RuntimeError("stage-layout pages are pinned; the engine is not idle")
+        self._hashed = None
         self._roots.clear()
         self._leaves.clear()
         self._pages = _Ids(self._pages.count)
