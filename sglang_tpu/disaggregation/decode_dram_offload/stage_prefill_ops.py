@@ -107,7 +107,7 @@ class PageByteCheck:
         self, scope: Any, tokens: List[int], kind: str, count: int
     ) -> List[bytes]:
         """The names of the last ``count`` whole pages of ``tokens``."""
-        names = _page_digests((scope, kind), tokens, self._page_size)
+        names = list(_page_digests((scope, kind), tokens, self._page_size))
         return names[len(names) - count :] if count else []
 
     def record(
