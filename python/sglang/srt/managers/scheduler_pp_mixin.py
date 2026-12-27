@@ -545,6 +545,18 @@ class SchedulerPPMixin:
                     self._pp_send_proxy(result if cur_batch else None)
                 if get_parallel().pp_async_batch_depth > 0:
                     self._pp_pd_send_deferred_output(prev_mb_id)
+                    if (
+                        get_parallel().pp_async_batch_depth > 1
+                        and self._pp_output_send_deferred()
+                    ):
+                        # The last stage sends the previous result early. Stage
+                        # zero receives it only at the result point, possibly
+                        # several iterations later. Waiting on the next turn
+                        # can block the receives needed to get stage zero there.
+                        # Keep the host buffers alive with this slot's sends.
+                        self.send_output_work = self._pp_pd_retain_control_work(
+                            self.send_output_work
+                        )
                 if get_parallel().pp_async_batch_depth == 0:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
