@@ -5021,6 +5021,7 @@ class Scheduler(
                 adder.rem_chunk_tokens or 0,
                 self.page_size,
                 processed_tokens=self.processed_tokens_counter,
+                admitted=partial(adder.joiners_admitted, resumed_req),
             )
             if adder.add_chunked_req(resumed_req) is None:
                 # Its last chunk is in this batch.

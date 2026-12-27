@@ -1163,6 +1163,46 @@ def test_a_chunk_is_not_cut_for_requests_that_cannot_join():
     assert limit_of(sharer, prompt, []) is None
 
 
+def limit_admitting(sharer, prompt, waiting, count):
+    """The limit where memory admits ``count`` of the requests to join."""
+    return sharer.limit_for_admitted(
+        chunked_req=prompt,
+        waiting_queue=waiting,
+        budget=8192,
+        page_size=256,
+        prefix_matched=True,
+        admitted=lambda reqs, chunk: min(count, len(reqs)),
+    )
+
+
+def test_a_chunk_is_not_cut_for_requests_that_memory_refuses(monkeypatch):
+    """What ran live with a full pool: the chunk cut to a granule and alone in
+    its step, pass after pass."""
+    prompt = turn("p", 0, 500_000)
+    waiting = [
+        turn("a", 100_000, 1000),
+        turn("far", 500_000, 3000),
+        turn("b", 60_000, 2000),
+    ]
+    sharer = cost_sharer()
+    for count, chunk, joined in (
+        (2, 5120, ["a", "b"]),
+        (1, 7168, ["a"]),
+        (0, None, []),
+    ):
+        limit = limit_admitting(sharer, prompt, waiting, count)
+        assert limit == chunk
+        joins = [r for r in waiting if sharer.can_join(req=r, rem_chunk_tokens=8192)]
+        assert [r.rid for r in joins] == joined
+        obj = shared_adder(monkeypatch, limit)
+        obj.add_chunked_req(prompt)
+        for req in joins:
+            obj.add_one_req(req, True, None)
+        assert obj.can_run_list == [prompt, *joins]
+        # Every step is a full one, whoever joins it.
+        assert 7168 < obj.step_tokens <= 8192 and step_ms(obj) <= 182
+
+
 def test_the_prompt_keeps_a_granule_of_every_step():
     """Short turns never stop the prompt: the least it keeps is the share
     the token sharer leaves it, in whole granules."""
