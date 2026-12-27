@@ -887,6 +887,122 @@ class TestARequestThatLeavesABranchBeforeItsEnd(unittest.TestCase):
         _check(self, store)
 
 
+class TestWhichWindowsGoFirst(unittest.TestCase):
+    """The windows inside a branch are not worth the same. A next turn often
+    shares all but the last page or two of a branch and resumes near its end;
+    the window of an earlier stretch only serves a prompt that leaves the
+    branch far from its end. When ids are needed the latter go first."""
+
+    WINDOW = 4
+
+    def _store(self, windows):
+        return StageLayoutStore(
+            page_size=PAGE,
+            pages=128,
+            window_pages=self.WINDOW,
+            windows=windows,
+            resume_stride_pages=8,
+        )
+
+    def _resumes_at(self, store, branch, shared):
+        """Pages a prompt that shares ``shared`` pages of ``branch`` resumes from."""
+        return store.explain("s", _tokens(*branch[:shared], 999))["resumable_pages"]
+
+    def test_windows_near_the_end_outlive_those_of_earlier_stretches(self):
+        # 14 ids a branch: a window after 8 and after 16 pages, one after 20,
+        # which shares two pages with the one at the end, after 22.
+        store = self._store(windows=7)
+        older, newer = list(range(100, 122)), list(range(200, 222))
+        for branch in (older, newer):
+            _land(
+                store, "s", _tokens(*branch), with_window=True, window_ends=[8, 16, 20]
+            )
+        self.assertEqual(store._windows.free(), 0)
+        for branch, gone, left in (
+            (older, 8, 16),
+            (older, 16, 0),
+            (newer, 8, 16),
+            (newer, 16, 0),
+        ):
+            self.assertEqual(self._resumes_at(store, branch, gone), gone)
+            first = 300 + 10 * store.stats["landed"]
+            _land(store, "s", _tokens(*range(first, first + 4)), with_window=True)
+            self.assertEqual(self._resumes_at(store, branch, gone), 0)
+            self.assertEqual(self._resumes_at(store, branch, 19), left)
+            for kept in (older, newer):
+                self.assertEqual(self._resumes_at(store, kept, 21), 20)
+        # Now those near the end, two ids each, and still no page.
+        _land(store, "s", _tokens(400, 401, 402, 403), with_window=True)
+        self.assertEqual(store.stats["superseded_windows"], 6)
+        self.assertEqual(store.stats["evicted_pages"], 0)
+        for branch in (older, newer):
+            self.assertEqual(self._resumes_at(store, branch, 21), 0)
+            self.assertEqual(self._resumes_at(store, branch, 22), 22)
+        _land(store, "s", _tokens(410, 411, 412, 413), with_window=True)
+        self.assertEqual(store.stats["evicted_windows"], 1)
+        _check(self, store)
+
+    def test_a_window_inside_a_push_takes_none_near_another_end(self):
+        store = self._store(windows=3)
+        older, newer = list(range(100, 110)), list(range(200, 214))
+        _land(store, "s", _tokens(*older), with_window=True, window_ends=[8])
+        landing = _land(
+            store, "s", _tokens(*newer), with_window=True, window_ends=[5, 12]
+        )
+        # Two ids were left beside its end: too few for the window after five
+        # pages, enough for the one near the end.
+        self.assertEqual([count for count, _ in landing.checkpoints], [12])
+        self.assertEqual(self._resumes_at(store, older, 9), 8)
+        self.assertEqual(store.stats["superseded_windows"], 0)
+        _check(self, store)
+
+    def test_a_window_near_the_end_takes_the_place_of_the_oldest_such(self):
+        store = self._store(windows=4)
+        branches = [list(range(first, first + 14)) for first in (100, 200, 300)]
+        for branch in branches:
+            landing = _land(
+                store, "s", _tokens(*branch), with_window=True, window_ends=[12]
+            )
+            self.assertEqual([count for count, _ in landing.checkpoints], [12])
+        self.assertEqual(
+            [self._resumes_at(store, branch, 13) for branch in branches], [0, 12, 12]
+        )
+        self.assertEqual(store.stats["evicted_pages"], 0)
+        _check(self, store)
+
+    def test_a_turn_that_came_back_shorter_keeps_its_window(self):
+        """A prompt a page shorter than the stored one is pushed: its end lies
+        inside the longer branch, and its next turn resumes there."""
+        store = self._store(windows=3)
+        branch = list(range(100, 114))
+        _land(store, "s", _tokens(*branch), with_window=True, window_ends=[6])
+        _land(store, "s", _tokens(*branch[:13]), with_window=True)
+        _land(store, "s", _tokens(200, 201, 202, 203), with_window=True)
+        self.assertEqual(store.stats["superseded_windows"], 1)
+        self.assertEqual(self._resumes_at(store, branch, 6), 0)
+        self.assertEqual(self._resumes_at(store, branch, 13), 13)
+        self.assertEqual(self._resumes_at(store, branch, 14), 14)
+        _check(self, store)
+
+    def test_the_end_moves_with_the_conversation(self):
+        """Near the end of the last turn, far from the end of the next."""
+        store = self._store(windows=4)
+        other = list(range(200, 214))
+        _land(store, "s", _tokens(*other), with_window=True, window_ends=[12])
+        branch = list(range(100, 130))
+        _land(store, "s", _tokens(*branch[:14]), with_window=True, window_ends=[12])
+        _land(store, "s", _tokens(*branch), with_window=True)
+        # Six ids and ten: all sixteen. The next four come from the turn
+        # before the last, not from the last pages of the other branch,
+        # though that one was used longer ago.
+        self.assertEqual(store._windows.free(), 0)
+        _land(store, "s", _tokens(300, 301, 302, 303), with_window=True)
+        self.assertEqual(self._resumes_at(store, other, 13), 12)
+        self.assertEqual(self._resumes_at(store, branch, 13), 0)
+        self.assertEqual(store.stats["evicted_pages"], 0)
+        _check(self, store)
+
+
 class TestRanksHoldTheSameIndex(unittest.TestCase):
     def test_same_calls_give_same_page_ids(self):
         """Every decode rank applies the agreed landings, aborts and offers in

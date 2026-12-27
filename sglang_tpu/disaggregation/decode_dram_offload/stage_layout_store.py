@@ -227,6 +227,11 @@ def unpack_tokens(data: bytes) -> array:
     return tokens
 
 
+# Which windows inside a branch are given back first when window ids are needed,
+# each kind on all branches before the next kind (StageLayoutStore._note_spares).
+_EARLIER_IN_STRETCH, _LAST_OF_STRETCH, _NEAR_THE_END = range(3)
+
+
 class StageLayoutStore:
     """The index of the branches a decode keeps in stage-layout pools."""
 
@@ -248,18 +253,18 @@ class StageLayoutStore:
         self.page_size = page_size
         self.window_pages = window_pages
         # Pages in which one window is enough to resume from: of the windows a
-        # path holds inside one such stretch, only the last is kept. 0 keeps
-        # every window. The prefill keeps its own windows by the same rule
-        # (SGLANG_HICACHE_SWA_RESUME_STRIDE).
+        # path holds inside one such stretch, the last is worth most. 0 gives
+        # none back but with its branch. The prefill keeps its own windows by
+        # the same rule (SGLANG_HICACHE_SWA_RESUME_STRIDE).
         self.resume_stride_pages = resume_stride_pages
         self._pages = _Ids(pages)
         self._windows = _Ids(windows * window_pages)
         # Windows that hold each window id in use: more than one where
         # windows of a path overlap.
         self._window_refs: Dict[int, int] = {}
-        # Pages whose window a commit found superseded (_note_superseded):
-        # what _reclaim_spares looks at.
-        self._spares: set = set()
+        # Pages with a window that can be given back, and which kind it is
+        # (_note_spares): what _reclaim_spares looks at.
+        self._spares: Dict[_Page, int] = {}
         self._roots: Dict[bytes, Dict[bytes, _Page]] = {}
         # Pages without children: where eviction starts.
         self._leaves: set = set()
@@ -278,7 +283,7 @@ class StageLayoutStore:
                 "evicted_pages",
                 "evicted_windows",
                 # Windows given back, when ids were needed, because a later
-                # one on the same path ends in the same resume stride.
+                # one ends on the same path.
                 "superseded_windows",
                 # Requests that resumed at such a window while it was kept.
                 "resumed_at_spare",
@@ -343,8 +348,9 @@ class StageLayoutStore:
 
         ``window_ends``: page counts inside the branch at which the push also
         brings a window. Each is reserved while the page has none and window
-        ids are free, or a superseded window can be given back for them;
-        nothing is evicted for them."""
+        ids are free, or a spare window can be given back for them; nothing
+        is evicted for them, and only one near the end of this branch takes
+        the place of one near the end of another."""
         if with_window and not self.window_pages:
             raise ValueError("this store holds no sliding windows")
         digests = self._digests_of(scope, tokens)
@@ -435,7 +441,15 @@ class StageLayoutStore:
             fresh = self.window_pages - len(shared)
             # Not from this path, which the landing pins: the push may bring
             # those again further on.
-            self._reclaim_spares(fresh, pinned_too=False)
+            self._reclaim_spares(
+                fresh,
+                pinned_too=False,
+                up_to=(
+                    _NEAR_THE_END
+                    if len(nodes) - count < self.window_pages
+                    else _LAST_OF_STRETCH
+                ),
+            )
             if self._windows.free() < fresh:
                 self._release(shared.values())
                 continue
@@ -567,7 +581,7 @@ class StageLayoutStore:
             node.window, node.window_landing = ids, False
         self._unpin(landing.end)
         self._touch(landing.end)
-        self._note_superseded(landing.end)
+        self._note_spares(landing.end)
         self.stats["landed"] += 1
         self.stats["landed_pages"] += len(landing.new_pages)
         self.stats["reused_pages"] += landing.first_new_page
@@ -715,66 +729,79 @@ class StageLayoutStore:
             node.stamp = -self._clock
             node = node.parent
 
-    def _note_superseded(self, end: _Page) -> None:
-        """Note the windows on the path to ``end`` that a later window in the
-        same resume stride supersedes. A request that follows the path
-        resumes at its end; one that leaves it earlier resumes at the last
-        window above where it leaves. Every turn of a conversation is pushed
-        with the window at its end, a few pages below the one before: kept
-        for good, those windows filled the pool with a fraction of its pages
-        used (seen live), and given back at once, a request that left a
-        branch a page or two before its end found no window on all of it and
-        computed the whole prompt again (seen live: 23 requests, 3.7M
-        tokens). So they stay while window ids are idle and go first, before
-        any page, when ids are needed (_reclaim_spares). A window stays where
+    def _note_spares(self, end: _Page) -> None:
+        """Note the windows on the path to ``end`` that a later window of the
+        path can stand in for, by what giving them back would cost. A request
+        that follows the path resumes at its end; one that leaves it earlier
+        resumes at the last window above where it leaves, and computes the
+        rest again.
+
+        First the windows with a later one in the same resume stride: where
+        the turns of a conversation ended. Kept for good, those filled the
+        pool with a fraction of its pages used (seen live). Then the last one
+        of each stride. Last the ones that end inside the window at the end of
+        the branch: the next turn often shares the prompt up to a page or two
+        before its end, and with the window at the end alone it computed the
+        whole prompt again (seen live: 23 requests, 3.7M tokens). They also
+        take the fewest ids, since they share pages with that window.
+
+        All of them stay while window ids are idle and go first, before any
+        page, when ids are needed (_reclaim_spares). A window stays where
         paths part."""
         stride = self.resume_stride_pages
         if not stride or not self.window_pages:
             return
         if end.window is not None and self._superseded(end):
             # The branch ends inside a longer one.
-            self._spares.add(end)
+            self._spares[end] = _NEAR_THE_END
         later = None
         node = end
         while node is not None:
             if node.window is not None:
                 index = (node.depth - 1) // stride
-                if later == index and len(node.children) == 1:
-                    self._spares.add(node)
-                else:
-                    later = index
+                if node is not end and len(node.children) == 1:
+                    if end.depth - node.depth < self.window_pages:
+                        self._spares[node] = _NEAR_THE_END
+                    elif index == later:
+                        self._spares[node] = _EARLIER_IN_STRETCH
+                    else:
+                        self._spares[node] = _LAST_OF_STRETCH
+                later = index
             node = node.parent
 
     def _superseded(self, node: _Page) -> bool:
-        """Whether a window ends further down the path of ``node``, in the
-        same resume stride and with no other path parting on the way."""
-        stride = self.resume_stride_pages
-        index = (node.depth - 1) // stride
+        """Whether a window ends further down the path of ``node`` with no
+        other path parting on the way."""
         while len(node.children) == 1:
             (node,) = node.children.values()
-            if (node.depth - 1) // stride != index:
-                return False
             if node.window is not None:
                 return True
         return False
 
-    def _reclaim_spares(self, window_ids: int, *, pinned_too: bool = True) -> None:
-        """Give back superseded windows until ``window_ids`` ids are free or
-        none is left: of the branch used longest ago first and, of one
-        branch, the one furthest from its end first. Their pages stay. A
-        window an offer holds stays too, and so does one that is no longer
-        superseded, because the window below it went. A pin keeps a path's
-        pages, not these windows; without ``pinned_too`` it keeps them too."""
+    def _reclaim_spares(
+        self, window_ids: int, *, pinned_too: bool = True, up_to: int = _NEAR_THE_END
+    ) -> None:
+        """Give back spare windows until ``window_ids`` ids are free or none
+        is left: by kind, no later kind than ``up_to``; of one kind, those of
+        the branch used longest ago first and, of one branch, the one
+        furthest from its end first. Their pages stay. A window an offer
+        holds stays too, and so does one that is the last of its path again,
+        because the window below it went. A pin keeps a path's pages, not
+        these windows; without ``pinned_too`` it keeps them too."""
         while self._windows.free() < window_ids:
             spares = [
                 node
-                for node in self._spares
-                if not node.window_pins and (pinned_too or not node.pins)
+                for node, kind in self._spares.items()
+                if kind <= up_to
+                and not node.window_pins
+                and (pinned_too or not node.pins)
             ]
             if not spares:
                 return
-            node = min(spares, key=lambda n: (n.stamp, n.depth, n.digest))
-            self._spares.discard(node)
+            node = min(
+                spares, key=lambda n: (self._spares[n], n.stamp, n.depth, n.digest)
+            )
+            del self._spares[node]
             if node.window is None or not self._superseded(node):
                 continue
             self._release(node.window)
@@ -788,7 +815,7 @@ class StageLayoutStore:
         if node.parent is not None and not node.parent.children:
             self._leaves.add(node.parent)
         self._pages.give([node.page_id])
-        self._spares.discard(node)
+        self._spares.pop(node, None)
         if node.window is not None:
             self._release(node.window)
             node.window = None
@@ -801,8 +828,8 @@ class StageLayoutStore:
 
     def _make_room(self, pages: int, window_ids: int) -> bool:
         """Evict least recently used unpinned leaves until ``pages`` pages
-        are free, then free ``window_ids`` window ids: superseded windows
-        first, whose pages stay, then leaves that hold a window."""
+        are free, then free ``window_ids`` window ids: spare windows first,
+        whose pages stay, then leaves that hold a window."""
         if pages > self._pages.count or window_ids > self._windows.count:
             return False
         while self._pages.free() < pages:
