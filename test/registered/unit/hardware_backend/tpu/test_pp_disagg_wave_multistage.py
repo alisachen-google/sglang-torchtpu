@@ -48,6 +48,7 @@ class Fabric:
         self.waiting = {}
         self.control_sends = [0] * size
         self.control_waits = [0] * size
+        self.output_waits = [0] * size
         self.max_pending_controls = [0] * size
 
     def describe(self):
@@ -84,6 +85,9 @@ class Fabric:
             if is_control:
                 with self.lock:
                     self.control_waits[rank] += 1
+            else:
+                with self.lock:
+                    self.output_waits[rank] += 1
 
         return [SimpleNamespace(work=SimpleNamespace(wait=wait))]
 
@@ -450,12 +454,52 @@ class TestMultiStageDisaggregatedWave(unittest.TestCase):
 class TestMultiStageBufferedHandoff(unittest.TestCase):
     STEPS = 30
 
+    def test_depth_five_with_backpressure_at_each_handoff(self):
+        """A send may need its peer to post the matching receive before
+        the next iteration can get through a device fence. Make each stage
+        wait for that post, without making any receiver wait for its input.
+        """
+        fabric = Fabric(8)
+        schedule = [ForwardMode.EXTEND] * self.STEPS
+        received = [0] * fabric.size
+
+        class BoundedHandoff(BufferedHandoff):
+            def receive_batch(self, batch):
+                received[self.rank] = self.forwards
+                return super().receive_batch(batch)
+
+            def end_iteration(self, tensors):
+                if self.rank + 1 < fabric.size and self.forwards:
+                    fabric.wait_for(
+                        lambda: received[self.rank + 1] >= self.forwards,
+                        self.rank,
+                        f"receive post for {self.forwards}",
+                    )
+
+        stages = [
+            stage(
+                fabric,
+                rank,
+                DisaggregationMode.PREFILL,
+                schedule,
+                handoff=BoundedHandoff(rank),
+                depth=5,
+            )
+            for rank in range(fabric.size)
+        ]
+        threads = run_loops(fabric, [scheduler for scheduler, _ in stages])
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(fabric.errors, [])
+        self.assertEqual(fabric.done, set(range(fabric.size)))
+        self.assertEqual(received, [self.STEPS] * fabric.size)
+        self.assertEqual(fabric.output_waits[-1], self.STEPS)
+
     def test_a_deeper_loop_puts_more_forwards_in_the_pipeline(self):
         """The last stage launches a forward only once the first stage is as far
         ahead as its loop allows: seven forwards are then launched on the first
         stage and not on the last, and one more for each step of depth."""
         size = 8
-        for depth, ahead in ((1, 7), (2, 8), (3, 9)):
+        for depth, ahead in ((1, 7), (2, 8), (3, 9), (5, 11)):
             with self.subTest(depth=depth):
                 fabric = Fabric(size)
                 schedule = [ForwardMode.EXTEND] * self.STEPS
