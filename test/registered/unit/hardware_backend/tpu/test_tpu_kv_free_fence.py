@@ -1256,12 +1256,14 @@ class TestPPFenceGate(CustomTestCase):
 
 class TestTpuImportOrder(CustomTestCase):
     def test_swa_allocator_imports_first_on_tpu(self):
-        # On TPU the SWA allocator imports the TPU allocator, which imports the
-        # fence; the fence must not import the unified cache components then.
+        # The SWA allocator resolves the platform's paged allocator lazily.
+        # Exercise the real TPU resolver with SWA imported first, in a fresh
+        # process where no other test has already loaded the fence.
         script = textwrap.dedent("""
-            import sglang.srt.utils
-            sglang.srt.utils.is_tpu = lambda: True
             import sglang.srt.mem_cache.allocator.swa
+            from sglang_tpu.tpu_platform import TpuSRTPlatform
+            cls = TpuSRTPlatform().get_paged_allocator_cls()
+            assert cls.__module__ == "sglang_tpu.allocator_tpu"
             import sys
             assert "sglang_tpu.kv_free_fence" in sys.modules
             """)
@@ -1270,7 +1272,7 @@ class TestTpuImportOrder(CustomTestCase):
             capture_output=True,
             text=True,
             timeout=300,
-            cwd=Path(sglang.__file__).parents[1],
+            cwd=Path(sglang.__file__).parents[2],
         )
         self.assertEqual(completed.returncode, 0, completed.stderr[-2000:])
 
