@@ -3,7 +3,7 @@ from __future__ import annotations
 import dataclasses
 import enum
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
 import numpy as np
 import numpy.typing as npt
@@ -187,8 +187,19 @@ class BaseKVManager(ABC):
             f"{type(self).__name__} does not support PD role switch teardown"
         )
 
-    def on_forward_launched(self, scheduler, mb_id: int, batch, result) -> None:
-        """PP prefill: this stage launched ``batch`` in microbatch slot ``mb_id``."""
+    def on_forward_launched(self, scheduler, mb_id: int, batch, result) -> Sequence:
+        """PP prefill: this stage launched ``batch`` in microbatch slot ``mb_id``.
+
+        Returns the requests, alike on every stage and rank, whose transfer may
+        end before their result point; until then the loop asks
+        ``concluded_before_result`` about them."""
+        return ()
+
+    def concluded_before_result(self, scheduler, reqs: List) -> List[bool]:
+        """PP prefill: for each request ``on_forward_launched`` returned, whether
+        this rank's transfer of it has succeeded and its result point, still
+        ahead, has nothing left to send or check."""
+        return [False] * len(reqs)
 
     def on_outputs_copied(self, mb_id: int, next_token_ids) -> None:
         """PP prefill, last stage: the deferred output send copied slot

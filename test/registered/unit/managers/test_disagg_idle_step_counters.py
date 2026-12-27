@@ -626,7 +626,8 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         scheduler.process_input_requests = Mock()
         scheduler.transfer_backend = TransferBackend.FAKE
         scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(
-            move_bootstrapped=Mock(return_value=[]), kv_manager=Mock()
+            move_bootstrapped=Mock(return_value=[]),
+            kv_manager=Mock(on_forward_launched=Mock(return_value=())),
         )
         scheduler.disagg_decode_prealloc_queue = SimpleNamespace(
             prefetch_prefill_dp_rank_queries=Mock(), queue=[]
