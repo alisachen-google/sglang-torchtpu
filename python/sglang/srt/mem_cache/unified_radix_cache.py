@@ -1714,6 +1714,10 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.request_mamba_only and req.kv.holds_mamba:
             self.token_to_kv_pool_allocator.state.release(self.req_to_token_pool, req)
 
+    def window_resume_stride(self) -> int:
+        # The Python TreeCore's rule; a native core keeps no resume points.
+        return getattr(self.tree_core, "swa_resume_stride", 0)
+
     def defer_chunk_checkpoint(self, req: Req) -> bool:
         # A chunk insert hands the tree the SWA window below the chunk end, which
         # the request can no longer free (about half a long prompt at 4096-token

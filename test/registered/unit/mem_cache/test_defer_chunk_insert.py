@@ -30,9 +30,13 @@ register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 class _Tree:
-    def __init__(self, defers=True):
+    def __init__(self, defers=True, resume_stride=0):
         self.defers = defers
+        self.resume_stride = resume_stride
         self.calls = []
+
+    def window_resume_stride(self):
+        return self.resume_stride
 
     def defer_chunk_checkpoint(self, req):
         self.calls.append(("defer", req.extend_end))
@@ -42,7 +46,7 @@ class _Tree:
         self.calls.append(("checkpoint", up_to))
 
 
-def _run(stride, mid_prefill, start=4096, end=8192, tree=None):
+def _run(stride, mid_prefill, start=4096, end=8192, tree=None, resume_stride=0):
     req = SimpleNamespace(
         rid="r",
         finished=lambda: False,
@@ -52,7 +56,9 @@ def _run(stride, mid_prefill, start=4096, end=8192, tree=None):
     )
     tree = tree or _Tree()
     with envs.SGLANG_OPT_UNIFIED_CACHE_CHUNK_INSERT_STRIDE.override(stride):
-        checkpoint_kv_cache(req, tree, mid_prefill=mid_prefill)
+        checkpoint_kv_cache(
+            req, tree, mid_prefill=mid_prefill, resume_stride=resume_stride
+        )
     return tree.calls
 
 
@@ -73,12 +79,38 @@ class TestDeferChunkInsert(unittest.TestCase):
         self.assertEqual(_run(16384, True, 30720, 34816), [("checkpoint", 34816)])
         self.assertEqual(_run(16384, True, 16384, 20480), [("defer", 20480)])
 
+    def test_resume_stride_bounds_a_wider_insert_stride(self):
+        # 16K resume stride, 4K chunks, as above: the 128K insert stride alone
+        # would defer all three.
+        for start, end, want in (
+            (12288, 16384, "checkpoint"),
+            (30720, 34816, "checkpoint"),
+            (16384, 20480, "defer"),
+        ):
+            self.assertEqual(
+                _run(131072, True, start, end, resume_stride=16384), [(want, end)]
+            )
+            self.assertEqual(_run(131072, True, start, end), [("defer", end)])
+
+    def test_resume_stride_never_defers_more(self):
+        # Every chunk published, or a finer insert stride: both stay.
+        self.assertEqual(_run(0, True, resume_stride=16384), [("checkpoint", 8192)])
+        self.assertEqual(_run(8192, True, resume_stride=16384), [("checkpoint", 8192)])
+
     def test_cache_that_declines_still_inserts(self):
         calls = _run(16384, mid_prefill=True, tree=_Tree(defers=False))
         self.assertEqual(calls, [("defer", 8192), ("checkpoint", 8192)])
 
 
-def _run_disagg(stride, start, end, prompt_len, free_slots=True, keep_windows=False):
+def _run_disagg(
+    stride,
+    start,
+    end,
+    prompt_len,
+    free_slots=True,
+    keep_windows=False,
+    resume_stride=0,
+):
     req = SimpleNamespace(
         rid="r",
         finished=lambda: False,
@@ -89,7 +121,7 @@ def _run_disagg(stride, start, end, prompt_len, free_slots=True, keep_windows=Fa
         prefix_len=start,
         extend_end=end,
     )
-    scheduler = SimpleNamespace(tree_cache=_Tree())
+    scheduler = SimpleNamespace(tree_cache=_Tree(resume_stride=resume_stride))
     with (
         envs.SGLANG_OPT_UNIFIED_CACHE_CHUNK_INSERT_STRIDE.override(stride),
         envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(free_slots),
@@ -108,6 +140,17 @@ class TestDisaggPrefillChunkInsert(unittest.TestCase):
         calls, prefix_len = _run_disagg(16384, 4096, 8192, prompt_len=20000)
         self.assertEqual(calls, [("defer", 8192)])
         self.assertEqual(prefix_len, 8192)
+
+    def test_every_resume_stretch_of_the_cache_gets_a_chunk(self):
+        # 40K prompt in 4K chunks, 128K insert stride: the chunks that reach 16K
+        # and 32K are published for a cache that keeps a window every 16K tokens.
+        published = [
+            end
+            for end in range(4096, 40000, 4096)
+            if _run_disagg(131072, end - 4096, end, 40000, resume_stride=16384)[0]
+            == [("checkpoint", end)]
+        ]
+        self.assertEqual(published, [16384, 32768])
 
     def test_last_chunk_inserts(self):
         # [16K, 20000) reaches no 16K multiple but ends the prompt.
@@ -318,6 +361,51 @@ class TestDisaggDeferredChunkSend(unittest.TestCase):
                     w.match(prompt + _tokens(6, PAGE)).device_prefix_len, len(prompt)
                 )
                 w.cache.sanity_check()
+
+
+class TestDisaggResumePoints(unittest.TestCase):
+    """A prompt that repeats a long one and changes part-way (the next of several
+    sub-agents that start from one context) resumes from the last window published
+    before the change."""
+
+    CHUNK = 8 * PAGE
+
+    def _reuse(self, resume_stride: int, common: int) -> int:
+        prompt = _tokens(5, 10 * self.CHUNK + 3 * PAGE)  # 1328 tokens, 128-token chunks
+        with (
+            envs.SGLANG_OPT_UNIFIED_CACHE_CHUNK_INSERT_STRIDE.override(1 << 20),
+            envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(True),
+            envs.SGLANG_OPT_SWA_KEEP_PREFILL_CHUNK_WINDOWS.override(False),
+            envs.SGLANG_HICACHE_SWA_HOST_KEEP_CHAINED.override(resume_stride > 0),
+            envs.SGLANG_HICACHE_SWA_RESUME_STRIDE.override(resume_stride),
+        ):
+            w = _DisaggPrefillWorld(full_tokens=8192, swa_tokens=4096)
+            self.assertEqual(w.cache.window_resume_stride(), resume_stride)
+            w.prefill(prompt, chunk=self.CHUNK)
+            # The next turn of the conversation itself resumes at the prompt's end.
+            self.assertEqual(
+                w.match(prompt + _tokens(6, PAGE)).device_prefix_len, len(prompt)
+            )
+            changed = w.match(prompt[:common] + _tokens(7, 5 * PAGE))
+            self.assertEqual(changed.swa_branching_seqlen, common // PAGE * PAGE)
+            w.cache.sanity_check()
+        return changed.device_prefix_len
+
+    def test_a_copy_that_changes_part_way_resumes_near_the_change(self):
+        stretch = 2 * self.CHUNK
+        for common, want in (
+            (stretch - 3 * PAGE, 0),  # changes before the first resume point
+            (stretch + PAGE, stretch),
+            (1000, 3 * stretch),
+            (1328 - 6 * PAGE, 4 * stretch),  # near the end, before its window
+        ):
+            with self.subTest(common=common):
+                self.assertEqual(self._reuse(stretch, common), want)
+
+    def test_without_resume_points_it_computes_everything_again(self):
+        for common in (1000, 1328 - 6 * PAGE):
+            with self.subTest(common=common):
+                self.assertEqual(self._reuse(0, common), 0)
 
 
 if __name__ == "__main__":

@@ -746,7 +746,18 @@ class SchedulerDisaggregationPrefillMixin:
             and envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
             and not envs.SGLANG_OPT_SWA_KEEP_PREFILL_CHUNK_WINDOWS.get()
         )
-        checkpoint_kv_cache(req, cache, mid_prefill=mid_prefill)
+        # The cache keeps a window to resume from in every stretch of its resume
+        # stride, but only among those published. A chunk-insert stride wider than
+        # that would leave a long prompt with the window at its end alone: a prompt
+        # that repeats it and changes before the end (the next of several sub-agents
+        # that start from one context) then finds the Full KV of the common part and
+        # has to compute it again.
+        checkpoint_kv_cache(
+            req,
+            cache,
+            mid_prefill=mid_prefill,
+            resume_stride=cache.window_resume_stride() if mid_prefill else 0,
+        )
 
     def release_prefill_sender(
         self: Scheduler, req: Req, *, abort_sender: bool
