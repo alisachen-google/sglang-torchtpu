@@ -229,7 +229,10 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.copy_stream = Mock(spec=["wait_stream"])
         self.schedule_stream = object()
         self._relay_forward_payload = Mock()
-        self.tree_cache = Mock(spec=["flush_pending_backups", "finish"])
+        self.tree_cache = Mock(
+            spec=["flush_pending_backups", "finish", "window_resume_stride"]
+        )
+        self.tree_cache.window_resume_stride.return_value = 0
         self.batch_result_processor = Mock(
             spec=[
                 "snapshot_auxiliary_output_starts",
@@ -1096,7 +1099,9 @@ class TestPrefillResultPolling(CustomTestCase):
                 ):
                     _run_loop(scheduler)
 
-                release.assert_called_once_with(prior, checkpoint=True)
+                release.assert_called_once_with(
+                    prior, checkpoint=True, preserve_write_horizon=True
+                )
                 self.assertEqual(released, [retired_at])
                 self.assertEqual(prior.metadata_buffer_index, -1)
                 self.assertEqual(second.reqs[0].metadata_buffer_index, 0)

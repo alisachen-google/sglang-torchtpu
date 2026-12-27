@@ -477,7 +477,9 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
 
         component.free_out_of_window_slots.assert_called_once()
         cache.insert.assert_not_called()
-        release_kv_cache.assert_called_once_with(req, cache, checkpoint=False)
+        release_kv_cache.assert_called_once_with(
+            req, cache, checkpoint=False, preserve_write_horizon=False
+        )
         cache.finish.assert_called_once_with(
             req.cache_request_handle, CacheRequestOutcome.ABORT
         )
@@ -560,7 +562,9 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
         req.disagg_kv_sender.abort.assert_called_once()
         self.assertFalse(req.pending_bootstrap)
         scheduler.tree_cache.finish.assert_called_once()
-        release.assert_called_once_with(req, scheduler.tree_cache, checkpoint=False)
+        release.assert_called_once_with(
+            req, scheduler.tree_cache, checkpoint=False, preserve_write_horizon=False
+        )
 
 
 class TestDecodePreallocQueuePriority(CustomTestCase):
@@ -2224,8 +2228,8 @@ class TestDecodePrebuilt(unittest.TestCase):
                     scheduler.waiting_queue,
                 )
                 scheduler.enable_priority_scheduling = False
-                scheduler.policy.calc_priority.side_effect = (
-                    lambda waiting_queue, _: list(reversed(list(waiting_queue)))
+                scheduler.policy.calc_priority.side_effect = lambda waiting_queue, _: (
+                    list(reversed(list(waiting_queue)))
                 )
                 new_batch = MagicMock()
                 new_batch.is_empty.return_value = False

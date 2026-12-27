@@ -589,6 +589,12 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         slot: ``release_kv_cache`` frees ``[cache_protected_len, up_to)`` and
         everything after, and unpins."""
 
+    def window_resume_stride(self) -> int:
+        """Tokens of a path in which this cache keeps one sliding window that a later
+        prompt can resume from, although no boundary needs it (0: it keeps none). It
+        can only keep a window some checkpoint published."""
+        return 0
+
     def defer_chunk_checkpoint(self, req: Req) -> bool:
         """Stand in for the ``checkpoint`` of a mid-prefill chunk at the end of
         ``req.get_fill_ids()``, keeping its rows request-owned; False means not

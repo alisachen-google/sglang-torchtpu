@@ -239,17 +239,24 @@ def match_kv_cache(
 
 
 def checkpoint_kv_cache(
-    req: Req, tree_cache: BasePrefixCache, *, mid_prefill: bool = False
+    req: Req,
+    tree_cache: BasePrefixCache,
+    *,
+    mid_prefill: bool = False,
+    resume_stride: int = 0,
 ) -> None:
     """Publish what the running request has computed so far, unless it is
     barred from the tree. ``mid_prefill`` marks a prefill chunk with more
-    chunks to come."""
+    chunks to come; ``resume_stride`` (0: no bound) is the longest stretch such
+    chunks may leave without a published one, whatever the chunk-insert stride."""
     # The tree reads req.finished() to tell a checkpoint from the final
     # insert; a finished request belongs in release_kv_cache.
     assert not req.finished(), f"checkpointing finished request {req.rid}"
     if not req.skip_radix_cache_insert:
         start, end = req.prefix_len, req.extend_end
         stride = envs.SGLANG_OPT_UNIFIED_CACHE_CHUNK_INSERT_STRIDE.get()
+        if resume_stride > 0:
+            stride = min(stride, resume_stride)
         if not (
             mid_prefill
             and stride > 0
