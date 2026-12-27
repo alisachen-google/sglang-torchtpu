@@ -37,6 +37,7 @@ from sglang_tpu.disaggregation.raiden.serde import (
     RoomFailed,
 )
 from sglang_tpu.disaggregation.raiden.state import DecodeState, PrefillState
+from sglang_tpu.disaggregation.receiver_poll import poll_receivers
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -439,6 +440,97 @@ def _receiver(mgr):
     recv._handshake_start = time.time()
     recv._handshake_timeout = 300
     return recv
+
+
+class TestPipelineReceiverPolling(unittest.TestCase):
+    def manager(self):
+        mgr = _decode_manager_stub(_pipeline=object(), _drain_engine=Mock())
+        mgr.request_status.update(
+            {ROOM + i: KVPoll.WaitingForInput for i in range(16)}
+        )
+        return mgr
+
+    def receivers(self, mgr, n=8):
+        receivers = [_receiver(mgr) for _ in range(n)]
+        for i, receiver in enumerate(receivers):
+            receiver.bootstrap_room = ROOM + i
+        return receivers
+
+    def test_one_scan_per_manager_but_poll_every_room(self):
+        from sglang.srt.disaggregation.utils import _poll_with_failure_injection
+        from sglang_tpu.hooks.raiden_receiver_poll import hook_specs
+
+        fn = hook_specs()[0][1]
+        managers = [self.manager(), self.manager()]
+        receivers = [r for m in managers for r in self.receivers(m)]
+        for manager in managers:
+            manager.maybe_start_pull = Mock(return_value=False)
+        for _ in range(2):
+            states = fn(_poll_with_failure_injection, receivers)
+            self.assertEqual(states, [int(KVPoll.WaitingForInput)] * 16)
+        for manager in managers:
+            self.assertEqual(manager._drain_engine.call_count, 2)
+            self.assertEqual(manager.maybe_start_pull.call_count, 16)
+        receivers[0].poll()
+        self.assertEqual(managers[0]._drain_engine.call_count, 3)
+
+    def test_failure_and_completion_in_first_drain_checked_before_pull(self):
+        mgr = self.manager()
+        a, b, c = self.receivers(mgr, 3)
+        mgr.maybe_start_pull = Mock(return_value=False)
+        mgr.is_recv_done = lambda room: room == b.bootstrap_room
+        mgr.request_status[c.bootstrap_room] = KVPoll.Failed
+        with patch.object(RaidenKVReceiver, "_send_abort_notification"):
+            states = poll_receivers(lambda: [a.poll(), b.poll(), c.poll()])
+        self.assertEqual(
+            states, [KVPoll.WaitingForInput, KVPoll.Success, KVPoll.Failed]
+        )
+        mgr.maybe_start_pull.assert_called_once_with(ROOM)
+        mgr._drain_engine.assert_called_once()
+
+    def test_expiring_and_repeated_rooms_refresh(self):
+        mgr = self.manager()
+        a, b = self.receivers(mgr, 2)
+        b.init_time = time.time() - mgr.waiting_timeout - 1
+        mgr.is_recv_done = lambda room: mgr._drain_engine.call_count == 3
+        states = poll_receivers(lambda: [a.poll(), a.poll(), b.poll()])
+        self.assertEqual(states[-1], KVPoll.Success)
+        self.assertEqual(mgr._drain_engine.call_count, 3)
+
+    def test_nested_and_other_threads_are_independent(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        mgr = self.manager()
+        a, b, c, d = self.receivers(mgr, 4)
+
+        def run():
+            a.poll()
+            poll_receivers(b.poll)
+            with ThreadPoolExecutor(1) as worker:
+                worker.submit(c.poll).result(timeout=5)
+            d.poll()
+
+        poll_receivers(run)
+        self.assertEqual(mgr._drain_engine.call_count, 3)
+        mgr._pipeline = None
+        poll_receivers(lambda: [a.poll(), b.poll()])
+        self.assertEqual(mgr._drain_engine.call_count, 5)
+
+    def test_exception_does_not_leak_a_pass(self):
+        mgr = self.manager()
+        a, b = self.receivers(mgr, 2)
+        mgr._drain_engine.side_effect = [RuntimeError("drain"), None, None]
+
+        def run():
+            with self.assertRaisesRegex(RuntimeError, "drain"):
+                a.poll()
+            b.poll()
+            raise ValueError("queue")
+
+        with self.assertRaisesRegex(ValueError, "queue"):
+            poll_receivers(run)
+        a.poll()
+        self.assertEqual(mgr._drain_engine.call_count, 3)
 
 
 class TestReceiverFailurePaths(unittest.TestCase):
