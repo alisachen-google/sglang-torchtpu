@@ -1,0 +1,5 @@
+{
+  "runtime_env": {
+    "SGLANG_RAIDEN_HOST_POOL_GB": "64"
+  }
+}

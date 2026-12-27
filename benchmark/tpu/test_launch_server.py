@@ -380,6 +380,50 @@ class TestRuntimeEnvironment(unittest.TestCase):
         with mock.patch.dict(os.environ, pp), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(agentic.main(["prefill", "24", "--dry-run"]), 0)
 
+    def test_pp8_decode_staging_budget(self):
+        import contextlib
+        import io
+        import json
+        import os
+        from pathlib import Path
+        from unittest import mock
+
+        from benchmark.tpu.recipe.configs.muse_spark import agentic
+        from sglang_tpu.disaggregation.raiden import host_pool
+
+        path = Path(agentic.__file__).with_name("pp8_staging_64gib.json")
+        settings = json.loads(path.read_text())["runtime_env"]
+
+        def render(extra):
+            env = {
+                "MUSE_PD_PREFILL_TP8": "1",
+                "MUSE_PD_PREFILL": "pp",
+                "MUSE_PD_PROFILE": "12:4:64",
+                "MUSE_PD_ENV_JSON": json.dumps(
+                    {"SGLANG_DECODE_MAX_TRANSFER_REQS": "0", **extra}
+                ),
+            }
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(out):
+                self.assertEqual(agentic.main(["decode", "80", "--dry-run"]), 0)
+            return json.loads(out.getvalue())
+
+        name = "SGLANG_RAIDEN_HOST_POOL_GB"
+        control = render({name: "96"})
+        candidate = render({name: "96", **settings})
+        self.assertEqual(control["runtime_env"].pop(name), "96")
+        self.assertEqual(candidate["runtime_env"].pop(name), "64")
+        self.assertEqual(control, candidate)
+
+        # TP8 on one host. Muse full and SWA page sizes on one rank.
+        full = 3072 * 2**20
+        side = 9 * 7 * 2**19
+        for gib, expected in ((96, 3), (64, 2)):
+            budget = gib * 2**30 // 8
+            twins = host_pool.slots_within_budget(budget, full + side, 32)
+            slots = host_pool.slots_within_budget(budget - twins * side, full, 32)
+            self.assertEqual((slots, twins), (expected, expected))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -59,3 +59,37 @@ python3 -m benchmark.tpu.recipe.configs.muse_spark.windowed_draft
 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     python3 -m benchmark.tpu.launch_server --config recipe/configs/muse_spark/agentx_c22.py
 ```
+
+### Measuring the decode staging budget behind a PP8 prefill
+
+For a TP8 decode on a single host, compare the existing 96 GiB host
+staging budget with 64 GiB. Merge the overlay into the decode environment
+before starting the process. Leave prefill, copy size, decode limits and
+the separate offload store unchanged.
+
+```bash
+export MUSE_PD_ENV_JSON="$(python3 - <<'PY'
+import json, os
+from pathlib import Path
+
+path = Path("benchmark/tpu/recipe/configs/muse_spark/pp8_staging_64gib.json")
+env = json.loads(os.environ.get("MUSE_PD_ENV_JSON") or "{}")
+env.update(json.loads(path.read_text())["runtime_env"])
+print(json.dumps(env))
+PY
+)"
+```
+
+Check the two `slot budget` messages per rank. At 3,072 full pages
+and nine SWA pages, each transfer reserves 3,103.5 MiB for the pair.
+An 8 GiB per-rank budget accommodates two pairs. A 12 GiB budget
+accommodates three. Other page layouts or ranks per host can change
+these counts. The budget bounds simultaneous transfers across rooms,
+while the 32 MiB copy setting bounds each piece.
+
+Fewer simultaneous transfers may reduce interference with active
+decode steps. They can also slow KV delivery and increase TTFT. Verify
+that both treatments receive multi-part transfers, complete all reads
+and recall long prefixes. Compare generated answers on identical fixed
+inputs before timing a replay. Report P90 and tokens per second per
+serving chip alongside TTFT, incoming pages and queue depth.
