@@ -318,6 +318,21 @@ class TestPush(unittest.TestCase):
             [e[3] for e in begun], list(range(1, workers.MAX_INFLIGHT + 1))
         )
 
+    def test_a_verdict_that_finds_every_slot_taken_begins_nothing(self):
+        """The coldest branches change while a verdict is on its way: two sets
+        that each fit are agreed on, and the first one takes every slot."""
+        ring = _Ring()
+        most = workers.MAX_INFLIGHT
+        for first in (0, most):
+            for ops in ring.ops:
+                ops.pick_result = [
+                    (f"k{n}", f"leaf{n}") for n in range(first, first + most)
+                ]
+            ring.step(1)
+        ring.step(6)
+        self.assertEqual(len(ring.same_on_every_stage(self, "begin")), most)
+        self.assertEqual([s.push.stats["stale"] for s in ring.stages], [0] * 4)
+
     def test_a_push_over_the_bound_begins_once_one_in_flight_settled(self):
         """Held back at the verdict, the branch is not given up: it was not
         stale, and its key is not spent."""
