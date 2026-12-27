@@ -933,6 +933,10 @@ class Envs:
     # Under overlap, publish decode KV destinations one iteration later instead of
     # reading them back inline; False restores the inline publish.
     SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH = EnvBool(True)
+    # Soft limit on input tokens for rows joining a disaggregated decode.
+    # Zero leaves admission governed by the existing row and pool limits.
+    SGLANG_DECODE_JOIN_PROMPT_TOKENS = EnvInt(0)
+    SGLANG_DECODE_JOIN_MIN_RUNNING = EnvInt(1)
 
     # ===================================================================
     # Distributed and model-parallel runtime

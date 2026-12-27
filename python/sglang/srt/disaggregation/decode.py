@@ -4935,6 +4935,20 @@ class SchedulerDisaggregationDecodeMixin:
 
         num_not_used_batch = batch_size - curr_batch_size
 
+        # Prompt lengths are stable across ranks even when the previous
+        # step's outputs are still in flight. Charge shared prefixes per
+        # stream: each query attends to its own context.
+        budget = envs.SGLANG_DECODE_JOIN_PROMPT_TOKENS.get()
+        if budget > 0 and num_not_used_batch > 0 and not health_check_only:
+            remaining = budget - sum(
+                len(r.origin_input_ids)
+                for r in running_batch.reqs
+                if not is_health_check_req(r)
+            )
+            floor = max(1, envs.SGLANG_DECODE_JOIN_MIN_RUNNING.get())
+        else:
+            remaining = None
+
         # pop req from waiting queue
         can_run_list: List[Req] = []
         has_traffic = not health_check_only and (
@@ -4966,6 +4980,19 @@ class SchedulerDisaggregationDecodeMixin:
                 or req.kv.restore_done_event is None
                 or id(req) in restores_ready
             ):
+                if remaining is not None and not is_health_check_req(req):
+                    tokens = len(req.origin_input_ids)
+                    # Always fill to the floor, even for a prompt larger
+                    # than the budget. Close this pass at the first ready
+                    # request that would exceed it. Keep walking for probe
+                    # retirement, without letting shorter users pass it.
+                    if (
+                        tokens > remaining
+                        and curr_batch_size + len(can_run_list) >= floor
+                    ):
+                        num_not_used_batch = len(can_run_list)
+                        continue
+                    remaining -= tokens
                 can_run_list.append(req)
                 if req.kv.restore_done_event is not None:
                     finish_restore_kv_cache(req, self.tree_cache)
