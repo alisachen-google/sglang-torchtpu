@@ -583,7 +583,6 @@ def _get_prefill_transferred_ids(upstream: Callable, scheduler: Any) -> Any:
     ]
     # Before the release consensus is taken or received: stage zero decides
     # from what the stages have published by then.
-    extension.recall.publish_settled_rooms(rooms)
     extension.ballot.cast(extension.workers.cast(rooms))
     # An empty consensus reaches the later stages as [], the empty message of
     # point_to_point_pyobj.
@@ -591,6 +590,10 @@ def _get_prefill_transferred_ids(upstream: Callable, scheduler: Any) -> Any:
     if extension.ballot.decides:
         consensus = {**consensus, **extension.ballot.decide()}
     extension.workers.apply(Verdict.of(consensus))
+    # This verdict can settle a recall. Publish its readiness before the next
+    # bootstrap poll, including on stages whose senders are never polled.
+    # The channel still checks the decode reservation and any pending read.
+    extension.recall.publish_settled_rooms(rooms)
     _log_stage_counters(extension)
     return consensus
 

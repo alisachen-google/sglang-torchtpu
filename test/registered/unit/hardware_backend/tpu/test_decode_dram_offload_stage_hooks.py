@@ -96,6 +96,38 @@ class TestReleaseConsensusStep(unittest.TestCase):
             out = hooks._get_prefill_transferred_ids(lambda _: received, scheduler)
         return out, extension.workers.apply.call_args.args[0]
 
+    def test_publish_newly_settled_recall_before_the_next_bootstrap_poll(self):
+        # Room 7 settles in this verdict, 8 still needs a read. A previously
+        # settled room (9) also needs the regular check for a late decode.
+        settled = {9}
+        published = []
+
+        def apply(verdict):
+            if "recall!7" in verdict.all_of:
+                settled.add(7)
+
+        def publish(rooms):
+            published.extend(room for room in rooms if room in settled)
+
+        extension = hooks.PipelinePrefillOffloadExtension(
+            workers=MagicMock(apply=apply, **{"counters.return_value": {}}),
+            push=SimpleNamespace(stats={}),
+            recall=SimpleNamespace(
+                stats={}, _byte_check=None, publish_settled_rooms=publish
+            ),
+            ballot=MagicMock(decides=False),
+        )
+        queue = [SimpleNamespace(bootstrap_room=r) for r in (7, 8, 9)]
+        scheduler = SimpleNamespace(
+            tree_cache=None,
+            disagg_prefill_bootstrap_queue=SimpleNamespace(queue=queue),
+        )
+        consensus = {MARK + "recall!7": False}
+        with patch.object(hooks, "_extension", return_value=extension):
+            out = hooks._get_prefill_transferred_ids(lambda _: consensus, scheduler)
+        self.assertEqual(out, consensus)
+        self.assertEqual(published, [7, 9])
+
     def test_a_later_stage_takes_an_empty_consensus(self):
         received = _received_empty()
         self.assertEqual(received, [])
