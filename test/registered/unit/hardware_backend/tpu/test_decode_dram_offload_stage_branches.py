@@ -492,10 +492,13 @@ class TestLanding(unittest.TestCase):
         self.assertFalse(any(channel.started for channel in decode.channels))
 
     def test_no_more_landings_at_once_than_the_bound(self):
-        decode = _Decode(ranks=2, stages=2, budget_pages=64)
-        for seq in range(branches.MAX_INFLIGHT + 2):
+        pushes = branches.MAX_INFLIGHT + 2
+        decode = _Decode(ranks=2, stages=2, budget_pages=2 * pushes)
+        for seq in range(pushes):
             decode.push(seq, _tokens(10 + seq))
-        decode.round()
+        # The ranks agree on some of the pushes in a round, one at least.
+        for _ in range(pushes):
+            decode.round()
         self.assertEqual(len(decode.receivers[0]._landings), branches.MAX_INFLIGHT)
         self.assertEqual(decode.acks()["stage0"], [False, False])
 

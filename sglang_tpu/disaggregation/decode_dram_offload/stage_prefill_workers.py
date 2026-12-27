@@ -26,15 +26,24 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable
+from typing import Any, Dict, Iterable, Optional
 
 from sglang_tpu.disaggregation.decode_dram_offload.stage_agreement import (
     Verdict,
     Votes,
 )
 
-# Arbitrary, as in prefill_dram_victim_pusher: pushes in flight at once.
-MAX_INFLIGHT = 4
+# Pushes in flight at once, on the stages and on the decode they go to. A push
+# waits a trip through the pipeline for its verdict and another to be settled,
+# whatever its size (seen with eight stages: 1.5 s and 2.2 s), so their number
+# is what limits how many branches leave in a second. Four, as in
+# prefill_dram_victim_pusher where no push waits for a pipeline, made that one
+# a second, while sessions that end together fill host RAM in seconds: of the
+# prompt tokens the prefill computed, 4.4% were evicted before their push, 1.2%
+# without a pipeline (seen). A replay of those arrivals with no bound had 27 to
+# 32 in flight at its peaks. What pushes cost is the host RAM they keep locked,
+# which has a bound of its own (``has_room``).
+MAX_INFLIGHT = 32
 # Proposals a stage keeps the leaf of; far more than stand at once.
 _REMEMBERED = 256
 # A verdict repeats in consecutive iterations while its votes stand. A
@@ -97,8 +106,9 @@ class _Applied:
 
 @dataclass
 class _Push:
-    # This stage could not register or send its share.
-    failed_here: bool
+    # Whether this stage's share was stored, None until that is known. False at
+    # once if the stage could not register or send it.
+    outcome: Optional[bool]
 
 
 class StagePushCore:
@@ -117,7 +127,8 @@ class StagePushCore:
         and send its share; False if the registration or the send failed.
     outcome(seq) -> Optional[bool]: None until this stage's registration is
         settled and the decode answered or the wait ran out; then whether
-        this stage's share was stored.
+        this stage's share was stored. Asked in every slot until it is known,
+        and not again.
     finish(seq, stored): unlock; ``stored`` is the same on every stage.
     """
 
@@ -148,10 +159,11 @@ class StagePushCore:
                     self._proposed.popitem(last=False)
                 votes.all_of.add(f"push?{key}")
         for seq, push in self._pushes.items():
-            outcome = False if push.failed_here else self._ops.outcome(seq)
-            if outcome is not None:
+            if push.outcome is None:
+                push.outcome = self._ops.outcome(seq)
+            if push.outcome is not None:
                 votes.all_of.add(f"push!{seq}")
-                if not outcome:
+                if not push.outcome:
                     votes.any_of.add(f"push-{seq}")
 
     def settle(self, verdict: Verdict) -> None:
@@ -192,7 +204,9 @@ class StagePushCore:
             seq = self._next_seq
             self._next_seq += 1
             self.stats["started"] += 1
-            self._pushes[seq] = _Push(failed_here=not self._ops.begin(leaf, seq))
+            self._pushes[seq] = _Push(
+                outcome=None if self._ops.begin(leaf, seq) else False
+            )
 
 
 @dataclass
