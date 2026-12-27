@@ -1434,7 +1434,7 @@ class TestAPushedBranchIsNotLost(CustomTestCase):
     def test_an_answered_push_ends_with_the_answer(self):
         """The decode reads only the pages it lacks. A registration it had no
         use for settles at the native deadline, minutes later: until then the
-        path stayed locked and the push took one of the four slots."""
+        path stayed locked and the push took a slot of another."""
         pair = _Pair(self)
         self._serve_and_push(pair)
         pair.decode_transfers("received")
@@ -1552,6 +1552,45 @@ class TestAPushedBranchIsNotLost(CustomTestCase):
         store.holds((None, None), branch)
         self.assertIsNotNone(store.reserve((None, None), branch[: 1562 * 256]))
         self.assertLess(time.perf_counter() - started, 0.09)
+
+
+class TestABurstLeavesTogether(CustomTestCase):
+    """Sessions that end together reach the cold end of host RAM together,
+    and a push takes two trips through the pipeline whatever its size. So the
+    branches of a burst are pushed at once and not one after the other, and
+    the decode takes every push the stages may have in flight."""
+
+    def test_as_many_as_may_be_in_flight_are_begun_and_all_of_them_land(self):
+        many = dram_offload_workers.MAX_INFLIGHT
+        # Room for all: pushes lock no more than half of the host pool, and
+        # the decode's store has 32 pages, one for each.
+        size = 2 * many
+        pair = _Pair(self, lambda: full_cache(kv_size=size, host_capacity=size))
+        for room in range(1, many + 1):
+            tokens = [1000 + room]
+            for stage in pair.stages:
+                insert_tokens(stage.cache, stage.allocator, tokens)
+            pair.request(room, tokens)
+            pair.decode_asks_for(room)
+        pair.ring_step(1, ready={f"rid-{room}" for room in range(1, many + 1)})
+        for stage in pair.stages:
+            stage.cache.evict(EvictParams(num_tokens=many))
+            stage.scheduler.waiting_queue.append("serving")
+        # Two rounds of proposals and the ring each waits for.
+        pair.ring_step(2 * (LAG + 2))
+        push = [stage.extension.workers.push for stage in pair.stages]
+        self.assertEqual([p.stats["started"] for p in push], [many, many])
+        for _ in range(many):
+            pair.decode_step()
+        landing = pair.decode.extension.landing
+        self.assertEqual(landing.stats["granted"], many)
+        self.assertEqual(landing.stats["declined"], 0)
+        pair.decode_transfers("received")
+        pair.stage_transfers("sent")
+        pair.decode_step()
+        pair.ring_step(LAG + 2)
+        self.assertEqual([p.stats["stored"] for p in push], [many, many])
+        self.assertEqual(pair.holds(), ([False, False], False))
 
 
 class TestDraftSidecarTravelsWithTheBranch(CustomTestCase):
@@ -1769,6 +1808,43 @@ class TestStagePushOps(_StagePushOpsFixture, CustomTestCase):
         self.ops.release_all()
         self.assertEqual(len(self.ops._pushed_len), 0)
 
+    def _push_in_flight(self):
+        _, candidate = self._coldest()
+        self.assertTrue(self.ops.begin(candidate, 1))
+        channel = self.ops._ctx.channel
+        channel.victim_reply.return_value = None
+        channel.poll_host_reads.return_value = None
+        channel.reset_mock()
+        return channel
+
+    def test_a_push_that_waits_for_its_answer_polls_no_transfer(self):
+        """One poll is a native call for every read that is open, and the
+        outcome of every push in flight is asked for in every slot."""
+        channel = self._push_in_flight()
+        for _ in range(3):
+            self.assertIsNone(self.ops.outcome(1))
+        channel.drain_host_reads.assert_not_called()
+
+    def test_reads_are_polled_before_an_answered_push_withdraws_them(self):
+        """What the decode has read is reported by then: withdrawn first, it
+        would be logged as read after its withdrawal."""
+        channel = self._push_in_flight()
+        channel.victim_reply.return_value = True
+        self.assertIs(self.ops.outcome(1), True)
+        calls = [name for name, _, _ in channel.mock_calls]
+        self.assertLess(
+            calls.index("drain_host_reads"), calls.index("withdraw_host_reads")
+        )
+
+    def test_a_push_without_an_answer_ends_once_its_reads_settled(self):
+        channel = self._push_in_flight()
+        self.ops._pushes[1].sent_at -= prefill_dram_victim_pusher._ACK_TIMEOUT_S + 1
+        # The decode may still read: the pages stay locked.
+        self.assertIsNone(self.ops.outcome(1))
+        channel.drain_host_reads.assert_called_once()
+        channel.poll_host_reads.return_value = False
+        self.assertIs(self.ops.outcome(1), False)
+
 
 class TestStageDoesNotPushWhatTheDecodeWillNotRead(
     _StagePushOpsFixture, CustomTestCase
@@ -1887,6 +1963,25 @@ class TestStagePushesAheadOfEviction(_StagePushOpsFixture, CustomTestCase):
         self.ops._max_pinned_tokens = 8
         self.ops.finish(1, True)
         self.assertEqual(self._leaves(self.ops.pick(4)), [b])
+
+    def test_all_pushes_together_stay_within_the_share(self):
+        """The host RAM they lock is what bounds the pushes of a burst; their
+        number leaves room for all of an ordinary one."""
+        c = list(range(300, 308))
+        insert_tokens(self.cache, self.allocator, c)
+        self.ops.note_decode_of(pushed_req(room=3, tokens=c), recalled=False)
+        self.cache.evict(EvictParams(num_tokens=8))
+        a, b, c = (root_node(self.cache, s[0]) for s in (self.a, self.b, c))
+        self.assertEqual(self.ops._max_pinned_tokens, 16)
+        picked = self.ops.pick(4)
+        self.assertEqual(self._leaves(picked), [a, b])
+        for seq, (_, candidate) in enumerate(picked, 1):
+            self.assertTrue(self.ops.has_room(candidate))
+            self.assertTrue(self.ops.begin(candidate, seq))
+        self.assertFalse(self.ops.has_room(type(picked[0][1])(c, 8)))
+        self.assertEqual(self.ops.pick(4), [])
+        self.ops.finish(1, True)
+        self.assertEqual(self._leaves(self.ops.pick(4)), [c])
 
     def test_with_the_page_check_on_one_push_runs_at_a_time(self):
         """The check digests every pushed page at the begin, on every stage
@@ -2510,7 +2605,11 @@ class TestStagePushesTheWindowsInsideTheLastWindow(CustomTestCase):
         """One stage's push ops and the leaf of a conversation whose turns
         ended after ``turns`` pages."""
         pair = _Pair(
-            self, lambda: hybrid_cache(window=self.WINDOW), page_size=self.PAGE
+            self,
+            lambda: hybrid_cache(
+                window=self.WINDOW, swa_capacity=(len(turns) + 1) * self.WINDOW
+            ),
+            page_size=self.PAGE,
         )
         stage = pair.stages[0]
         stage.cache.tree_core.swa_resume_stride = stride_pages * self.PAGE
@@ -2545,6 +2644,48 @@ class TestStagePushesTheWindowsInsideTheLastWindow(CustomTestCase):
         _, pages, last = ops._pages_of(leaf)
         laid_out = ops_module()._lay_out_windows(inside[1:] + [(len(pages), last)])
         self.assertEqual((len(laid_out), len(set(laid_out))), (7, 7))
+
+    def test_the_pages_of_a_window_that_is_not_sent_are_not_listed(self):
+        """Every slot asks this of every branch the stage proposes, and a
+        long branch can have a window at each of a hundred node ends."""
+        stage, leaf = self._conversation([5, 9, 12, 15, 20, 24, 29, 31, 32])
+        real, listed = ops_module().host_pages, []
+
+        def host_pages(*args, **kwargs):
+            pages = real(*args, **kwargs)
+            if pages is not None:
+                listed.append(pages)
+            return pages
+
+        with patch.object(ops_module(), "host_pages", host_pages):
+            inside = stage.extension.push._windows_inside(leaf)
+        # The last after 16 and after 32 pages; the end's own window begins
+        # after 28, so those after 29 and 31 come besides.
+        self.assertEqual([end for end, _ in inside], [15, 24, 29, 31])
+        self.assertEqual(len(listed), len(inside))
+
+    def test_without_the_last_window_of_a_stride_the_one_before_comes(self):
+        stage, leaf = self._conversation([5, 9, 12, 15, 20, 24, 29, 31, 32])
+        nodes = {
+            radix_host_ops.path_token_count(stage.cache, node) // self.PAGE: node
+            for node in radix_host_ops.path_nodes(stage.cache, leaf)
+        }
+        real = ops_module().host_pages
+
+        def without(cache, pool, node, **kwargs):
+            return None if node in lost else real(cache, pool, node, **kwargs)
+
+        for gone, left in (
+            ((15,), [12, 24, 29, 31]),
+            ((15, 12, 24), [9, 20, 29, 31]),
+            # A stride without a window sends none.
+            ((20, 24), [15, 29, 31]),
+            ((29,), [15, 24, 31]),
+        ):
+            lost = {nodes[pages] for pages in gone}
+            with patch.object(ops_module(), "host_pages", without):
+                inside = stage.extension.push._windows_inside(leaf)
+            self.assertEqual([end for end, _ in inside], left)
 
     def test_without_a_stride_they_come_too(self):
         stage, leaf = self._conversation([12, 28, 30], stride_pages=0)

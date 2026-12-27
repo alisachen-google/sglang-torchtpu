@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import collections
 import hashlib
+import itertools
 import logging
 import time
 import weakref
@@ -261,6 +262,27 @@ class _PushState(msgspec.Struct):
     staged: bool = False
     # A request returned to the branch while it was being pushed.
     returned: bool = False
+
+
+class _Beside:
+    """The branches a push would run beside: those in flight and, in a round
+    of proposals, the ones picked before it."""
+
+    def __init__(self, cache: Any) -> None:
+        self._cache = cache
+        self._nodes: set = set()
+        self.pinned_tokens = 0
+
+    def __bool__(self) -> bool:
+        return bool(self._nodes)
+
+    def add(self, leaf: Any, tokens: int) -> None:
+        self._nodes.update(path_nodes(self._cache, leaf))
+        self.pinned_tokens += tokens
+
+    def shared_with(self, leaf: Any) -> List[Any]:
+        """The nodes on the path of ``leaf`` that are on one of theirs."""
+        return [n for n in path_nodes(self._cache, leaf) if n in self._nodes]
 
 
 class StagePushOps:
@@ -598,8 +620,8 @@ class StagePushOps:
                 break
             tokens = self._own_tokens(node)
             if not held:
-                whole = self._held_whole(node)
-                if whole is not None and self._pushed_len.get(node) == whole:
+                pushed = self._pushed_len.get(node)
+                if pushed is not None and pushed == self._held_whole(node):
                     # Declined for good at this length: eviction takes it,
                     # and no push makes room of it.
                     continue
@@ -703,33 +725,47 @@ class StagePushOps:
         # last of the stretch), or the first branches would take every window
         # of the decode's store.
         stride = getattr(ctx.cache.tree_core, "swa_resume_stride", 0)
-        found, in_last_window, depth, last = [], [], 0, 0
         nodes = path_nodes(ctx.cache, leaf)
         total = sum(len(node.key) for node in nodes)
+        ends, depth = [], 0
         for node in reversed(nodes[1:]):
             depth += len(node.key)
-            if depth < ctx.window_tokens:
-                continue
-            near_end = total - depth < ctx.window_tokens
-            if not near_end and not stride and depth - last < _WINDOW_SPACING_TOKENS:
-                continue
-            pages = host_pages(
-                ctx.cache,
-                ctx.swa_host_pool,
-                node,
-                component=ComponentType.SWA,
-                tail_tokens=ctx.window_tokens,
-            )
-            if pages is None:
-                continue
-            if near_end:
-                in_last_window.append((depth // ctx.page_size, pages))
-                continue
-            if stride and found and (depth - 1) // stride == (last - 1) // stride:
-                found.pop()
-            found.append((depth // ctx.page_size, pages))
-            last = depth
-        return found + in_last_window
+            if depth >= ctx.window_tokens:
+                ends.append((depth, node))
+
+        def near_end(depth: int) -> bool:
+            return total - depth < ctx.window_tokens
+
+        def stretch(end: Tuple[int, Any]) -> Tuple[bool, int]:
+            """Equal for the ends of which one window at most is sent."""
+            depth, _ = end
+            alone = near_end(depth) or not stride
+            return alone, depth if alone else (depth - 1) // stride
+
+        found: List[Tuple[int, List[int]]] = []
+        last = 0
+        for _, group in itertools.groupby(ends, key=stretch):
+            # From the last: a slot asks this of every branch it proposes, and
+            # the pages of a window take longer to list than its node to find.
+            for depth, node in reversed(list(group)):
+                if (
+                    not stride
+                    and not near_end(depth)
+                    and depth - last < _WINDOW_SPACING_TOKENS
+                ):
+                    continue
+                pages = host_pages(
+                    ctx.cache,
+                    ctx.swa_host_pool,
+                    node,
+                    component=ComponentType.SWA,
+                    tail_tokens=ctx.window_tokens,
+                )
+                if pages is not None:
+                    found.append((depth // ctx.page_size, pages))
+                    last = depth
+                    break
+        return found
 
     def _in_use(self, node: Any) -> bool:
         """Whether a running request holds the leaf: a tree lock, taken and
@@ -841,6 +877,7 @@ class StagePushOps:
         # Coldest first, the order in which eviction takes them.
         cold.sort(key=lambda entry: entry[0].last_access_time)
         picked: List[Tuple[str, _Candidate]] = []
+        beside = self._in_flight()
         short_of_room = 0
         start = 0
         # Every slot walks this list: only the coldest few are looked at.
@@ -895,10 +932,11 @@ class StagePushOps:
             for key, candidate in sorted(group, key=lambda entry: entry[0]):
                 if len(picked) == limit:
                     break
-                if not self.has_room(candidate, [c for _, c in picked]):
+                if not self.has_room(candidate, beside):
                     short_of_room += 1
                     continue
                 picked.append((key, candidate))
+                beside.add(candidate.leaf, candidate.num_tokens)
             start = end
         if (
             self._stage_idle
@@ -1006,11 +1044,16 @@ class StagePushOps:
             lock(part)
         return locks
 
-    def has_room(
-        self, candidate: _Candidate, beside: Sequence[_Candidate] = ()
-    ) -> bool:
-        """Whether a push of the candidate can begin now beside the pushes in
-        flight (the same on every stage) and those of ``beside``.
+    def _in_flight(self) -> _Beside:
+        beside = _Beside(self._ctx.cache)
+        for push in self._pushes.values():
+            beside.add(push.leaf, push.tokens)
+        return beside
+
+    def has_room(self, candidate: _Candidate, beside: Optional[_Beside] = None) -> bool:
+        """Whether a push of the candidate can begin now beside those of
+        ``beside``; not given, the pushes in flight, which are the same on
+        every stage.
 
         Not while its path shares, with one of them, pages the decode does
         not hold yet: the decode declines a branch that meets a landing, and
@@ -1020,9 +1063,9 @@ class StagePushOps:
         together: host eviction skips a locked page, so with most of the
         pool locked it takes warmer sessions and a write-back that finds no
         room drops its subtree. One push may always run."""
-        others = [(push.leaf, push.tokens) for push in self._pushes.values()]
-        others += [(other.leaf, other.num_tokens) for other in beside]
-        if not others:
+        if beside is None:
+            beside = self._in_flight()
+        if not beside:
             return True
         if self._byte_check is not None:
             # The page check digests every pushed page when a push begins, in
@@ -1032,18 +1075,9 @@ class StagePushOps:
             # 20 s after the first stage's header, and the decode had dropped
             # them. With the check on, one push at a time.
             return False
-        pinned = sum(tokens for _, tokens in others)
-        if pinned + candidate.num_tokens > self._max_pinned_tokens:
+        if beside.pinned_tokens + candidate.num_tokens > self._max_pinned_tokens:
             return False
-        landing = {
-            node
-            for leaf, _ in others
-            for node in path_nodes(self._ctx.cache, leaf)
-            if not self._decode_holds(node)
-        }
-        return not any(
-            node in landing for node in path_nodes(self._ctx.cache, candidate.leaf)
-        )
+        return all(map(self._decode_holds, beside.shared_with(candidate.leaf)))
 
     def still_pushable(self, candidate: _Candidate) -> bool:
         why = self._why_not_pushable(candidate)
@@ -1216,8 +1250,13 @@ class StagePushOps:
     def outcome(self, seq: int) -> Optional[bool]:
         push = self._pushes[seq]
         channel = self._ctx.channel
-        channel.drain_host_reads()
         stored = channel.victim_reply(seq)
+        waited = time.monotonic() - push.sent_at
+        if stored is None and waited <= prefill_dram_victim_pusher._ACK_TIMEOUT_S:
+            # Most pushes in flight, in most slots.
+            return None
+        # A native poll for every read that is open, of any push: only now.
+        channel.drain_host_reads()
         if stored is not None:
             # The decode answers once its reads settled, or without starting
             # any. A registration still open now is one it had no use for (it
@@ -1227,8 +1266,6 @@ class StagePushOps:
                 push.why = "decode_declined"
             channel.withdraw_host_reads(push.read_ids)
             return bool(stored and push.registered)
-        if time.monotonic() - push.sent_at <= prefill_dram_victim_pusher._ACK_TIMEOUT_S:
-            return None
         push.why = "ack_timeout"
         # A silent decode may still read: the pages stay locked until the
         # registrations settle.

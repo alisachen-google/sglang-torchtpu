@@ -73,6 +73,8 @@ class _Ops:
         self.pick_result = None
         self.begin_ok = True
         self.outcomes = {}
+        # Every push whose outcome was asked for, once a time.
+        self.asked = []
         self.offers = {}
         # Room -> pages its request resumes from without a recall.
         self.coverage = {}
@@ -100,9 +102,10 @@ class _Ops:
         return self.begin_ok
 
     def outcome(self, key):
-        return (
-            self.outcomes if isinstance(key, int) and key < 1000 else self.read_outcomes
-        ).get(key)
+        if isinstance(key, int) and key < 1000:
+            self.asked.append(key)
+            return self.outcomes.get(key)
+        return self.read_outcomes.get(key)
 
     def finish(self, seq, stored):
         self._did("finish", seq, stored)
@@ -311,8 +314,9 @@ class TestPush(unittest.TestCase):
             self._propose(ring, key=f"k{n}", leaf=f"leaf{n}")
             ring.step(5)
         begun = ring.same_on_every_stage(self, "begin")
-        self.assertEqual(len(begun), workers.MAX_INFLIGHT)
-        self.assertEqual([e[3] for e in begun], [1, 2, 3, 4])
+        self.assertEqual(
+            [e[3] for e in begun], list(range(1, workers.MAX_INFLIGHT + 1))
+        )
 
     def test_a_push_over_the_bound_begins_once_one_in_flight_settled(self):
         """Held back at the verdict, the branch is not given up: it was not
@@ -321,13 +325,33 @@ class TestPush(unittest.TestCase):
         for n in range(workers.MAX_INFLIGHT + 1):
             self._propose(ring, key=f"k{n}", leaf=f"leaf{n}")
             ring.step(5)
-        self.assertEqual(len(ring.same_on_every_stage(self, "begin")), 4)
+        most = workers.MAX_INFLIGHT
+        self.assertEqual(len(ring.same_on_every_stage(self, "begin")), most)
         self.assertEqual([s.push.stats["stale"] for s in ring.stages], [0] * 4)
         for ops in ring.ops:
             ops.outcomes[1] = True
         ring.step(8)
         begun = ring.same_on_every_stage(self, "begin")
-        self.assertEqual(begun[-1][1:], ("begin", f"leaf{workers.MAX_INFLIGHT}", 5))
+        self.assertEqual(begun[-1][1:], ("begin", f"leaf{most}", most + 1))
+
+    def test_an_outcome_once_known_stands_and_is_not_asked_again(self):
+        """Asked in every slot for every push in flight, and an answer that
+        comes after a stage gave the push up must not turn its vote."""
+        ring = _Ring()
+        self._propose(ring)
+        ring.step(4)
+        self._started(ring)
+        ring.step(3)
+        self.assertGreaterEqual(ring.ops[2].asked.count(1), 3)
+        ring.ops[2].outcomes[1] = False
+        ring.step(1)
+        asked = len(ring.ops[2].asked)
+        for ops in ring.ops:
+            ops.outcomes[1] = True
+        ring.step(8)
+        self.assertEqual(len(ring.ops[2].asked), asked)
+        finished = ring.same_on_every_stage(self, "finish")
+        self.assertEqual([e[1:] for e in finished], [("finish", 1, False)])
 
     def test_a_push_without_room_begins_once_the_room_is_back(self):
         ring = _Ring()

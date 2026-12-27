@@ -39,11 +39,14 @@ from sglang_tpu.disaggregation.decode_dram_offload.stage_layout_store import (
     pack_tokens,
     size_store,
 )
+from sglang_tpu.disaggregation.decode_dram_offload.stage_prefill_workers import (
+    MAX_INFLIGHT,
+)
 
 logger = logging.getLogger(__name__)
 
 # Arbitrary, as in decode_dram_victim_receiver: decode iterations between
-# agreement rounds and landings at once.
+# agreement rounds.
 _CADENCE = 16
 # Arbitrary: how long a push may wait for the parts of every stage. The stages
 # apply a verdict one after the other along the ring, a forward apart, so
@@ -54,7 +57,6 @@ _CADENCE = 16
 # 20 s: dropped, the stages' registrations left unread to their deadline.
 # Below the prefill's wait for the answer (60 s), less the time to read.
 _MAX_WAIT_S = 45.0
-MAX_INFLIGHT = 4
 # Arbitrary: distinct layout mismatches a rank logs.
 _MAX_LOGGED_MISMATCHES = 16
 
