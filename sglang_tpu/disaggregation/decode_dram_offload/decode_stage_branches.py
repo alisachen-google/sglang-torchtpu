@@ -27,7 +27,7 @@ import hashlib
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from sglang_tpu.disaggregation.decode_dram_offload import offload_trace
 from sglang_tpu.disaggregation.decode_dram_offload.stage_layout_store import (
@@ -721,7 +721,9 @@ class DecodeStageBranchOfferer:
         self._released: set = set()
         self.stats = dict.fromkeys(("offers", "offered_pages"), 0)
 
-    def offer_stage_prefix(self, *, room: int, tokens: List[int], scope: Any) -> None:
+    def offer_stage_prefix(
+        self, *, room: int, tokens: Sequence[int], scope: Any
+    ) -> None:
         """Pin and offer what the index holds of a request's prompt, before
         its request for KV goes to the stages. The index is the same on every
         rank, so every rank offers the same page ids."""
@@ -756,7 +758,7 @@ class DecodeStageBranchOfferer:
         self._channel.offer_stage_prefix(room, match.pages, match.window)
 
     def _trace_offer(
-        self, room: int, tokens: List[int], pages: int, reason: str, **fields: Any
+        self, room: int, tokens: Sequence[int], pages: int, reason: str, **fields: Any
     ) -> None:
         """What the decode offered an arriving request, or why nothing."""
         self._receiver.tracer.emit(

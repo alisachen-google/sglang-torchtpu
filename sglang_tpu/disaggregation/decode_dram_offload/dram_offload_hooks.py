@@ -658,7 +658,10 @@ def _send_kv_metadata(
         limit = offer_limit(req=req, page_size=page_size)
         source.offer_stage_prefix(
             room=req.bootstrap_room,
-            tokens=list(req.origin_input_ids[:limit]),
+            # The packed array the request holds, not a list of it: the decode
+            # loop waits here at every arrival, and a list of 114K tokens takes
+            # three times as long to make and pack as the tokens take to hash.
+            tokens=req.origin_input_ids[:limit],
             scope=(req.extra_key, req.cache_salt),
         )
     elif kwargs["decode_prefix_len"] >= page_size:
