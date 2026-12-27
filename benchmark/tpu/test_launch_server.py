@@ -380,6 +380,44 @@ class TestRuntimeEnvironment(unittest.TestCase):
         with mock.patch.dict(os.environ, pp), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(agentic.main(["prefill", "24", "--dry-run"]), 0)
 
+    def test_agentx_decode_row_overlay_keeps_batch_and_transfer_settings(self):
+        import contextlib
+        import io
+        import json
+        import os
+        from pathlib import Path
+        from unittest import mock
+
+        from benchmark.tpu.recipe.configs.muse_spark import agentic
+
+        path = Path(agentic.__file__).with_name("pd_decode_rows_c10.json")
+        override = json.loads(path.read_text())["server_args"]
+
+        def render(program, args):
+            env = {
+                "MUSE_PD_PREFILL_TP8": "1",
+                "MUSE_PD_PREFILL": program,
+                "MUSE_PD_PROFILE": "10:4:64",
+                "MUSE_PD_ARGS_JSON": json.dumps(args),
+                "MUSE_PD_ENV_JSON": '{"SGLANG_DECODE_MAX_TRANSFER_REQS":"0"}',
+            }
+            output = io.StringIO()
+            with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(output):
+                self.assertEqual(agentic.main(["decode", "80", "--dry-run"]), 0)
+            return json.loads(output.getvalue())
+
+        for program in ("pp", "spep"):
+            with self.subTest(program=program):
+                args = {"hicache_size": 6 if program == "pp" else 84}
+                control = render(program, args)
+                candidate = render(program, {**args, **override})
+                server = candidate["server_args"]
+                extra = server.pop("disaggregation_decode_extra_slots")
+                self.assertEqual(server["max_running_requests"], 10)
+                self.assertEqual(server["max_running_requests"] + extra, 36)
+                self.assertEqual(server["tpu_compile_bs"], list(range(1, 11)))
+                self.assertEqual(candidate, control)
+
 
 if __name__ == "__main__":
     unittest.main()
