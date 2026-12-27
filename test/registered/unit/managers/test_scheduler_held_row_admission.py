@@ -89,6 +89,24 @@ class _SharingAdder(_Adder):
         return AddReqResult.CONTINUE
 
 
+class _MemoryAdder(_SharingAdder):
+    """Memory admits the first ``admits`` of the requests to join the chunk."""
+
+    admits, limits = 0, []
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.rem_chunk_tokens = 4096
+
+    def joiners_admitted(self, chunked_req, reqs, chunk):
+        return min(self.admits, len(reqs))
+
+    def add_chunked_req(self, req):
+        self.limits.append(self.chunked_req_limit)
+        self.rem_chunk_tokens -= self.chunked_req_limit or self.rem_chunk_tokens
+        return super().add_chunked_req(req)
+
+
 class _ParkingAdder(_Adder):
     """The chunked request finds no budget and stays out of the batch."""
 
@@ -242,6 +260,49 @@ class TestHeldRowAdmission(CustomTestCase):
                 )
         self.assertEqual(built.exception.args[0], [chunk, turn])
         self.assertEqual(list(s.waiting_queue), [cold])
+
+    def test_chunk_share_keeps_no_room_for_a_request_memory_refuses(self):
+        from sglang.srt.managers.schedule_policy import SchedulePolicy
+        from sglang.srt.mem_cache.radix_cache import RadixCache
+
+        for admits, limit in ((1, 4096 - 500), (0, None)):
+            running = [_Req(holds_row=True)]
+            chunk, turn = _Req(holds_row=True), _Req(holds_row=False)
+            chunk.full_untruncated_fill_ids, chunk.prefix_len = range(300000), 0
+            turn.origin_input_ids, turn.output_ids = [0] * 500, []
+            turn.num_matched_prefix_tokens, turn.cache_request_handle = 0, None
+            turn.rid = "turn"
+            adder = type("Adder", (_MemoryAdder,), dict(admits=admits, limits=[]))
+            s = self._scheduler(DisaggregationMode.NULL, running, chunk, [turn], adder)
+            s.policy = SchedulePolicy(
+                "fcfs",
+                RadixCache.create_simulated(),
+                False,
+                False,
+                False,
+                prefill_chunk_share_min_tokens=1024,
+            )
+            s.policy.calc_priority = lambda waiting, *args, **kwargs: list(waiting)
+            s.policy.waiting_queue_prefix_matched = lambda waiting: True
+
+            def capture(can_run_list, *args, **kwargs):
+                raise _BatchBuilt(list(can_run_list))
+
+            with (
+                self.subTest(admits=admits),
+                get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
+                patch.object(ScheduleBatch, "init_new", side_effect=capture),
+                patch("sglang.srt.managers.scheduler.set_time_batch"),
+            ):
+                with self.assertRaises(_BatchBuilt) as built:
+                    s._get_new_batch_prefill_raw(
+                        prefill_delayer_single_pass=None,
+                        running_batch=ScheduleBatch(reqs=running),
+                    )
+                self.assertEqual(adder.limits, [limit])
+                self.assertEqual(
+                    built.exception.args[0], [chunk, turn] if admits else [chunk]
+                )
 
     def test_parked_chunk_admits_no_waiting_request(self):
         running = [_Req(holds_row=True)]

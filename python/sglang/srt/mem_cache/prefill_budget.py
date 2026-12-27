@@ -19,6 +19,7 @@ Selection checks do not mutate cache state. Shared-pool load preparation
 realizes the selected reservation before a host transfer pins device rows.
 """
 
+import copy
 from contextlib import nullcontext
 from types import MappingProxyType
 from typing import Dict, Mapping, Optional, Sequence, Tuple
@@ -125,6 +126,10 @@ class PrefillBudget:
         self.total_offset = num_mixed_decode_tokens
         self.current_offset = num_mixed_decode_tokens
         self.swa_offset = 0
+
+    def scratch(self):
+        """A copy to try charges on: they leave this budget as it is."""
+        return copy.copy(self)
 
     def ceil_paged_tokens(self, tokens: int) -> int:
         return -(-tokens // self.page_size) * self.page_size
@@ -622,6 +627,13 @@ class ChainPrefillBudget(PrefillBudget):
         self._demands: Dict[tuple, KVDemand] = {}
         # The allocator's answers in this pass, by question and memory state.
         self._answers: Dict[tuple, bool] = {}
+
+    def scratch(self):
+        # The demands and answers are shared: their keys hold all they depend on.
+        budget = super().scratch()
+        budget.window_offsets = dict(self.window_offsets)
+        budget.window_current_offsets = dict(self.window_current_offsets)
+        return budget
 
     def _available_and_evictable(self):
         # Sub-pools share bytes, so no token count says whether a demand fits;

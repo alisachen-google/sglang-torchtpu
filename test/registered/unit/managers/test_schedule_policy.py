@@ -114,6 +114,42 @@ class TestPrefillChunkShare(CustomTestCase):
         )
         self.assertTrue(policy.fits_shared_chunk(turn, 512))
 
+    def test_cut_only_for_the_requests_memory_admits(self):
+        policy = self.make_policy(2048)
+        waiting = [
+            self.make_req("a", 1000),
+            # Passed over, and memory is not asked: too long for the room, ...
+            self.make_req("long", 3000),
+            self.make_req("b", 500),
+            # ... or for what the others leave of it.
+            self.make_req("late", 1000),
+        ]
+        for admits, expected, questions in [
+            (2, 2560, [(["a", "b"], 2560)]),
+            # The first one refused ends the pass: no room is kept for it.
+            (1, 3072, [(["a", "b"], 2560), (["a"], 3072)]),
+            (0, None, [(["a", "b"], 2560)]),
+        ]:
+            asked = []
+
+            def admitted(reqs, chunk):
+                asked.append(([r.rid for r in reqs], chunk))
+                return min(admits, len(reqs))
+
+            with self.subTest(admits=admits):
+                self.assertEqual(
+                    policy.continuing_chunk_limit(
+                        self.make_req("continuation", 300000),
+                        waiting,
+                        4096,
+                        256,
+                        processed_tokens=0,
+                        admitted=admitted,
+                    ),
+                    expected,
+                )
+                self.assertEqual(asked, questions)
+
     def test_off_by_default_and_rejected_where_it_does_not_apply(self):
         policy = self.make_policy(0)
         self.assertIsNone(

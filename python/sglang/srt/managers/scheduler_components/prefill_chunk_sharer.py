@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable, List, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional, Sequence
 
 from sglang.srt.mem_cache.common import match_kv_cache
 from sglang.srt.utils.common import ceil_div
@@ -58,6 +58,50 @@ class PrefillChunkSharer:
         if not reserved:
             return None
         return (budget - reserved) // page_size * page_size
+
+    def limit_for_admitted(
+        self,
+        *,
+        chunked_req: Req,
+        waiting_queue: List[Req],
+        budget: int,
+        page_size: int,
+        prefix_matched: bool,
+        admitted: Callable[[Sequence[Req], int], int],
+    ) -> Optional[int]:
+        """`chunk_limit`, cut only for requests that memory admits as well.
+
+        ``admitted(reqs, chunk)`` is how many of ``reqs`` it admits, tried in
+        order beside ``chunk`` tokens of the chunked prompt. The first one it
+        refuses ends the pass, so room left for it, and for those behind it, goes
+        unused while the prompt advances by the little it kept."""
+        while True:
+            limit = self.chunk_limit(
+                chunked_req=chunked_req,
+                waiting_queue=waiting_queue,
+                budget=budget,
+                page_size=page_size,
+                prefix_matched=prefix_matched,
+            )
+            if limit is None:
+                return None
+            joiners = self._joiners(waiting_queue, budget - limit, page_size)
+            count = admitted(joiners, limit)
+            if count == len(joiners):
+                return limit
+            # Matched by now, and fewer every time.
+            waiting_queue, prefix_matched = joiners[:count], True
+
+    def _joiners(self, waiting_queue: List[Req], room: int, page_size: int):
+        """The requests the pass tries beside the chunk, as admission walks the
+        queue: each takes its pages of ``room``, and one that `can_join` turns
+        down is passed over."""
+        joiners = []
+        for req in list(waiting_queue)[: self._scan_limit]:
+            if self.can_join(req=req, rem_chunk_tokens=room):
+                joiners.append(req)
+                room -= ceil_div(self._prefill_work(req), page_size) * page_size
+        return joiners
 
     def can_join(self, *, req: Req, rem_chunk_tokens: Optional[int]) -> bool:
         """Whether req may join a pass beside the continuing chunk: only when its

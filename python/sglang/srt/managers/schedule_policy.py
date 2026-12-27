@@ -55,6 +55,7 @@ from typing import (
     List,
     Mapping,
     Optional,
+    Sequence,
     Set,
     Union,
 )
@@ -781,15 +782,19 @@ class SchedulePolicy:
         page_size: int,
         *,
         processed_tokens: int,
+        admitted: Callable[[Sequence[Req], int], int] = lambda reqs, chunk: len(reqs),
     ) -> Optional[int]:
-        """Cap the continuing chunk to leave room for waiting requests, or None."""
+        """Cap the continuing chunk to leave room for waiting requests, or None.
+        ``admitted``: how many of the requests to join it memory admits
+        (`PrefillAdder.joiners_admitted`); by default all of them."""
         if self._chunk_sharer is not None:
-            return self._chunk_sharer.chunk_limit(
+            return self._chunk_sharer.limit_for_admitted(
                 chunked_req=chunked_req,
                 waiting_queue=waiting_queue,
                 budget=budget,
                 page_size=page_size,
                 prefix_matched=self.waiting_queue_prefix_matched(waiting_queue),
+                admitted=admitted,
             )
         return self.shortest_prefill_chunk_limit(
             chunked_req,
@@ -1348,33 +1353,19 @@ class PrefillAdder:
         compute_charge = (
             raw_extend_input_len if self.exact_chunk_fill else rounded_extend_input_len
         ) + replay_len
-        if is_cp_sharded_padded():
-            extend_input_len = get_cp_sharded_padded_allocation_tokens(
-                raw_extend_input_len, prefix_tokens=prefix_len
-            )
-        else:
-            extend_input_len = rounded_extend_input_len
-
-        self.memory_budget.reserve(
-            0 if reuses_kv else extend_input_len,
+        self._reserve_memory(
+            prefix_len,
+            raw_extend_input_len,
             max_new_tokens,
-            # reserve() already charges one page; add the remaining shard pages.
-            extra_tokens=(
-                request_slot_reserve
-                + self.per_req_token_overhead
-                - self.logical_page_size
-            ),
-            # Debit only working/tracking state that still awaits allocation.
+            reuses_kv=reuses_kv,
             state_slots=state_slots,
             request_rows=request_rows,
-            chunk_limit=self.rem_chunk_tokens,
+            request_slot_reserve=request_slot_reserve,
             is_chunked_continuation=is_chunked_continuation,
             unfinished_input_len=unfinished_input_len,
             deferred_max_new_tokens=deferred_max_new_tokens,
-            # Committed as admission priced it: at its chosen limit, with the
-            # prefix before the chunk cached (``prefix_len`` by default).
             admitted_chunk_limit=admitted_chunk_limit,
-            cached_tokens=prefix_len if cached_tokens is None else cached_tokens,
+            cached_tokens=cached_tokens,
         )
         self.rem_input_tokens -= compute_charge
 
@@ -1395,6 +1386,121 @@ class PrefillAdder:
         if retracted_stain:
             self.reprocessed_log_hit_tokens += prefix_len
             self.reprocessed_log_input_tokens += raw_extend_input_len
+
+    def _reserve_memory(
+        self,
+        prefix_len: int,
+        extend_input_len: int,
+        max_new_tokens: int,
+        *,
+        request_slot_reserve: int = 0,
+        cached_tokens: Optional[int] = None,
+        reuses_kv: bool = False,
+        **request,
+    ) -> None:
+        """Charge the KV budget alone for one admitted chunk or request."""
+        if is_cp_sharded_padded():
+            extend_input_len = get_cp_sharded_padded_allocation_tokens(
+                extend_input_len, prefix_tokens=prefix_len
+            )
+        else:
+            extend_input_len = self.ceil_paged_tokens(extend_input_len)
+        self.memory_budget.reserve(
+            0 if reuses_kv else extend_input_len,
+            max_new_tokens,
+            # reserve() already charges one page; add the remaining shard pages.
+            extra_tokens=(
+                request_slot_reserve
+                + self.per_req_token_overhead
+                - self.logical_page_size
+            ),
+            chunk_limit=self.rem_chunk_tokens,
+            # Committed as admission priced it: at its chosen limit, with the
+            # prefix before the chunk cached (``prefix_len`` by default).
+            cached_tokens=prefix_len if cached_tokens is None else cached_tokens,
+            # Its state slots are the working/tracking state that still awaits
+            # allocation.
+            **request,
+        )
+
+    @capacity_decision
+    def joiners_admitted(
+        self, chunked_req: Req, reqs: Sequence[Req], chunk: int
+    ) -> int:
+        """How many of ``reqs``, tried in order beside a next chunk of ``chunk``
+        tokens of ``chunked_req``, memory admits, up to the first it refuses.
+
+        Asked before the chunk is added, of requests matched in this pass. The
+        prompt and each request are charged as `add_chunked_req` and `add_one_req`
+        charge them, but on a copy of the budget: nothing is admitted or loaded."""
+        budget, locks = self.memory_budget, []
+        self.memory_budget = budget.scratch()
+        try:
+            self._reserve_continuation(chunked_req, chunk)
+            for count, req in enumerate(reqs):
+                # Held to the end: a joiner's prefix is not room for the next one.
+                locks.append(self.tree_cache.lock(req.last_node))
+                if not self._reserve_joiner(req):
+                    return count
+            return len(reqs)
+        finally:
+            for lock in reversed(locks):
+                self.tree_cache.unlock(lock)
+            self.memory_budget = budget
+
+    def _reserve_continuation(self, req: Req, chunk: int) -> None:
+        """Charge memory for a next chunk of ``req`` and, where the budget commits
+        whole requests, for the rest of the prompt."""
+        rest = len(req.full_untruncated_fill_ids) - req.prefix_len
+        new_len = min(rest, chunk)
+        max_new = min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
+        self._reserve_memory(
+            req.prefix_len if is_cp_sharded_padded() else 0,
+            new_len,
+            max_new if new_len == rest else 0,
+            state_slots=self._state_slots_for_req(req),
+            request_rows=self._request_rows_for_req(req),
+            request_slot_reserve=self._request_slot_reserve_for_req(
+                req, extend_input_len=new_len
+            ),
+            is_chunked_continuation=True,
+            unfinished_input_len=rest - new_len,
+            deferred_max_new_tokens=0 if new_len == rest else max_new,
+            admitted_chunk_limit=chunk,
+            cached_tokens=req.prefix_len,
+        )
+
+    def _reserve_joiner(self, req: Req) -> bool:
+        """Charge memory for the whole of ``req`` if it is admitted."""
+        req.refresh_fill_ids()
+        total_tokens, state_slots = self._prefill_charge(req)
+        if not self.memory_budget.state_slots_fit(state_slots):
+            return False
+        admission = self._select_prefill_admission(
+            req,
+            total_tokens=total_tokens,
+            state_slots=state_slots,
+            host_hit_length=req.host_hit_length,
+            window_host_hit_lengths=req.window_host_hit_lengths,
+            truncation_align_size=None,
+            has_chunked_req=True,
+        )
+        if isinstance(admission, AddReqResult):
+            return False
+        # The host hit is not loaded here, so its rows are charged with the extend.
+        extend_input_len = req.host_hit_length + admission.extend_len
+        self._reserve_memory(
+            req.prefix_len,
+            extend_input_len,
+            admission.max_new_tokens,
+            state_slots=state_slots,
+            request_rows=self._request_rows_for_req(req),
+            request_slot_reserve=self._request_slot_reserve_for_req(
+                req, extend_input_len=extend_input_len
+            ),
+            admitted_chunk_limit=admission.chunk_limit,
+        )
+        return True
 
     @staticmethod
     def _replay_len(req: Req, prefix_len: int) -> int:
