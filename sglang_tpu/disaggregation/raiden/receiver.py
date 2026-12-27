@@ -42,6 +42,7 @@ from sglang_tpu.disaggregation.raiden.serde import (
     RoomFailed,
     write_aux_blob,
 )
+from sglang_tpu.disaggregation.receiver_poll import drain_receiver
 
 if TYPE_CHECKING:
     from sglang_tpu.disaggregation.raiden.conn import RaidenKVManager
@@ -1771,7 +1772,7 @@ class RaidenKVReceiver(CommonKVReceiver):
         then hand its pages back while that transfer runs."""
         if self.conclude_state is not None:
             return self.conclude_state
-        self.kv_mgr._drain_engine()
+        drain_receiver(self)
         if self.kv_mgr.is_failed(self.bootstrap_room):
             return self._conclude_failed()
         status = self.kv_mgr.check_status(self.bootstrap_room)
