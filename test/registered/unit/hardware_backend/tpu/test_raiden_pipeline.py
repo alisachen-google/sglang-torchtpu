@@ -633,6 +633,36 @@ class TestLegacyPoolBudget(unittest.TestCase):
 
 
 class TestPipelineLifetimes(unittest.TestCase):
+    def test_completed_cut_does_not_block_or_rescan_at_close(self):
+        pipe = transfer()
+        request = receive()
+        pipe.receives[1] = request
+        part = dict(accepted=False, done=True, future=None, sources={0: {"cut": True}})
+        request.parts[0] = part
+        with (
+            patch.object(pipe, "_is_cut", wraps=pipe._is_cut) as classify,
+            patch.object(pipe, "_plan_closing", side_effect=StopIteration) as plan,
+        ):
+            with self.assertRaises(StopIteration):
+                pipe.maybe_start_pull(1)
+            plan.assert_called_once_with(1, request)
+            classify.assert_not_called()
+        self.assertTrue(part["accepted"])
+
+    def test_unfinished_cut_still_blocks_closing_with_partial_sources(self):
+        pipe = transfer()
+        request = receive()
+        pipe.receives[1] = request
+        request.ranks.add(1)
+        request.sources[1] = dict(request.sources[0], rank=1)
+        part = dict(accepted=False, done=False, future=None, sources={0: {"cut": True}})
+        request.parts[0] = part
+        with patch.object(pipe, "_plan_closing") as plan:
+            self.assertFalse(pipe.maybe_start_pull(1))
+            part["accepted"] = True
+            self.assertFalse(pipe.maybe_start_pull(1))
+            plan.assert_not_called()
+
     def test_invalid_native_uuid_is_rejected_before_registration(self):
         source = transfer(producer=True)
         destination = transfer()
