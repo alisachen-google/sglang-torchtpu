@@ -217,6 +217,7 @@ class SchedulerPPMixin:
                     mb_id + get_parallel().pp_size
                 ) % self.pp_loop_size
                 next_mb_id = (mb_id + 1) % self.pp_loop_size
+                prev_mb_id = (mb_id - 1) % self.pp_loop_size
                 self._pp_kv_fence_poll()
                 self._pp_mark_capacity_digest()
                 with torch.profiler.record_function("recv_requests"):
@@ -276,7 +277,7 @@ class SchedulerPPMixin:
                 if send_after_launch:
                     self._pp_send_proxy(result if cur_batch else None)
                 if exchange_outputs_before_forward:
-                    self._pp_send_deferred_output(next_first_rank_mb_id)
+                    self._pp_send_deferred_output(prev_mb_id)
                 if not exchange_outputs_before_forward:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
@@ -461,6 +462,7 @@ class SchedulerPPMixin:
                     mb_id + get_parallel().pp_size
                 ) % self.pp_loop_size
                 next_mb_id = (mb_id + 1) % self.pp_loop_size
+                prev_mb_id = (mb_id - 1) % self.pp_loop_size
 
                 next_pp_outputs = None
                 d2h_event = None
@@ -542,7 +544,7 @@ class SchedulerPPMixin:
                 if send_after_launch:
                     self._pp_send_proxy(result if cur_batch else None)
                 if get_parallel().pp_async_batch_depth > 0:
-                    self._pp_pd_send_deferred_output(next_first_rank_mb_id)
+                    self._pp_pd_send_deferred_output(prev_mb_id)
                 if get_parallel().pp_async_batch_depth == 0:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
@@ -613,6 +615,7 @@ class SchedulerPPMixin:
                     mb_id + get_parallel().pp_size
                 ) % self.pp_loop_size
                 next_mb_id = (mb_id + 1) % self.pp_loop_size
+                prev_mb_id = (mb_id - 1) % self.pp_loop_size
 
                 next_pp_outputs = None
                 next_consensus_retract_rids = None
@@ -734,7 +737,7 @@ class SchedulerPPMixin:
                     self._pp_send_proxy(result if has_forward else None)
 
                 if get_parallel().pp_async_batch_depth > 0:
-                    self._pp_send_deferred_output(next_first_rank_mb_id)
+                    self._pp_send_deferred_output(prev_mb_id)
                 if get_parallel().pp_async_batch_depth == 0:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
@@ -1343,12 +1346,20 @@ class SchedulerPPMixin:
         )
         return next_pp_outputs, next_batch_result, d2h_event
 
-    def _pp_send_deferred_output(self: Scheduler, next_first_rank_mb_id: int) -> None:
-        """The ring send skipped before the forward, issued after its launch."""
+    def _pp_send_deferred_output(self: Scheduler, prev_mb_id: int) -> None:
+        """The ring send skipped before the forward, issued after its launch: the
+        outputs of the previous launch, ``prev_mb_id``, whatever the loop depth.
+
+        The first stage launches once it has the outputs of the forward
+        ``pp_loop_size - 1`` launches back. Sent ``pp_async_batch_depth``
+        launches after their own forward, as the exchange before a forward
+        sends them, they would let it launch only after the last stage's launch
+        ``pp_size - 1`` back at any depth: a deeper loop would put no more
+        forwards in the pipeline."""
         if not self._pp_output_send_deferred():
             return
         self.send_output_work = self._pp_send_output_to_next_stage(
-            next_first_rank_mb_id,
+            prev_mb_id,
             self.mbs,
             self.last_rank_comm_queue,
             self.pp_outputs,
