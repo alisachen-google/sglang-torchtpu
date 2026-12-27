@@ -737,6 +737,21 @@ class ReqToMetadataIdxAllocator:
         self.size = size
         self.free_slots = deque(list(range(size)))
 
+    @classmethod
+    def for_decode(
+        cls, pool, backend: TransferBackend, *, multiplier: int
+    ) -> ReqToMetadataIdxAllocator:
+        """Reserve a metadata index for every row a TPU decode can receive on.
+
+        While prefill is busy, even a running row can be free for a transfer.
+        The index stays with the transfer until it completes or drains. Keep
+        larger model-specific reservations and the budgets of other transports.
+        """
+        size = pool.size * multiplier
+        if backend == TransferBackend.TPU_SYNC:
+            size = max(size, pool.size + pool.pre_alloc_size)
+        return cls(size)
+
     def available_size(self):
         return len(self.free_slots)
 

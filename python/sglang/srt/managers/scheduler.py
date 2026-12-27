@@ -1790,12 +1790,15 @@ class Scheduler(
             buffer_multiplier = (
                 8 if is_minimax_sparse(self.model_config.hf_config) else 2
             )
-            buffer_size = (self.req_to_token_pool.size) * buffer_multiplier
-            self.req_to_metadata_buffer_idx_allocator = ReqToMetadataIdxAllocator(
-                buffer_size
+            self.req_to_metadata_buffer_idx_allocator = (
+                ReqToMetadataIdxAllocator.for_decode(
+                    self.req_to_token_pool,
+                    self.transfer_backend,
+                    multiplier=buffer_multiplier,
+                )
             )
             self.disagg_metadata_buffers = MetadataBuffers(
-                buffer_size,
+                self.req_to_metadata_buffer_idx_allocator.size,
                 hidden_size=disagg_hidden_size,
                 hidden_states_dtype=disagg_hidden_states_dtype,
                 max_sampling_mask_tokens=self.server_args.sampling_mask_max_tokens,
