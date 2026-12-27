@@ -484,7 +484,10 @@ class TestPPConsensusFailureHoldsUndrainedPages(CustomTestCase):
             self.assertEqual(consensus, {req.pp_drain_vote_id: True})
             stage.conclude(local_poll=KVPoll.Failed, rids_to_check=consensus)
             free.assert_called_once_with(
-                req, stage.request_retirer.tree_cache, checkpoint=False
+                req,
+                stage.request_retirer.tree_cache,
+                checkpoint=False,
+                preserve_write_horizon=False,
             )
             sender.clear.assert_called_once_with()
             self.assertEqual(stage._deferred_chunked_sender_aborts, [])
@@ -554,7 +557,10 @@ class TestPPConsensusFailureHoldsUndrainedPages(CustomTestCase):
                 [retry],
             )
             free.assert_called_once_with(
-                retry, stage.request_retirer.tree_cache, checkpoint=True
+                retry,
+                stage.request_retirer.tree_cache,
+                checkpoint=True,
+                preserve_write_horizon=True,
             )
             self.assertEqual(stage._deferred_chunked_sender_aborts, [held])
 
@@ -575,7 +581,10 @@ class TestPPConsensusFailureHoldsUndrainedPages(CustomTestCase):
             reqs[1].disagg_kv_sender.drained.return_value = True
             stage.conclude(local_poll=KVPoll.Failed, rids_to_check=stage.vote())
             free.assert_called_once_with(
-                reqs[1], stage.request_retirer.tree_cache, checkpoint=False
+                reqs[1],
+                stage.request_retirer.tree_cache,
+                checkpoint=False,
+                preserve_write_horizon=False,
             )
             self.assertEqual(stage._deferred_chunked_sender_aborts, [reqs[0]])
 
@@ -645,7 +654,10 @@ class TestPPConsensusFailureHoldsUndrainedPages(CustomTestCase):
         with patch.object(request_retirer, "release_kv_cache") as free:
             stage, req = self._conclude_failed(sender)
             free.assert_called_once_with(
-                req, stage.request_retirer.tree_cache, checkpoint=False
+                req,
+                stage.request_retirer.tree_cache,
+                checkpoint=False,
+                preserve_write_horizon=False,
             )
         sender.failure_exception.assert_called_once()
         self.assertEqual(stage._deferred_chunked_sender_aborts, [])
