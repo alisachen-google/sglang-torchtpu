@@ -8,7 +8,8 @@ ranks reduce their local view first.
 from __future__ import annotations
 
 import hashlib
-from typing import Any, List, Optional, Sequence, Tuple
+import socket
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import msgspec
 import torch
@@ -47,6 +48,25 @@ class RankLockstep:
     def max(self, value: int) -> int:
         return self.reduce([[int(value)]], dist.ReduceOp.MAX)[0][0]
 
+    def gather(self, value: Any) -> List[Any]:
+        """Every rank's ``value``, in rank order."""
+        if self._group is None:
+            return [value]
+        values = [None] * dist.get_world_size(self._group)
+        dist.all_gather_object(values, value, group=self._group)
+        return values
+
+    def host_totals(self, row: Sequence[int]) -> List[Tuple[int, List[int]]]:
+        """For every host of the group: how many of its ranks run there, and
+        the sum of each value of ``row`` over them; the same on every rank."""
+        by_host: Dict[str, List[List[int]]] = {}
+        for host, values in self.gather((socket.gethostname(), list(row))):
+            by_host.setdefault(host, []).append(values)
+        return [
+            (len(ranks), [sum(column) for column in zip(*ranks)])
+            for ranks in by_host.values()
+        ]
+
     def min_max(self, row: Sequence[int]) -> Tuple[List[int], List[int]]:
         """The minimum and the maximum of each value of ``row`` over the
         ranks, in one collective."""
@@ -61,12 +81,8 @@ class RankLockstep:
 
     def common_to_all_ranks(self, keys: list) -> list:
         """The bounded set of ``keys`` every rank holds."""
-        common = sorted(keys)[:_AGREE_SLOTS]
-        if self._group is None:
-            return common
-        gathered = [None] * dist.get_world_size(self._group)
-        dist.all_gather_object(gathered, common, group=self._group)
-        return sorted(set(common).intersection(*(set(row) for row in gathered)))
+        rows = self.gather(sorted(keys)[:_AGREE_SLOTS])
+        return sorted(set(rows[0]).intersection(*rows[1:]))
 
 
 def alloc_host_pages_agreed(

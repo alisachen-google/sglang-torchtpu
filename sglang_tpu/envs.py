@@ -595,11 +595,13 @@ class TpuEnvs:
     SGLANG_RAIDEN_PIPELINE_TRANSFER = EnvBool(False)
     # KV offload to decode DRAM behind a pipeline-parallel prefill: host RAM per
     # decode rank for the pools that keep pushed branches in the prefill
-    # stages' layouts. 0 takes the size of the rank's own HiCache host pool.
+    # stages' layouts, on average over the ranks of a host: the rank behind the
+    # last stage also keeps the draft's KV and takes more than the others. 0
+    # takes the size of the rank's own HiCache host pool.
     SGLANG_PD_OFFLOAD_STAGE_STORE_GB = EnvFloat(0.0)
-    # The same store: full pages it holds per page of sliding window, i.e. how
-    # many windows long a stored branch is taken to be. 0: from the stride at
-    # which the prefill keeps windows (SGLANG_HICACHE_SWA_RESUME_STRIDE).
+    # The same store: full pages it holds per page of sliding window. 0: three
+    # quarters of the stride at which the prefill keeps windows
+    # (SGLANG_HICACHE_SWA_RESUME_STRIDE), as a branch also needs those at its end.
     SGLANG_PD_OFFLOAD_STAGE_PAGES_PER_WINDOW_PAGE = EnvInt(0)
     # A pipeline prefill keeps this many tokens of its full-attention host
     # pool, counted from the cold end, free or on the decode already. 0: what

@@ -114,9 +114,8 @@ class _HubLockstep(RankLockstep):
         tables = self._hub.exchange(self._rank, [list(row) for row in rows])
         return [[pick(column) for column in zip(*row)] for row in zip(*tables)]
 
-    def common_to_all_ranks(self, keys):
-        rows = self._hub.exchange(self._rank, sorted(keys)[:8])
-        return sorted(set(rows[0]).intersection(*map(set, rows)))
+    def gather(self, value):
+        return self._hub.exchange(self._rank, value)
 
 
 class _Stage:
