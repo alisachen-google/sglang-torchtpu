@@ -214,10 +214,15 @@ id names a page in all of them. Each stage pushes its share to, and recalls it
 from, the rank that hosts its pool; a page goes back to the stage it came from
 as whole blocks. The pools are built at the first request and take
 `SGLANG_PD_OFFLOAD_STAGE_STORE_GB` of host RAM per decode rank (default: the
-size of the rank's own HiCache host pool); with sliding windows it buys whole
-branches of one window and as many full pages per window page as the prefill
-keeps between two windows (`SGLANG_HICACHE_SWA_RESUME_STRIDE`); the `[dram-offload] stage landing` log line reports pages and windows
-in use.
+size of the rank's own HiCache host pool), counted over the ranks of a host:
+the rank behind the last stage also keeps the draft's KV and takes more, the
+others less. With sliding windows the budget buys one window for every three
+quarters of the stride at which the prefill keeps them
+(`SGLANG_HICACHE_SWA_RESUME_STRIDE`), because a branch also needs the window at
+its end and the one where the turn before ended
+(`SGLANG_PD_OFFLOAD_STAGE_PAGES_PER_WINDOW_PAGE` overrides it). A stored branch
+without a window cannot be resumed, so watch `used_windows` against `windows`
+in the `[dram-offload] stage landing` log line; it reports the pages in use too.
 
 What differs from the tensor-parallel pairing:
 

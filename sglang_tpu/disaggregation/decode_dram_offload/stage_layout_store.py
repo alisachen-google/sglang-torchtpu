@@ -87,11 +87,11 @@ def size_store(
     window_pages: int = 0,
     pages_per_window_page: int = DEFAULT_PAGES_PER_WINDOW_PAGE,
 ) -> Tuple[int, int]:
-    """(pages, windows) a store of ``budget_bytes`` per decode rank holds.
-    ``page_bytes`` and ``window_page_bytes`` are the bytes of one page over the
-    stage pools of the rank that hosts the most, so every rank fits. With
-    windows, the budget buys whole branches: one window and
-    ``pages_per_window_page`` full pages per page of it."""
+    """(pages, windows) a store of ``budget_bytes`` holds. ``page_bytes`` and
+    ``window_page_bytes`` are the bytes of one page over all the stage pools
+    the budget pays for: those of a host's ranks. With windows, the budget
+    buys whole branches: one window and ``pages_per_window_page`` full pages
+    per page of it."""
     if page_bytes <= 0:
         raise ValueError("a stage page has at least one byte")
     if not window_pages:

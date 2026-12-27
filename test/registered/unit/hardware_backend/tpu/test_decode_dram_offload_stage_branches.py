@@ -85,16 +85,20 @@ class _Hub:
 
 
 class _Lockstep:
-    """rank_lockstep.RankLockstep over the hub."""
+    """rank_lockstep.RankLockstep over the hub, ``ranks_per_host`` to a host."""
 
-    def __init__(self, hub, rank):
+    def __init__(self, hub, rank, ranks_per_host):
         self._hub, self._rank = hub, rank
+        self._ranks_per_host = ranks_per_host
 
     def all(self, flag):
         return all(self._hub.exchange(self._rank, bool(flag)))
 
-    def max(self, value):
-        return max(self._hub.exchange(self._rank, int(value)))
+    def host_totals(self, row):
+        rows = self._hub.exchange(self._rank, list(row))
+        size = self._ranks_per_host
+        hosts = [rows[at : at + size] for at in range(0, len(rows), size)]
+        return [(len(host), [sum(c) for c in zip(*host)]) for host in hosts]
 
     def min_max(self, row):
         rows = self._hub.exchange(self._rank, list(row))
@@ -165,40 +169,54 @@ def _layout(stage, stages, heads=16, window=False):
 
 
 class _Decode:
-    """A tensor-parallel decode of ``ranks`` ranks behind a pipeline prefill of
-    ``stages`` stages."""
+    """A tensor-parallel decode of ``ranks`` ranks on ``hosts`` hosts behind a
+    pipeline prefill of ``stages`` stages. The budget pays for ``budget_pages``
+    pages of the stages on the fullest host, and with windows for as many
+    window pages again."""
 
     def __init__(
-        self, *, ranks, stages, budget_pages=16, window_pages=0, broken_rank=None
+        self,
+        *,
+        ranks,
+        stages,
+        hosts=1,
+        budget_pages=16,
+        window_pages=0,
+        broken_rank=None,
     ):
         self.ranks, self.stages, self.window_pages = ranks, stages, window_pages
         hub = _Hub(ranks)
         self.channels = [_Channel() for _ in range(ranks)]
         self.built = [[] for _ in range(ranks)]
+        self.built_bytes = [0] * ranks
         self.owned = set()
         self.now = 0.0
         self.receivers, self.offerers = [], []
-        per_rank = max(
-            len(store_module.hosted_stages(r, stages, ranks)) for r in range(ranks)
-        )
-        page_bytes = _layout(0, stages).page_bytes
-        budget = budget_pages * per_rank * page_bytes
-        if window_pages:
-            # size_store buys whole branches: full pages plus their window.
-            budget += budget_pages * per_rank * page_bytes
+        ranks_per_host = ranks // hosts
+        hosted = [
+            sum(
+                len(store_module.hosted_stages(rank, stages, ranks))
+                for rank in range(first, first + ranks_per_host)
+            )
+            for first in range(0, ranks, ranks_per_host)
+        ]
+        # A rank's share of what its host may take.
+        self.budget = budget_pages * max(hosted) * _layout(0, stages).page_bytes
+        self.budget = (2 if window_pages else 1) * self.budget // ranks_per_host
         for rank in range(ranks):
 
             def build_pool(layout, pages, rank=rank):
                 if rank == broken_rank:
                     raise RuntimeError("no host memory")
                 self.built[rank].append((layout.stage, layout.window, pages))
+                self.built_bytes[rank] += layout.page_bytes * pages
                 return object()
 
-            lockstep = _Lockstep(hub, rank)
+            lockstep = _Lockstep(hub, rank, ranks_per_host)
             pools = branches.StagePoolSet(
                 rank=rank,
                 decode_ranks=ranks,
-                budget_bytes=budget,
+                budget_bytes=self.budget,
                 build_pool=build_pool,
             )
             receiver = branches.DecodeStageBranchReceiver(
@@ -642,6 +660,55 @@ class TestDraftSidecars(unittest.TestCase):
         self.assertLess(
             drafted.stores()[0].capacity_pages, plain.stores()[0].capacity_pages
         )
+
+    def test_the_ranks_of_a_host_share_its_budget(self):
+        """The last stage's pages cost more than the others' (they carry the
+        draft's KV), and every rank has the same number of them. Its rank
+        takes what the others leave; sized by that rank alone, the others left
+        a fifth of their budget unused."""
+        decode = _Decode(ranks=4, stages=4, window_pages=2, budget_pages=64)
+        self._push_with_draft(decode, 1, _tokens(1, 2, 3), {3})
+        decode.round()
+        (pages,) = {store.capacity_pages for store in decode.stores()}
+        page, drafted_page = 1024, 1024 + 256
+        self.assertEqual(
+            decode.built_bytes[:3],
+            [(pages + pages // 4) * page] * 3,  # a window per four pages of it
+        )
+        self.assertEqual(decode.built_bytes[3], (pages + pages // 4) * drafted_page)
+        self.assertGreater(decode.built_bytes[3], decode.budget)
+        host = 4 * decode.budget
+        one_branch = (8 + 2) * (3 * page + drafted_page)
+        self.assertLessEqual(sum(decode.built_bytes), host)
+        self.assertGreater(sum(decode.built_bytes) + one_branch, host)
+        by_the_largest_rank, _ = store_module.size_store(
+            budget_bytes=decode.budget,
+            page_bytes=drafted_page,
+            window_page_bytes=drafted_page,
+            window_pages=2,
+        )
+        self.assertEqual((pages, by_the_largest_rank), (96, 80))
+
+    def test_the_fullest_host_sizes_the_store(self):
+        decode = _Decode(ranks=4, hosts=2, stages=4, window_pages=2, budget_pages=64)
+        self._push_with_draft(decode, 1, _tokens(1, 2, 3), {3})
+        decode.round()
+        self.assertEqual({store.capacity_pages for store in decode.stores()}, {88})
+        first, second = sum(decode.built_bytes[:2]), sum(decode.built_bytes[2:])
+        self.assertLess(first, second)
+        self.assertLessEqual(second, 2 * decode.budget)
+
+    def test_a_host_without_a_stage_takes_nothing(self):
+        for window_pages in (0, 2):
+            with self.subTest(window_pages=window_pages):
+                decode = _Decode(ranks=4, hosts=2, stages=2, window_pages=window_pages)
+                decode.land(1, _tokens(1, 2))
+                self.assertEqual(
+                    {store.capacity_pages for store in decode.stores()},
+                    # Half of the doubled budget is the windows'; whole branches.
+                    {24 if window_pages else 16},
+                )
+                self.assertEqual(decode.built_bytes[2:], [0, 0])
 
     def test_a_failed_sidecar_read_fails_the_landing(self):
         decode = _Decode(ranks=2, stages=2, budget_pages=64)
