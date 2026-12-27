@@ -514,8 +514,10 @@ class StageLayoutStore:
                 self._windows.give([window_id])
 
     def _digests_of(self, scope: Hashable, tokens: Sequence[int]) -> List[bytes]:
-        """``_page_digests``, kept for the last pushed branch: admitting a push
-        asks whether the store holds it and then reserves it."""
+        """``_page_digests``, kept for the last tokens asked about, which the
+        caller does not change meanwhile: admitting a push asks whether the
+        store holds it and then reserves it, and an offer is matched and, with
+        the trace on, explained."""
         if self._hashed is None or self._hashed[0] is not tokens:
             self._hashed = (
                 tokens,
@@ -594,7 +596,7 @@ class StageLayoutStore:
         level = self._roots.get(_root_digest(scope), {})
         path: List[_Page] = []
         node = None
-        for digest in _page_digests(scope, tokens, self.page_size):
+        for digest in self._digests_of(scope, tokens):
             node = level.get(digest)
             if node is None or node.landing:
                 break
@@ -638,7 +640,7 @@ class StageLayoutStore:
         stored prefix that ends with a window (all of it without windows)."""
         level = self._roots.get(_root_digest(scope), {})
         stored = landing = resumable = 0
-        for digest in _page_digests(scope, tokens, self.page_size):
+        for digest in self._digests_of(scope, tokens):
             node = level.get(digest)
             if node is None:
                 break
