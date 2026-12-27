@@ -166,6 +166,7 @@ def stage(fabric, rank, mode, schedule, handoff=None):
     scheduler = SchedulerPPMixin()
     # Every stage shares this process, so each thread reads its own topology.
     scheduler.test_parallel = SimpleNamespace(
+        tp_size=1,
         pp_size=fabric.size,
         pp_rank=rank,
         pp_async_batch_depth=1,
@@ -324,7 +325,7 @@ def stage(fabric, rank, mode, schedule, handoff=None):
         None,
     )
     scheduler._pp_prep_batch_result = lambda target, metadata, outputs: SimpleNamespace(
-        logits_output=None, next_token_ids=outputs["next_token_ids"]
+        logits_output=None, routed_experts_output=None, next_token_ids=outputs["next_token_ids"]
     )
 
     def process_batch(target, result):
@@ -482,6 +483,11 @@ class TestMultiStageBufferedHandoff(unittest.TestCase):
         scheduler._pp_send_dict_to_next_stage = recorded_send
 
     def test_a_launch_needs_nothing_from_a_later_iteration(self):
+        for free_slot in (False, True):
+            with self.subTest(free_slot=free_slot):
+                self._run_buffered_loop(free_slot)
+
+    def _run_buffered_loop(self, free_slot):
         """Forming a batch may wait on the device. That must not hold up the
         launches of the later stages, whose input is on its way: they get the
         older outputs they receive before a launch within the iteration."""
@@ -498,6 +504,11 @@ class TestMultiStageBufferedHandoff(unittest.TestCase):
             )
             for rank in range(size)
         ]
+        for scheduler, handoff in stages:
+            handoff.can_overlap_output_receive = lambda: free_slot
+        first = stages[0][0]
+        receive = first._pp_send_recv_and_preprocess_output_tensors
+        first._pp_send_recv_and_preprocess_output_tensors = Mock(wraps=receive)
         launched, kept = [-1] * size, [[] for _ in range(size)]
         for rank, (scheduler, _) in enumerate(stages):
             self._follow(fabric, rank, scheduler, launched, kept[rank])
@@ -507,6 +518,11 @@ class TestMultiStageBufferedHandoff(unittest.TestCase):
         self.assertEqual(fabric.errors, [])
         self.assertEqual(fabric.done, set(range(size)))
         self.assertEqual([handoff.forwards for _, handoff in stages], [30] * size)
+        calls = first._pp_send_recv_and_preprocess_output_tensors.call_args_list
+        self.assertEqual(
+            sum(call.kwargs.get("host_result_fence") is not None for call in calls),
+            self.STEPS - size if free_slot else 0,
+        )
         for rank, (scheduler, _) in enumerate(stages):
             with self.subTest(rank=rank):
                 self.assertTrue(fabric.channel("output", rank).empty())
