@@ -1,0 +1,5 @@
+{
+  "server_args": {
+    "disaggregation_decode_extra_slots": 26
+  }
+}

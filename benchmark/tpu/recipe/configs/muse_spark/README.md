@@ -59,3 +59,37 @@ python3 -m benchmark.tpu.recipe.configs.muse_spark.windowed_draft
 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     python3 -m benchmark.tpu.launch_server --config recipe/configs/muse_spark/agentx_c22.py
 ```
+
+### Testing 36 decode request rows with a running batch of 10
+
+Use this experiment with one TP8 worker per decode, no data parallelism
+and `MUSE_PD_PROFILE=10:4:64`. A running limit of 12 normally leaves room
+for 12 + 24 requests. At 10 it leaves room for only 10 + 20. To keep 36
+request rows, reserve 26 extra rows for the smaller batch. This keeps
+the compiled batch sizes at 1 through 10. It does not raise the separate
+transfer metadata limit.
+
+For each **decode** process, merge the overlay into its existing arguments.
+Keep the prefill settings unchanged. Run the same comparison with both
+PP8 and SP+EP prefill.
+
+```bash
+export MUSE_PD_PROFILE=10:4:64
+export MUSE_PD_ARGS_JSON="$(python3 - <<'PY'
+import json, os
+from pathlib import Path
+
+path = Path("benchmark/tpu/recipe/configs/muse_spark/pd_decode_rows_c10.json")
+args = json.loads(os.environ.get("MUSE_PD_ARGS_JSON") or "{}")
+args.update(json.loads(path.read_text())["server_args"])
+print(json.dumps(args))
+PY
+)"
+```
+
+Use a fresh process without the overlay for the control. Check the actual
+Full and SWA pool sizes on startup. Extra rows can increase the window
+budget and leave less memory for full attention. Check peak occupied rows,
+backlog, P90 interactivity and throughput per serving chip. A larger table
+can move the wait to another queue. Validate long-context recall before
+running replay.
