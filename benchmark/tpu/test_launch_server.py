@@ -380,6 +380,42 @@ class TestRuntimeEnvironment(unittest.TestCase):
         with mock.patch.dict(os.environ, pp), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(agentic.main(["prefill", "24", "--dry-run"]), 0)
 
+    def test_pp8_decode_copy_size_overlay(self):
+        import contextlib
+        import io
+        import json
+        import os
+        from pathlib import Path
+        from unittest import mock
+
+        from benchmark.tpu.recipe.configs.muse_spark import agentic
+        from sglang_tpu.disaggregation.raiden import copy_bound
+
+        path = Path(agentic.__file__).with_name("pp8_copy_24mib.json")
+        settings = json.loads(path.read_text())["runtime_env"]
+
+        def render(extra):
+            env = {
+                "MUSE_PD_PREFILL_TP8": "1",
+                "MUSE_PD_PREFILL": "pp",
+                "MUSE_PD_PROFILE": "12:4:64",
+                "MUSE_PD_ENV_JSON": json.dumps(
+                    {"SGLANG_DECODE_MAX_TRANSFER_REQS": "0", **extra}
+                ),
+            }
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(out):
+                self.assertEqual(agentic.main(["decode", "80", "--dry-run"]), 0)
+            return json.loads(out.getvalue())
+
+        config = render(settings)
+        mib = int(config["runtime_env"].pop("SGLANG_RAIDEN_DECODE_COPY_MIB"))
+        self.assertEqual(config, render({}))
+        with mock.patch.object(copy_bound, "DECODE_COPY_BYTES", mib * 2**20):
+            self.assertEqual(copy_bound.copy_pages(2**20), 24)
+            self.assertEqual(copy_bound.copy_pages(7 * 2**20), 3)
+            self.assertEqual(copy_bound.copy_pages(32 * 2**20), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

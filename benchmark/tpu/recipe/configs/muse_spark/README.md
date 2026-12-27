@@ -59,3 +59,35 @@ python3 -m benchmark.tpu.recipe.configs.muse_spark.windowed_draft
 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     python3 -m benchmark.tpu.launch_server --config recipe/configs/muse_spark/agentx_c22.py
 ```
+
+### Measuring smaller KV copies on a TP8 decode behind PP8
+
+This experiment needs the decode-side copy size tuning hook in this
+branch. In the decode environment only, merge the runtime settings from
+`pp8_copy_24mib.json` into the current `MUSE_PD_ENV_JSON`. Leave the PP8
+prefill unchanged. Compare with a fresh decode process using 32 MiB.
+
+```bash
+export MUSE_PD_ENV_JSON="$(python3 - <<'PY'
+import json, os
+from pathlib import Path
+
+path = Path("benchmark/tpu/recipe/configs/muse_spark/pp8_copy_24mib.json")
+env = json.loads(os.environ.get("MUSE_PD_ENV_JSON") or "{}")
+env.update(json.loads(path.read_text())["runtime_env"])
+print(json.dumps(env))
+PY
+)"
+```
+
+Verify the copy size message on every decode rank and the largest transfer
+in the minute counters. The decode advertises a page count derived from
+the bytes per rank. At 1 MiB per page and a stripe of eight pages, this
+setting takes three whole stripes per full piece. A 512-page closing
+transfer takes 22 pieces instead of 16 if no pages were sent early.
+This setting also affects host prefix restores.
+
+Smaller copies may reduce interference with running requests, but each
+extra piece takes a rendezvous. Check P90, throughput, TTFT and stalled
+steps on both decoders. Verify long-prompt answers, transfer completion
+and host recall before replay.
