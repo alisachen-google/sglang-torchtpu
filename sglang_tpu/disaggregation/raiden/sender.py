@@ -14,7 +14,7 @@ import errno
 import secrets
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Callable, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence, Set
 
 import numpy as np
 import numpy.typing as npt
@@ -491,9 +491,15 @@ class RaidenSenderMixin:
             self._maybe_reply(room)
         return True
 
-    def on_forward_launched(self, scheduler, mb_id: int, batch, result) -> None:
-        if self._pipeline is not None:
-            self._pipeline.final_chunks.launched(scheduler, mb_id, batch, result)
+    def on_forward_launched(self, scheduler, mb_id: int, batch, result) -> Sequence:
+        if self._pipeline is None:
+            return ()
+        return self._pipeline.final_chunks.launched(scheduler, mb_id, batch, result)
+
+    def concluded_before_result(self, scheduler, reqs: List) -> List[bool]:
+        self._drain_engine()
+        final_chunks = self._pipeline.final_chunks
+        return [final_chunks.concluded(scheduler, req) for req in reqs]
 
     def on_outputs_copied(self, mb_id: int, next_token_ids) -> None:
         if self._pipeline is not None:

@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -26,6 +27,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang_tpu.disaggregation.raiden import pool_transfer as pl
 from sglang_tpu.disaggregation.raiden.conn import RaidenKVManager
 from sglang_tpu.disaggregation.raiden.host_pool import StagingAdmission
+from sglang_tpu.disaggregation.raiden.pipeline_final_chunks import FinalChunks
 from sglang_tpu.disaggregation.raiden.sender import RaidenKVSender
 from sglang_tpu.disaggregation.raiden.serde import MessageTag
 from sglang_tpu.envs import envs
@@ -839,6 +841,74 @@ def claim_without_landing(world):
     )
 
 
+def launched_request(pages, window_page):
+    """ROOM's request with its final chunk launched, and the scheduler tables
+    that hold its 4-token ``pages``; the last one is ``window_page`` in the
+    window pool."""
+    row = torch.cat([torch.arange(4 * page, 4 * page + 4) for page in pages])
+    scheduler = SimpleNamespace(
+        token_to_kv_pool_allocator=SimpleNamespace(
+            page_size=4,
+            translate_swa_indices_for_transfer=lambda t: t - t[0] + 4 * window_page,
+        ),
+        req_to_token_pool=SimpleNamespace(req_to_token=row[None]),
+        sliding_window_size=4,
+    )
+    req = SimpleNamespace(
+        origin_input_ids=[0] * len(row),
+        kv=SimpleNamespace(req_pool_idx=0),
+        disagg_kv_sender=SimpleNamespace(bootstrap_room=ROOM),
+    )
+    return scheduler, req
+
+
+def concluded(stage, scheduler, req) -> bool:
+    """RaidenKVManager.concluded_before_result for one request of ``stage``."""
+    mgr = stage.manager
+    mgr._pipeline = stage
+    stage.final_chunks = FinalChunks(stage)
+    mgr.kv_args.state_types = [StateType.SWA]
+    mgr._drain_engine = lambda: poll(stage)
+    mgr.is_send_done = lambda room: str(room) in mgr._completed_send
+    mgr.is_failed = lambda room: str(room) in mgr._failed
+    mgr.check_status = lambda room: mgr.status.get(room, KVPoll.WaitingForInput)
+    (ended,) = RaidenKVManager.concluded_before_result(mgr, scheduler, [req])
+    return ended
+
+
+def test_early_close_concludes_a_transfer_before_the_result_point(world):
+    """Once the decode has read the shares, each stage can tell that its result
+    point, still ahead, has nothing left to do for the transfer."""
+    early_close_world(world)
+    scheduler, req = launched_request(range(10, 15), 30)
+    last = world.stages[1]
+    last.close_early(ROOM, list(range(10, 15)), [30], first_token_aux(last, 42))
+    world.pump()
+    assert [concluded(s, scheduler, req) for s in world.stages] == [False, False]
+    assert world.decode.maybe_start_pull(ROOM) is True
+    assert [concluded(s, scheduler, req) for s in world.stages] == [True, True]
+
+
+def test_result_point_with_work_left_keeps_the_transfer_open(world):
+    """The last stage still owes the first token's metadata; pages other than
+    the registered ones, or a failure on record, are the result point's to
+    report."""
+    early_close_world(world)
+    scheduler, req = launched_request(range(10, 15), 30)
+    world.stages[1].close_early(ROOM, list(range(10, 15)), [30])
+    world.pump()
+    assert world.decode.maybe_start_pull(ROOM) is True
+    assert [concluded(s, scheduler, req) for s in world.stages] == [True, False]
+    first = world.stages[0]
+    assert not concluded(first, *launched_request([10, 11, 12, 13, 99], 30))
+    assert not concluded(first, *launched_request(range(10, 15), 31))
+    first.manager._failed.add(str(ROOM))
+    assert not concluded(first, scheduler, req)
+    first.manager._failed.clear()
+    first.manager.status[ROOM] = KVPoll.Failed
+    assert not concluded(first, scheduler, req)
+
+
 def test_early_close_gates_the_transfer_on_the_last_stages_tokens(world):
     """Stage 0 registers pages its forward may still be writing; the decode
     starts only once the last stage, whose forward needs stage 0's, has closed
@@ -1085,6 +1155,7 @@ def test_early_close_with_decode_radix_prefix_hits(world, prefix_pages):
     assert str(ROOM) in world.decode.manager._completed_recv
     for s in world.stages:
         assert str(ROOM) in s.manager._completed_send
+        assert concluded(s, *launched_request(all_src_full, 30))
 
     queued = len(world.stages[0].manager.bus["queue"])
     for s in world.stages:
@@ -1197,6 +1268,8 @@ def test_early_close_with_decode_prefix_and_transfer_page_cap(world):
     assert part["dst_device_block_ids"] == [100, 101] * 2
     for actor in (*world.stages, world.decode):
         poll(actor)
+    request = launched_request(all_src_full, 30)
+    assert [concluded(s, *request) for s in world.stages] == [False, False]
     assert world.decode.maybe_start_pull(ROOM) is True
     closing = world.controller.transfers[1]
     assert closing["req_id"] == str(ROOM)
@@ -1204,6 +1277,7 @@ def test_early_close_with_decode_prefix_and_transfer_page_cap(world):
     for actor in (*world.stages, world.decode):
         poll(actor)
     assert str(ROOM) in world.decode.manager._completed_recv
+    assert [concluded(s, *request) for s in world.stages] == [True, True]
 
     # Stage 0 matches all non-prefix pages (both capped part and closing tail).
     prefill_pages(world.stages[0], all_src_full, swa=[30])

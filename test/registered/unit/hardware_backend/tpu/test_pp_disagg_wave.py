@@ -66,9 +66,18 @@ class _NullTransport(Transport):
 
 
 def run_loop(
-    mode, schedule, rank, *, use_wave=True, depth=1, handoff="wave", trace=False
+    mode,
+    schedule,
+    rank,
+    *,
+    use_wave=True,
+    depth=1,
+    handoff="wave",
+    trace=False,
+    early_transfers=False,
 ):
-    """trace=True also records each hand-off and each processed result."""
+    """trace=True also records each hand-off and each processed result;
+    early_transfers=True each release vote, with the early transfers it sees."""
     """Run every loop statement, stopping only at the next request-receive turn."""
     scheduler = SchedulerPPMixin()
     scheduler.pp_group = SimpleNamespace(
@@ -161,9 +170,24 @@ def run_loop(
 
     scheduler.get_new_batch_prefill = plan
     scheduler.get_next_disagg_decode_batch_to_run = plan
-    scheduler._pp_pd_stage_ready = Mock()
+    if early_transfers:
+        # Every launched batch stands for one request whose transfer may end
+        # before the batch's result point.
+        kv_manager = scheduler.disagg_prefill_bootstrap_queue.kv_manager
+        kv_manager.on_forward_launched.side_effect = lambda _, mb_id, cur, result: [
+            SimpleNamespace(launched=step[0])
+        ]
+    else:
+        scheduler._pp_pd_stage_ready = Mock()
+
+    def vote():
+        if early_transfers:
+            early = scheduler._pp_early_transfers.values()
+            record("vote", [req.launched for reqs in early for req in reqs])
+        return {}
+
     scheduler._pp_pd_create_transfer_votes = Mock()
-    scheduler._pp_pd_get_prefill_transferred_ids = Mock(return_value={})
+    scheduler._pp_pd_get_prefill_transferred_ids = Mock(side_effect=vote)
     for name in (
         "_pp_pd_get_bootstrapped_ids",
         "_pp_pd_get_retract_ids",
@@ -338,6 +362,29 @@ class TestDisaggregatedWave(unittest.TestCase):
                     ]
                     self.assertEqual(len(forwarded_requests), len(schedule))
                 scheduler.on_idle.assert_called()
+
+    def test_votes_see_every_launch_until_its_result_point(self):
+        """Five slots (depth 1): a forward's results are processed four steps
+        after its launch, whatever the steps between launch, and until then every
+        release vote may count its transfers."""
+        launches = [0, 1, 2, 4, 5, 6, 7, 11]
+        schedule = [
+            batch(ForwardMode.EXTEND) if step in launches else None
+            for step in range(20)
+        ]
+        for rank in range(4):
+            with self.subTest(rank=rank):
+                *_, events = run_loop(
+                    DisaggregationMode.PREFILL, schedule, rank, early_transfers=True
+                )
+                votes = {step: seen for step, name, seen in events if name == "vote"}
+                self.assertEqual(
+                    votes,
+                    {
+                        step: [n for n in launches if n < step <= n + 4]
+                        for step in range(len(schedule))
+                    },
+                )
 
     def test_decode_prebuilt_does_not_exchange_activations_but_advances_drain(self):
         schedule = [

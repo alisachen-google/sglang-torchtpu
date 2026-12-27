@@ -24,9 +24,9 @@ from __future__ import annotations
 import concurrent.futures
 import functools
 import logging
-from typing import Any, Callable, NamedTuple, Optional
+from typing import Any, Callable, NamedTuple, Optional, Sequence
 
-from sglang.srt.disaggregation.base.conn import StateType
+from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.mem_cache.common import kv_to_page_indices
 from sglang_tpu.disaggregation.raiden.sender import RaidenKVSender
 from sglang_tpu.disaggregation.raiden.serde import read_aux_blob
@@ -63,11 +63,13 @@ class FinalChunks:
         self.held: dict[int, _HeldSlot] = {}
         self._size_mismatch_logged = False
 
-    def launched(self, scheduler, mb_id: int, batch, result) -> None:
-        """This stage launched ``batch`` in microbatch slot ``mb_id``."""
+    def launched(self, scheduler, mb_id: int, batch, result) -> Sequence:
+        """This stage launched ``batch`` in microbatch slot ``mb_id``. Returns
+        the requests whose transfer may end before their result point: with
+        stage groups none, as that point sends their metadata."""
         transfer = self.transfer
         if not (transfer.stage_parts or transfer.early_close):
-            return
+            return ()
         # Register stage parts whose fences completed since the last launch.
         transfer.advance_stages()
         finals = [
@@ -78,7 +80,7 @@ class FinalChunks:
             and req.extend_end >= len(req.origin_input_ids)
         ]
         if not finals:
-            return
+            return ()
         mgr = transfer.manager
         last_stage = mgr.pp_rank == mgr.pp_size - 1
         tail = draft_tail(result) if last_stage else None
@@ -107,6 +109,28 @@ class FinalChunks:
             # Copied from launch on, so tokens_copied() has little left to wait for.
             draft_written = None if tail is None else transfer.make_fence(tail)
             self.held[mb_id] = _HeldSlot(len(batch.reqs), held, draft_written)
+        return [req for _, req in finals] if transfer.early_close else ()
+
+    def concluded(self, scheduler, req) -> bool:
+        """Early close: whether the decode has read this stage's whole share of
+        ``req`` and the result point, still ahead, has nothing left to do for it:
+        the last stage's share carried the first-token metadata, and the pages
+        registered before that point still are the request's (finalize_send)."""
+        transfer = self.transfer
+        mgr = transfer.manager
+        room = req.disagg_kv_sender.bootstrap_room
+        # A recorded failure outranks a completion, as in RaidenKVSender.poll.
+        if (
+            not mgr.is_send_done(room)
+            or mgr.check_status(room) == KVPoll.Failed
+            or mgr.is_failed(room)
+        ):
+            return False
+        with transfer.lock:
+            share = transfer.sent.get(room)
+        if share is None or (mgr.pp_rank == mgr.pp_size - 1 and not share["aux"]):
+            return False
+        return (share["all_full"], share["side"]) == _pages(scheduler, mgr, req)
 
     def tokens_copied(self, mb_id: int, next_token_ids) -> None:
         """Last stage: the PP loop copied slot ``mb_id``'s sampled tokens to the

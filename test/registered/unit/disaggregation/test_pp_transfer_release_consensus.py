@@ -68,6 +68,7 @@ class _Stage(SchedulerDisaggregationPrefillMixin):
     )
     _pp_pd_forget_transfer_votes = SchedulerPPMixin._pp_pd_forget_transfer_votes
     _pp_take_vote_id = SchedulerPPMixin._pp_take_vote_id
+    _pp_pd_poll_early_transfers = SchedulerPPMixin._pp_pd_poll_early_transfers
 
     def __init__(
         self,
@@ -100,6 +101,7 @@ class _Stage(SchedulerDisaggregationPrefillMixin):
         # One stage's TP group: rank 0 broadcasts, the other ranks receive.
         self.broadcast = {} if broadcast is None else broadcast
         self._pp_next_vote_id = 0
+        self._pp_early_transfers = {}
         # Ids as the first vote assigns them, so a test can conclude before voting.
         for req in reqs:
             req.pp_transfer_vote_id = self._pp_take_vote_id()

@@ -4,7 +4,16 @@ import logging
 from collections import defaultdict, deque
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    Dict,
+    List,
+    NamedTuple,
+    Optional,
+    Tuple,
+    Union,
+)
 
 import msgspec
 import torch
@@ -69,6 +78,16 @@ if TYPE_CHECKING:
     )
     from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardLaunch
     from sglang.srt.observability.forward_pass_metrics import FpmTiming
+
+
+class _EarlyTransfer(NamedTuple):
+    """Poller of a transfer whose request's result point is still ahead: its
+    success counts, anything else is left to the polls after that point."""
+
+    succeeded: bool
+
+    def poll(self) -> KVPoll:
+        return KVPoll.Success if self.succeeded else KVPoll.Transferring
 
 
 class _PPLaunchedForward(msgspec.Struct, frozen=True):
@@ -426,6 +445,9 @@ class SchedulerPPMixin:
         # PD additional state initialization
         self._pp_transfer_votes = self._pp_pd_create_transfer_votes()
         self._pp_next_vote_id = 0
+        # Microbatch slot -> its requests whose transfer may end before the
+        # slot's result point.
+        self._pp_early_transfers: Dict[int, List[Req]] = {}
         transferred_rids: PPReleaseConsensus = {}
         send_transfer_work = []
 
@@ -536,6 +558,7 @@ class SchedulerPPMixin:
                         next_batch_result,
                     )
                     self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
+                    self._pp_pd_pass_result_point(next_mb_id)
 
                 control = self._pp_pd_send_control(
                     recv_reqs, [transferred_rids], before_forward=False
@@ -928,10 +951,28 @@ class SchedulerPPMixin:
         self: Scheduler, mb_id: int, batch: ScheduleBatch, result
     ) -> None:
         """Report a launched forward to the prefill KV manager, which may move
-        this stage's KV of the requests it finishes before they sample."""
-        self.disagg_prefill_bootstrap_queue.kv_manager.on_forward_launched(
+        this stage's KV of the requests it finishes before they sample. A
+        transfer that may also end before the result point can be voted on from
+        now on; every stage launches the same requests in the same order, so
+        their vote ids match."""
+        reqs = self.disagg_prefill_bootstrap_queue.kv_manager.on_forward_launched(
             self, mb_id, batch, result
         )
+        for req in reqs:
+            req.pp_transfer_vote_id = self._pp_take_vote_id()
+        if reqs:
+            self._pp_early_transfers[mb_id] = list(reqs)
+
+    def _pp_pd_pass_result_point(self: Scheduler, mb_id: int) -> None:
+        """Slot ``mb_id``'s results are processed: from now on its transfers are
+        voted on from the transfer queue. A request that did not get there (an
+        abort) takes back the vote it may have."""
+        for req in self._pp_early_transfers.pop(mb_id, ()):
+            if (
+                self._pp_transfer_votes is not None
+                and req not in self.disagg_prefill_transfer_queue
+            ):
+                self._pp_transfer_votes.pop(req.pp_transfer_vote_id)
 
     def _pp_pd_send_deferred_output(self: Scheduler, mb_id: int) -> None:
         """_pp_send_deferred_output for the prefill. The wave ships outputs as
@@ -1003,16 +1044,26 @@ class SchedulerPPMixin:
         the same request differently (a client abort after the first stage sent
         fails only later stages): failed on any stage is failed on every stage, so
         every stage releases it the same way and keeps its prefix cache in step.
-        A stage votes only on what it queued, after its result point, so a
-        failure there is never hidden behind an earlier success.
+
+        A stage votes on what it queued, after its result point. It reaches that
+        point up to a pipeline pass after the first stage does, so it also votes
+        on a transfer that succeeded before it, unless the point has something
+        left to send or check: a failure there is never hidden behind an earlier
+        success. The first stage decides only on what it queued itself, so every
+        stage still releases a request after its own result point.
         """
         # Aborts holding pages until their senders drain vote here too, so
         # every stage frees them in the same iteration.
         transfer_queue = list(self.disagg_prefill_transfer_queue)
         held = list(self._deferred_chunked_sender_aborts)
+        # In launch order.
+        early = [req for reqs in self._pp_early_transfers.values() for req in reqs]
         # Reduced across attention TP/CP, so every rank of a stage agrees.
         polls = poll_and_all_reduce_attn_cp_tp_group(
-            [req.disagg_kv_sender for req in (*transfer_queue, *held)],
+            [
+                *(req.disagg_kv_sender for req in (*transfer_queue, *held)),
+                *self._pp_pd_poll_early_transfers(early),
+            ],
             self.attn_cp_cpu_group,
             self.attn_tp_cpu_group,
         )
@@ -1030,7 +1081,8 @@ class SchedulerPPMixin:
             keys.append(req.pp_drain_vote_id)
         votes = self._pp_transfer_votes
         if votes is not None:
-            for key, poll in zip(keys, polls, strict=True):
+            early_keys = [req.pp_transfer_vote_id for req in early]
+            for key, poll in zip([*keys, *early_keys], polls, strict=True):
                 # A failure after a success vote (an abort) still wins.
                 if poll == KVPoll.Failed and votes.get(key) != 1:
                     votes[key] = 1
@@ -1047,6 +1099,17 @@ class SchedulerPPMixin:
         if get_parallel().attn_tp_size * get_parallel().attn_cp_size > 1:
             consensus = attn_cp_tp_broadcast_pyobj(consensus)
         return consensus
+
+    def _pp_pd_poll_early_transfers(
+        self: Scheduler, reqs: List[Req]
+    ) -> List[_EarlyTransfer]:
+        if not reqs:
+            return []
+        kv_manager = self.disagg_prefill_bootstrap_queue.kv_manager
+        return [
+            _EarlyTransfer(succeeded)
+            for succeeded in kv_manager.concluded_before_result(self, reqs)
+        ]
 
     def _pp_pd_trace_released_rows(self: Scheduler, released: List[Req]) -> None:
         """Log each released request's row-hold phases on the first stage."""

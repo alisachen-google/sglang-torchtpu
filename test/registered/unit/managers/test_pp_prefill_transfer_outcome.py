@@ -54,6 +54,19 @@ def _req(poll: KVPoll) -> SimpleNamespace:
     )
 
 
+class _KVManager:
+    """A backend that may end a transfer before the request's result point."""
+
+    def __init__(self) -> None:
+        self.ended: list[SimpleNamespace] = []
+
+    def on_forward_launched(self, scheduler, mb_id, batch, result):
+        return batch
+
+    def concluded_before_result(self, scheduler, reqs) -> list[bool]:
+        return [any(req is ended for ended in self.ended) for req in reqs]
+
+
 class _TPBroadcast:
     """attn_cp_tp_broadcast_pyobj over one stage's TP group, ranks called in
     order: every rank gets rank 0's object."""
@@ -89,6 +102,11 @@ class _Stage(SchedulerPPMixin):
         # Only attention TP rank 0 owns a vote store.
         self._pp_transfer_votes = _Votes(maps, rank) if tp_rank == 0 else None
         self._pp_next_vote_id = 0
+        self._pp_early_transfers = {}
+        self.kv_manager = _KVManager()
+        self.disagg_prefill_bootstrap_queue = SimpleNamespace(
+            kv_manager=self.kv_manager
+        )
         self._prev = prev
         self.parallel = SimpleNamespace(
             pp_size=len(maps),
@@ -107,13 +125,31 @@ class _Stage(SchedulerPPMixin):
         for req, poll in zip(self.disagg_prefill_transfer_queue, polls, strict=True):
             req.disagg_kv_sender = poll
 
+    def launch(self, mb_id: int, count: int = 1) -> list[SimpleNamespace]:
+        """Launch the final chunks of ``count`` requests in slot ``mb_id``."""
+        reqs = [_req(KVPoll.WaitingForInput) for _ in range(count)]
+        self._pp_pd_stage_ready(mb_id, reqs, None)
+        return reqs
+
+    def process_result(
+        self, mb_id: int, reqs: list[SimpleNamespace], poll: KVPoll
+    ) -> None:
+        """Slot ``mb_id``'s result point: ``reqs`` get to the transfer queue."""
+        for req in reqs:
+            req.disagg_kv_sender = poll
+        self.disagg_prefill_transfer_queue.extend(reqs)
+        self._pp_pd_pass_result_point(mb_id)
+
     def consensus(self) -> PPReleaseConsensus:
         rank = self.parallel.attn_tp_rank
         with (
             patch.object(
                 scheduler_pp_mixin,
                 "poll_and_all_reduce_attn_cp_tp_group",
-                side_effect=lambda senders, *groups: list(senders),
+                side_effect=lambda senders, *groups: [
+                    sender.poll() if hasattr(sender, "poll") else sender
+                    for sender in senders
+                ],
             ),
             patch.object(
                 scheduler_pp_mixin, "get_parallel", return_value=self.parallel
@@ -227,6 +263,107 @@ class TestPPPrefillTransferOutcomeConsensus(CustomTestCase):
         self.assertEqual(stages[0]._pp_transfer_votes.maps, [{1: 0}, {}])
 
 
+class TestPPPrefillVotesBeforeTheResultPoint(CustomTestCase):
+    """Early close: a later stage's transfer ends before the stage gets to the
+    request's result point, up to a pipeline pass after the first stage does."""
+
+    def _launched(self, num_stages: int = 3):
+        stages = _pipeline(*([] for _ in range(num_stages)))
+        return stages, [stage.launch(mb_id=4) for stage in stages]
+
+    def test_later_stages_vote_before_their_result_point(self):
+        stages, reqs = self._launched()
+        stages[0].process_result(4, reqs[0], S)
+        # The first stage's own transfer alone decides nothing.
+        self.assertEqual(stages[0].consensus(), {})
+        for stage, launched in zip(stages[1:], reqs[1:]):
+            stage.kv_manager.ended = launched
+        self.assertEqual(stages[2].consensus(), {0: False})
+        # Past their result points the vote stands, and the release ends it.
+        for stage, launched in zip(stages[1:], reqs[1:]):
+            stage.process_result(4, launched, S)
+            self.assertEqual(stage._pp_early_transfers, {})
+        released = stages[2].consensus()
+        self.assertEqual(released, {0: False})
+        for stage in stages:
+            stage._pp_pd_forget_transfer_votes(released)
+        self.assertEqual(stages[0]._pp_transfer_votes.maps, [{}, {}, {}])
+
+    def test_first_stage_decides_after_its_own_result_point(self):
+        """Every stage releases a request in the iteration of the decision, and
+        their result points share an iteration, so none releases before its own."""
+        stages, reqs = self._launched()
+        for stage, launched in zip(stages, reqs):
+            stage.kv_manager.ended = launched
+        self.assertEqual(stages[2].consensus(), {})
+        self.assertEqual(stages[0]._pp_transfer_votes.maps, [{0: 0}] * 3)
+        stages[0].process_result(4, reqs[0], S)
+        self.assertEqual(stages[0].consensus(), {0: False})
+
+    def test_no_early_vote_on_a_transfer_that_has_not_ended(self):
+        stages, reqs = self._launched(2)
+        stages[0].process_result(4, reqs[0], S)
+        self.assertEqual(stages[1].consensus(), {})
+        self.assertEqual(stages[0]._pp_transfer_votes.maps, [{0: 0}, {}])
+        stages[1].process_result(4, reqs[1], S)
+        self.assertEqual(stages[1].consensus(), {0: False})
+
+    def test_an_aborted_request_takes_its_early_vote_back(self):
+        """Its result point drops an aborted request instead of queueing it."""
+        stages, reqs = self._launched(2)
+        kept = [stage.launch(mb_id=5) for stage in stages]
+        for stage, aborted, other in zip(stages, reqs, kept):
+            stage.kv_manager.ended = [*aborted, *other]
+        stages[1].consensus()
+        self.assertEqual(stages[0]._pp_transfer_votes.maps, [{0: 0, 1: 0}] * 2)
+        for stage in stages:
+            stage.process_result(4, [], S)
+        self.assertEqual(stages[0]._pp_transfer_votes.maps, [{1: 0}] * 2)
+        for stage, other in zip(stages, kept):
+            stage.process_result(5, other, S)
+        self.assertEqual(stages[1].consensus(), {1: False})
+
+    def test_a_failure_after_an_early_vote_wins(self):
+        stages, reqs = self._launched(3)
+        stages[0].process_result(4, reqs[0], S)
+        stages[1].kv_manager.ended = reqs[1]
+        self.assertEqual(stages[1].consensus(), {})
+        stages[1].process_result(4, reqs[1], F)
+        stages[2].process_result(4, reqs[2], S)
+        self.assertEqual(stages[2].consensus(), {0: True})
+
+    def test_vote_ids_match_across_stages_and_with_queue_assigned_ones(self):
+        """A request takes its id at launch, one the backend never ends early on
+        first sight in the queue: the same order on every stage."""
+        stages = _pipeline([T], [T])
+        for stage in stages:
+            stage.consensus()
+            first, second = stage.launch(1, count=2), stage.launch(2)
+            self.assertEqual(
+                [
+                    req.pp_transfer_vote_id
+                    for req in (
+                        *stage.disagg_prefill_transfer_queue,
+                        *first,
+                        *second,
+                    )
+                ],
+                [0, 1, 2, 3],
+            )
+            stage.process_result(1, first, T)
+            stage.consensus()
+            self.assertEqual(stage._pp_next_vote_id, 4)
+
+    def test_a_backend_that_ends_nothing_early_is_not_asked(self):
+        (stage,) = _pipeline([S])
+        stage.disagg_prefill_bootstrap_queue = SimpleNamespace(
+            kv_manager=SimpleNamespace(on_forward_launched=lambda *args: ())
+        )
+        stage.launch(1)
+        self.assertEqual(stage._pp_early_transfers, {})
+        self.assertEqual(stage.consensus(), {0: False})
+
+
 class TestPPPrefillConsensusUnderAttentionTP(CustomTestCase):
     """Attention TP ranks reduce their polls; only rank 0 of each stage votes,
     and PP0's decision is broadcast to its TP ranks before it travels on."""
@@ -274,6 +411,19 @@ class TestPPPrefillConsensusUnderAttentionTP(CustomTestCase):
         stages = _tp_pipeline([S], [S])
         stages[1][0].consensus()
         self.assertEqual(stages[0][1].consensus(), {0: False})
+
+    def test_early_votes_come_from_rank_0(self):
+        stages = _tp_pipeline([], [])
+        for pp_stages in stages:
+            for stage in pp_stages:
+                stage.kv_manager.ended = stage.launch(3)
+        for stage in stages[1]:
+            self.assertEqual(stage.consensus(), {})
+        self.assertEqual(stages[0][0]._pp_transfer_votes.maps, [{0: 0}] * 2)
+        for pp_stages in stages:
+            for stage in pp_stages:
+                stage.process_result(3, [], S)
+        self.assertEqual(stages[0][0]._pp_transfer_votes.maps, [{}, {}])
 
     def test_forget_is_a_no_op_without_a_store(self):
         stages = _tp_pipeline([S], [S])

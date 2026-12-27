@@ -116,7 +116,8 @@ def test_only_final_chunks_of_raiden_requests_are_handed_over():
         pp_hidden_states_proxy_tensors=SimpleNamespace(tensors={"h": output})
     )
     transfer = _transfer(calls, stage_parts=True, swa=True)
-    FinalChunks(transfer).launched(_scheduler(), 0, batch, result)
+    # The result point sends a stage group's metadata, so none ends before it.
+    assert FinalChunks(transfer).launched(_scheduler(), 0, batch, result) == ()
     # Row 3 holds tokens 192..255: pages 48..51, the 8-token window pages 50..51.
     assert calls == [
         ("fence", output),
@@ -149,15 +150,16 @@ def test_early_close_closes_at_launch_and_on_the_last_stages_token_copy(monkeypa
     )
     batch = SimpleNamespace(reqs=[plain, logprobs])
     calls = []
-    FinalChunks(_transfer(calls, early_close=True)).launched(
+    # Every stage reports the same requests, whether or not they end early.
+    assert FinalChunks(_transfer(calls, early_close=True)).launched(
         _scheduler(rows), 1, batch, None
-    )
+    ) == [plain, logprobs]
     # Row 1 holds tokens 64..127: pages 16..19; row 2: pages 32..35.
     first, second = [16, 17, 18, 19], [32, 33, 34, 35]
     assert calls == [("close", 5, first, []), ("close", 6, second, [])]
     calls.clear()
     last = FinalChunks(_transfer(calls, pp_rank=1, early_close=True))
-    last.launched(_scheduler(rows), 1, batch, _NO_DRAFT)
+    assert last.launched(_scheduler(rows), 1, batch, _NO_DRAFT) == [plain, logprobs]
     assert calls == []
     last.tokens_copied(1, torch.tensor([11, 12]))
     assert calls == [("close", 5, first, [], b"3:11"), ("close", 6, second, [], b"")]
@@ -249,6 +251,7 @@ def test_prefill_loop_reports_launches_and_the_tokens_its_send_copied():
         return ["work"]
 
     kv_manager = Mock()
+    kv_manager.on_forward_launched.return_value = ()
     scheduler = SchedulerPPMixin()
     scheduler.pp_comm_stream_ctx = nullcontext()
     scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(kv_manager=kv_manager)
