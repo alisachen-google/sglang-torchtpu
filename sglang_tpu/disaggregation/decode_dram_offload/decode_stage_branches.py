@@ -148,13 +148,25 @@ class StagePush:
         return len(self.window_slots(page_size))
 
 
+def _store_bytes(costs: Sequence[int], pages: int, window_page_count: int) -> int:
+    """What the pools take, from the bytes of a full and of a window page."""
+    page_bytes, swa_bytes = costs
+    return pages * page_bytes + window_page_count * swa_bytes
+
+
 class StagePoolSet:
     """This decode rank's host-only pools, one per hosted stage and one more
     per hosted stage for sliding windows, and with a draft the stage's draft
     sidecar of each. They are built at the first push, when the stages'
     layouts are known, and every pool of every rank gets the same number of
     pages so that one page id serves all of them; a sidecar has the pages of
-    the pool it follows."""
+    the pool it follows.
+
+    The same pages cost the ranks different bytes: the one that hosts the
+    last stage also keeps the draft's KV. ``budget_bytes`` is therefore a
+    rank's share of its host's budget, and what a rank does not need the
+    others of the host use. Sized by the largest rank instead, seven of eight
+    ranks left 13 of their 72 GB unused (Muse Spark behind a PP8 prefill)."""
 
     def __init__(
         self,
@@ -233,15 +245,20 @@ class StagePoolSet:
                 if is_swa == swa
             )
 
-        page_bytes = lockstep.max(cost(False))
-        swa_bytes = lockstep.max(cost(True) if window_pages else 0)
-        # A rank that hosts no stage reports zero; the largest rank sizes all.
-        pages, windows = size_store(
-            budget_bytes=self._budget_bytes,
-            page_bytes=max(page_bytes, 1),
-            window_page_bytes=swa_bytes,
-            window_pages=window_pages if swa_bytes else 0,
-            pages_per_window_page=self._pages_per_window_page,
+        mine = [cost(False), cost(True) if window_pages else 0]
+        hosts = lockstep.host_totals(mine)
+        has_windows = any(swa_bytes for _, (_, swa_bytes) in hosts)
+        # The fullest host sizes all. One whose ranks hold no stage reports
+        # zero bytes and has room for any number of pages.
+        pages, windows = min(
+            size_store(
+                budget_bytes=self._budget_bytes * ranks,
+                page_bytes=max(page_bytes, 1),
+                window_page_bytes=swa_bytes,
+                window_pages=window_pages if has_windows else 0,
+                pages_per_window_page=self._pages_per_window_page,
+            )
+            for ranks, (page_bytes, swa_bytes) in hosts
         )
         error = None
         if pages < 1 or (window_pages and windows < 1):
@@ -261,14 +278,17 @@ class StagePoolSet:
             return None
         self.sizes = (pages, windows)
         logger.info(
-            "[dram-offload] stage store ready on rank %d: stages %s, %d pages "
-            "(%d bytes each on the largest rank), %d windows of %d pages",
+            "[dram-offload] stage store ready on rank %d: stages %s, %d pages, "
+            "%d windows of %d pages; %.1f GiB on this rank, %.1f GiB on the "
+            "fullest host",
             self.rank,
             sorted(parts),
             pages,
-            page_bytes,
             windows,
             window_pages,
+            _store_bytes(mine, pages, windows * window_pages) / 2**30,
+            max(_store_bytes(row, pages, windows * window_pages) for _, row in hosts)
+            / 2**30,
         )
         return self.sizes
 

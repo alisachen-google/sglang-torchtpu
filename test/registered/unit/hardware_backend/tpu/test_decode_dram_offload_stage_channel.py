@@ -15,6 +15,7 @@ from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.disaggregation.decode_dram_offload.decode_stage_branches import (
     stage_transfer_id,
 )
+from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import RankLockstep
 from sglang_tpu.disaggregation.raiden.serde import (
     PrefixPull,
     PrefixReady,
@@ -324,7 +325,7 @@ class TestAnnouncementNamesWhatAPushBrings(CustomTestCase):
                     budget_bytes=1 << 30,
                     build_pool=lambda layout, pages: built.append(layout) or object(),
                 )
-                lockstep = SimpleNamespace(max=lambda value: value, all=bool)
+                lockstep = RankLockstep()
                 self.assertIsNotNone(
                     pools.build({stage: announced}, window_pages=2, lockstep=lockstep)
                 )
@@ -351,7 +352,7 @@ class TestAnnouncementNamesWhatAPushBrings(CustomTestCase):
             budget_bytes=1 << 30,
             build_pool=lambda layout, pages: object(),
         )
-        lockstep = SimpleNamespace(max=lambda value: value, all=bool)
+        lockstep = RankLockstep()
         pools.build({stage: other}, window_pages=2, lockstep=lockstep)
         # Built without the draft's window sidecar, offered a part with one.
         self.assertRegex(

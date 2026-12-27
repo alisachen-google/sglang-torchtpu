@@ -325,14 +325,25 @@ def _stage_votes(manager: Any) -> Any:
 
 
 def _stage_pages_per_window_page(cache: Any, page_size: int) -> int:
-    """Full pages the stage store holds per page of sliding window. The
-    prefill keeps, and pushes, one window every resume stride of a branch."""
+    """Full pages the stage store holds per page of sliding window.
+
+    A pushed branch brings one window every resume stride, the window at its
+    end and the one where the turn before ended, so a store needs more windows
+    than its pages have strides: three quarters of a stride each. Short of
+    windows it is short of everything: a branch whose windows were given back
+    keeps its pages, and no request can resume from them. Replayed on an hour
+    of AgentX at 96 lanes (Muse Spark, stride 128 pages), a store of 59K pages
+    that never ran out of windows used one for every 96 to 102 pages. With one
+    for every 128 all were taken from minute 15 on, and a sixth of the tokens
+    the prefill computed after that were still stored on the decode."""
     configured = tpu_envs.SGLANG_PD_OFFLOAD_STAGE_PAGES_PER_WINDOW_PAGE.get()
     if configured:
         return configured
     window = window_tokens(cache, page_size)
     stride = srt_envs.SGLANG_HICACHE_SWA_RESUME_STRIDE.get()
-    return max(DEFAULT_PAGES_PER_WINDOW_PAGE, stride // window if window else 0)
+    return max(
+        DEFAULT_PAGES_PER_WINDOW_PAGE, 3 * stride // (4 * window) if window else 0
+    )
 
 
 def _owned_rooms(decode_queue: Any) -> set:
