@@ -161,14 +161,14 @@ class BufferedHandoff:
         pass
 
 
-def stage(fabric, rank, mode, schedule, handoff=None):
+def stage(fabric, rank, mode, schedule, handoff=None, depth=1):
     """One stage's scheduler and its hand-off, by default the lockstep wave."""
     scheduler = SchedulerPPMixin()
     # Every stage shares this process, so each thread reads its own topology.
     scheduler.test_parallel = SimpleNamespace(
         pp_size=fabric.size,
         pp_rank=rank,
-        pp_async_batch_depth=1,
+        pp_async_batch_depth=depth,
         enable_dsa_prefill_context_parallel=False,
         attn_tp_size=1,
         attn_cp_size=1,
@@ -213,7 +213,7 @@ def stage(fabric, rank, mode, schedule, handoff=None):
         device=torch.device("cpu"),
         launcher=lambda x: fabric.launch(rank, x),
     )
-    scheduler._pp_init_wave = lambda: TpuPipelineTransport(wave, fabric.size + 1)
+    scheduler._pp_init_wave = lambda: TpuPipelineTransport(wave, fabric.size + depth)
     scheduler._pp_send_pyobj_to_next_stage = lambda data, async_send=False: fabric.send(
         rank, "raw", data
     )
@@ -514,6 +514,50 @@ class TestMultiStageBufferedHandoff(unittest.TestCase):
                 # before that iteration counts.
                 self.assertGreaterEqual(len(kept[rank]), self.STEPS - 9)
                 self.assertEqual(set(kept[rank]), {scheduler.pp_loop_size - 1})
+
+    def test_a_deeper_loop_puts_more_forwards_in_the_pipeline(self):
+        """The last stage launches a forward only once the first stage is as far
+        ahead as its loop allows: seven forwards are then launched on the first
+        stage and not on the last, and one more for each step of depth."""
+        size = 8
+        for depth, ahead in ((1, 7), (2, 8), (3, 9)):
+            with self.subTest(depth=depth):
+                fabric = Fabric(size)
+                schedule = [ForwardMode.EXTEND] * self.STEPS
+                stages = [
+                    stage(
+                        fabric,
+                        rank,
+                        DisaggregationMode.PREFILL,
+                        schedule,
+                        handoff=BufferedHandoff(rank),
+                        depth=depth,
+                    )
+                    for rank in range(size)
+                ]
+                launched = [0]
+                first, last = stages[0][0], stages[-1][0]
+                launch_first, launch_last = first.run_batch, last.run_batch
+
+                def counted_launch(current, proxy):
+                    launched[0] = current.ordinal + 1
+                    return launch_first(current, proxy)
+
+                def held_launch(current, proxy):
+                    needed = min(current.ordinal + ahead, self.STEPS)
+                    fabric.wait_for(
+                        lambda: launched[0] >= needed, size - 1, f"{needed} launches"
+                    )
+                    return launch_last(current, proxy)
+
+                first.run_batch, last.run_batch = counted_launch, held_launch
+                threads = run_loops(fabric, [scheduler for scheduler, _ in stages])
+                self.assertFalse(any(thread.is_alive() for thread in threads))
+                self.assertEqual(fabric.errors, [])
+                self.assertEqual(fabric.done, set(range(size)))
+                self.assertEqual(
+                    [handoff.forwards for _, handoff in stages], [self.STEPS] * size
+                )
 
     def test_only_the_buffered_handoff_relays_at_once(self):
         """The host channel and the wave pass outputs on in the next iteration,

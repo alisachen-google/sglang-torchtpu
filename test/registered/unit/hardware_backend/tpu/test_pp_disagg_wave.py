@@ -215,7 +215,7 @@ def run_loop(
 
     scheduler._pp_commit_send_output_work_and_preprocess_output_tensors = preprocess
     scheduler._pp_send_output_to_next_stage = Mock(
-        side_effect=lambda *args: record("deferred") or []
+        side_effect=lambda slot, mbs, *args: record("deferred", mbs[slot]) or []
     )
 
     def launch(mb_id, cur_batch, proxy, metadata, queue):
@@ -321,6 +321,24 @@ class TestDisaggregatedBufferedHandoff(unittest.TestCase):
                     wave_order = self._hand_off_before_results(wave_events)
                     self.assertTrue(wave_order)
                     self.assertFalse(any(wave_order), wave_order)
+
+    def test_last_stage_sends_the_outputs_of_the_previous_launch_at_any_depth(self):
+        for mode, forward in (
+            (DisaggregationMode.PREFILL, ForwardMode.EXTEND),
+            (DisaggregationMode.DECODE, ForwardMode.DECODE),
+        ):
+            for depth in (1, 3):
+                with self.subTest(mode=mode, depth=depth):
+                    schedule = [batch(forward) for _ in range(9)] + [None] * 12
+                    _, handoff, _, events = run_loop(
+                        mode, schedule, 3, handoff="buffered", depth=depth
+                    )
+                    handoff.close()
+                    sent = [value for _, name, value in events if name == "deferred"]
+                    self.assertEqual(len(sent), len(schedule))
+                    # An iteration without a forward still sends the last one's.
+                    for step, value in enumerate(sent):
+                        self.assertIs(value, schedule[step - 1] if step else None)
 
 
 class TestDisaggregatedWave(unittest.TestCase):
