@@ -380,6 +380,51 @@ class TestRuntimeEnvironment(unittest.TestCase):
         with mock.patch.dict(os.environ, pp), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(agentic.main(["prefill", "24", "--dry-run"]), 0)
 
+    def test_agentx_pp_long_store_decode_overlay(self):
+        import contextlib
+        import io
+        import json
+        import os
+        from pathlib import Path
+        from unittest import mock
+
+        from benchmark.tpu.recipe.configs.muse_spark import agentic
+        from sglang_tpu.disaggregation.decode_dram_offload.stage_layout_store import (
+            size_store,
+        )
+
+        path = Path(agentic.__file__).with_name("pp8_long_store.json")
+        overlay = json.loads(path.read_text())
+        overrides = {
+            "MUSE_PD_PREFILL_TP8": "1",
+            "MUSE_PD_PREFILL": "pp",
+            "MUSE_PD_PROFILE": "12:4:64",
+            "MUSE_PD_ARGS_JSON": json.dumps(overlay["server_args"]),
+            "MUSE_PD_ENV_JSON": json.dumps(overlay["runtime_env"]),
+        }
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, overrides), contextlib.redirect_stdout(output):
+            self.assertEqual(agentic.main(["decode", "96", "--dry-run"]), 0)
+        decode = json.loads(output.getvalue())
+        args, env = decode["server_args"], decode["runtime_env"]
+        self.assertEqual(args["hicache_size"], 6)
+        self.assertEqual(env["SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM"], "1")
+
+        mib = 2**20
+        pages, windows = size_store(
+            budget_bytes=int(env["SGLANG_PD_OFFLOAD_STAGE_STORE_GB"]) * 2**30,
+            page_bytes=mib,
+            window_page_bytes=7 * mib,
+            window_pages=8,
+            pages_per_window_page=int(
+                env["SGLANG_PD_OFFLOAD_STAGE_PAGES_PER_WINDOW_PAGE"]
+            ),
+        )
+        self.assertEqual((pages, windows), (59424, 619))
+        # Seven ordinary ranks and the last stage with its draft sidecar.
+        buffer_mib = 8 * pages + (7 * 3 + 7) * windows * 8
+        self.assertLessEqual(buffer_mib, 600 * 1024)
+
 
 if __name__ == "__main__":
     unittest.main()

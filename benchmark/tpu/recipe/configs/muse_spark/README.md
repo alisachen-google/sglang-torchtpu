@@ -59,3 +59,46 @@ python3 -m benchmark.tpu.recipe.configs.muse_spark.windowed_draft
 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     python3 -m benchmark.tpu.launch_server --config recipe/configs/muse_spark/agentx_c22.py
 ```
+
+## PP8 long-context store trial
+
+`pp8_long_store.json` is a **decode-only override** for the experimental
+one-PP8-prefill, two-TP8-decode AgentX run at 96 concurrent clients. Apply it
+to both decode hosts. Keep the standard recipe defaults for other workloads.
+This profile assumes the integrated engine that releases completed decode
+requests, PP stage partition `8,8,8,8,8,8,8,6`, a bf16 draft, 256-token
+pages and an eight-page sliding window. The decode's own 6 GiB per-rank
+HiCache is intentionally small. Do not use this profile for a decode that
+retains finished requests.
+
+On long replays a decoder can still hold a full prefix after the sliding
+window that made it usable has been evicted. The profile gives each window
+page 12 full pages. At the measured largest rank costs of 1 MiB per full
+page and 7 MiB per window page, the store fits 59,424 full pages and 619
+windows. The previous experiment at 72 GiB and 16 pages had 51,200 pages
+and 400 windows. The setting is a budget on the largest rank. Seven ranks
+use 3 MiB per window page and one uses 7 MiB, so the new page buffers total
+about 600 GiB per decode host before HiCache, model and runtime overhead.
+
+From the repository root, preview the overlay on an existing PP decode
+configuration. The subshell keeps these settings local and preserves unrelated
+JSON overrides. Use the same merge in the decode launcher.
+
+```bash
+(
+  set -eu
+  store=benchmark/tpu/recipe/configs/muse_spark/pp8_long_store.json
+  empty='{}'
+  export MUSE_PD_PREFILL_TP8=1 MUSE_PD_PREFILL=pp
+  args=$(jq -c --argjson old "${MUSE_PD_ARGS_JSON:-$empty}" '$old + .server_args' "$store")
+  env_json=$(jq -c --argjson old "${MUSE_PD_ENV_JSON:-$empty}" '$old + .runtime_env' "$store")
+  MUSE_PD_ARGS_JSON="$args" MUSE_PD_ENV_JSON="$env_json" \
+    python3 -m benchmark.tpu.recipe.configs.muse_spark.agentic decode 96 --dry-run
+)
+```
+
+Check the logged page and window counts on each decode, exercise real
+host-to-device recall and verify output accuracy before benchmarking.
+Monitor resident memory through a full hour. A short run can end before
+the store fills. Measure actual PP0 new tokens and decode window misses
+alongside client throughput and P90 interactivity.

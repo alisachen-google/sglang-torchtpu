@@ -1,0 +1,9 @@
+{
+  "server_args": {
+    "hicache_size": 6
+  },
+  "runtime_env": {
+    "SGLANG_PD_OFFLOAD_STAGE_STORE_GB": "92",
+    "SGLANG_PD_OFFLOAD_STAGE_PAGES_PER_WINDOW_PAGE": "12"
+  }
+}
