@@ -8,8 +8,10 @@ import importlib.util
 import random
 import sys
 import unittest
+from array import array
 from collections import Counter
 from pathlib import Path
+from unittest.mock import patch
 
 try:
     from sglang.test.ci.ci_register import register_cpu_ci
@@ -202,6 +204,28 @@ class TestLandingAndRecall(unittest.TestCase):
         again = store.reserve("s", _tokens(1, 2), with_window=True)
         self.assertEqual(again.new_pages, [1])
         _check(self, store, [again])
+
+    def test_a_prompt_is_hashed_once_for_all_that_is_asked_of_it(self):
+        """The decode loop asks for every arriving prompt what the store holds
+        of it, and with the trace on why: hashing a long prompt takes
+        milliseconds, during which no step is launched."""
+        store = StageLayoutStore(page_size=PAGE, pages=8)
+        _land(store, "s", _tokens(1, 2))
+        with patch.object(
+            store_module, "_page_digests", wraps=store_module._page_digests
+        ) as hashed:
+            for prompt, held in (
+                (array("q", _tokens(1, 2, 3)), 2),
+                (array("q", _tokens(1, 9)), 1),
+                (_tokens(1, 2), 2),
+            ):
+                hashed.reset_mock()
+                self.assertEqual(store.match("s", prompt).num_pages, held)
+                self.assertEqual(store.explain("s", prompt)["stored_pages"], held)
+                hashed.assert_called_once()
+                # The same tokens under another scope are another prompt.
+                self.assertIsNone(store.match("other", prompt))
+                self.assertEqual(hashed.call_count, 2)
 
     def test_partial_pages_are_refused(self):
         store = StageLayoutStore(page_size=PAGE, pages=4)

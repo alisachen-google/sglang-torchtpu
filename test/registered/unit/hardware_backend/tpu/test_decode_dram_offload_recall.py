@@ -62,6 +62,7 @@ from sglang_tpu.disaggregation.raiden.dram_offload_channel import (
     PrefixRegistration,
 )
 from sglang_tpu.disaggregation.raiden.serde import PullReq
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.testing.decode_dram_offload import (
     DECODE_ADDR,
     FULL,
@@ -639,6 +640,36 @@ class TestDecodeQueueHooks(DecodeQueueHooksFixture, CustomTestCase):
                     )
                 offer.assert_not_called()
                 upstream.assert_called_once()
+
+    def test_behind_a_pipeline_prefill_the_prompt_is_offered_as_it_is_held(self):
+        """The store gets the packed array the request holds, up to the last
+        whole page it can offer. A list of a long prompt's tokens takes longer
+        to make and to pack again than the prompt takes to hash, and the decode
+        loop waits for it at every arrival."""
+        prompt = array("q", range(20))
+        req = SimpleNamespace(
+            origin_input_ids=prompt, bootstrap_room=7, extra_key=None, cache_salt="t"
+        )
+        offload = SimpleNamespace(source=MagicMock())
+        upstream = MagicMock()
+        with (
+            tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.override(True),
+            patch.object(dram_offload_hooks, "_extension", return_value=offload),
+        ):
+            dram_offload_hooks._send_kv_metadata(
+                upstream,
+                MagicMock(),
+                SimpleNamespace(req=req),
+                [1, 2],
+                8,
+                decode_prefix_len=0,
+            )
+        offload.source.offer_stage_prefix.assert_called_once_with(
+            room=7, tokens=prompt[:16], scope=(None, "t")
+        )
+        offered = offload.source.offer_stage_prefix.call_args.kwargs["tokens"]
+        self.assertIsInstance(offered, array)
+        upstream.assert_called_once()
 
     def test_decode_caches_its_own_requests_only_where_it_serves_from_chips(self):
         # Behind a pipeline-parallel prefill (its extension serves from the

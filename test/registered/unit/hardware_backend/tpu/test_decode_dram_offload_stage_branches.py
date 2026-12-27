@@ -14,6 +14,7 @@ import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 try:
     from sglang.test.ci.ci_register import register_cpu_ci
@@ -693,6 +694,19 @@ class TestOffers(unittest.TestCase):
         for store in decode.stores():
             self.assertEqual(store.match((None, None), _tokens(1, 2)).pages, [0, 1])
             self.assertIsNone(store.match((None, None), _tokens(3, 4)))
+
+    def test_the_trace_does_not_hash_the_prompt_again(self):
+        decode = _Decode(ranks=1, stages=2)
+        decode.land(1, _tokens(1, 2))
+        tracer = decode.receivers[0].tracer = MagicMock()
+        with patch.object(
+            store_module, "_page_digests", wraps=store_module._page_digests
+        ) as hashed:
+            self._offer(decode, 42, _tokens(1, 2, 3))
+        hashed.assert_called_once()
+        self.assertEqual(decode.channels[0].offered, {42: ([0, 1], [])})
+        offer = tracer.emit.call_args.kwargs
+        self.assertEqual((offer["offered_pages"], offer["stored_pages"]), (2, 2))
 
     def test_nothing_stored_nothing_offered(self):
         decode = _Decode(ranks=2, stages=2)
