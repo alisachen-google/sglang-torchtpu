@@ -22,7 +22,7 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     HiCacheRestoreResult,
 )
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
-from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator
+from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator, TransferBackend
 from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import ReqKvInfo
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -45,6 +45,40 @@ def _run_as_single_rank(test: unittest.TestCase) -> None:
     world_size = patch("torch.distributed.get_world_size", return_value=1)
     world_size.start()
     test.addCleanup(world_size.stop)
+
+
+class TestDecodeMetadataCapacity(CustomTestCase):
+    def test_transfer_can_use_a_row_before_decode_fills_its_batch(self):
+        pool = SimpleNamespace(size=12, pre_alloc_size=24)
+        allocator = ReqToMetadataIdxAllocator.for_decode(
+            pool, TransferBackend.TPU_SYNC, multiplier=2
+        )
+        ids = [allocator.alloc() for _ in range(36)]
+        self.assertEqual(sorted(ids), list(range(36)))
+        self.assertIsNone(allocator.alloc())
+        allocator.free(ids[-1])
+        self.assertEqual(allocator.alloc(), ids[-1])
+        self.assertEqual(allocator.available_size(), 0)
+
+    def test_keep_existing_headroom_and_other_transports(self):
+        pool = SimpleNamespace(size=12, pre_alloc_size=24)
+        for backend, multiplier, expected in (
+            (TransferBackend.TPU_SYNC, 8, 96),
+            (TransferBackend.MOONCAKE, 2, 24),
+            (TransferBackend.NIXL, 2, 24),
+        ):
+            with self.subTest(backend=backend):
+                allocator = ReqToMetadataIdxAllocator.for_decode(
+                    pool, backend, multiplier=multiplier
+                )
+                self.assertEqual(allocator.size, expected)
+        pool.pre_alloc_size = 0
+        self.assertEqual(
+            ReqToMetadataIdxAllocator.for_decode(
+                pool, TransferBackend.TPU_SYNC, multiplier=2
+            ).size,
+            24,
+        )
 
 
 class TestHiCacheReceiverCapabilityProxy(CustomTestCase):
