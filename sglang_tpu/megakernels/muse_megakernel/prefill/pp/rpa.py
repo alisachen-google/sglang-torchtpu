@@ -24,7 +24,7 @@ from sglang_tpu.megakernels.muse_megakernel.prefill.sptp import rpa as sprpa
 #   Per-bkv KV + temp VMEM (kv_in_vref x3 + loaded K/V + vt_scratch + s/p chunk):
 #     bkv=1024 (kc=1024): 1.125 + 0.25  + 0      + 1.50 = 2.875  -> 30.19 MiB (33.81 MiB headroom)
 #     bkv=1536 (kc=1536): 1.500 + 0.375 + 0      + 2.25 = 4.125  -> 31.44 MiB (32.56 MiB headroom)
-#     bkv=2048 (kc=1024): 1.875 + 0.50  + 0.3125 + 1.50 = 4.1875 -> 31.50 MiB (32.50 MiB headroom)
+#     bkv=2048 (kc=2048): 1.875 + 0.50  + 0.3125 + 3.00 = 5.6875 -> 33.00 MiB (31.00 MiB headroom)
 #     bkv=4096 (kc=1024): 3.375 + 1.00  + 0.625  + 1.50 = 6.500  -> 33.81 MiB (30.19 MiB headroom)
 # All four choices keep >= 30 MiB VMEM headroom and <= 4 tri_offsets.
 GLOBAL_BQ = 1024
@@ -156,6 +156,11 @@ def pp_rpa_configs(
             skip_zero_roll_stitch=skip_zero_roll_stitch,
             out_head_norm_eps=out_head_norm_eps,
             skip_pad_q_group=DEFAULT_SKIP_PAD_Q_GROUP,
+            # A 2048-key score tile costs an extra 1.5 MiB at 256 lanes.
+            # The largest global block needs that space for its KV buffers.
+            transposed_key_chunk_cap=(
+                GLOBAL_BQ if sliding_window is None and blocks[1] == 4096 else None
+            ),
             transposed_kv_loop=use_streams,
             transposed_streams_fused=use_streams,
             transposed_valu_exp2_every=valu_exp2_every if use_streams else 0,

@@ -124,6 +124,7 @@ OPT_IN_SERVE_DEFAULTS = {
     "transposed_streams_fused": False,
     "transposed_valu_exp2_every": 0,
     "transposed_stream_piece": 32,
+    "transposed_key_chunk_cap": None,
     "guard_new_kv": False,
     "kv_cache_row0": None,
     "dynamic_kv_cache_row0": False,
@@ -210,6 +211,8 @@ class ServingConfigs:
     # new-KV pages cannot propagate through 0.0 * NaN. Defaults to True for
     # SEQ_ALONG_LANE and False for HEAD_ALONG_SUBLANE.
     mask_invalid_v: bool | None = None
+    # Limit the live QK scores and PV probabilities on no-max tiles.
+    transposed_key_chunk_cap: int | None = None
 
     def __post_init__(self):
         if self.cache_only and self.attention_scope == AttentionScope.FULL:

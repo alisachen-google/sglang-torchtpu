@@ -99,7 +99,7 @@ def test_global_blocks_rejects_invalid_values(monkeypatch, bad_bkv):
     [
         (1024, 1024, (0,), False),
         (1536, 1536, (-512, 0, 512, 1024), False),
-        (2048, 1024, (0, 1024), True),
+        (2048, 2048, (0, 1024), True),
         (4096, 1024, (0, 1024, 2048, 3072), True),
     ],
 )
@@ -114,7 +114,8 @@ def test_global_bkv_configs_vmem_and_tri_offsets(
         assert cfgs.serve.kv_cache_row0 is None
         assert cfgs.use_vt_scratch is expected_vt_scratch
         assert cfgs.vt_scratch_shape == (80, bkv)
-        assert transposed._key_chunk_size(bkv) == expected_kc
+        cap = transposed._key_chunk_cap(cfgs)
+        assert transposed._key_chunk_size(bkv, cap) == expected_kc
         assert transposed.tri_offsets(cfgs) == expected_tri
 
         # Exact TPU7x 64 MiB VMEM accounting: every supported bkv retains >= 30 MiB headroom.
@@ -145,6 +146,27 @@ def test_global_bkv_configs_vmem_and_tri_offsets(
             f"bkv={bkv}: peak={peak_bytes / 2**20:.2f} MiB, "
             f"headroom={headroom_bytes / 2**20:.2f} MiB"
         )
+
+
+def test_global_chunk_limit_is_local_to_pp():
+    with _tpu7x_info():
+        pp = _muse_pp_cfg(4096)
+        unbounded = dataclasses.replace(
+            pp, serve=dataclasses.replace(pp.serve, transposed_key_chunk_cap=None)
+        )
+        assert transposed._key_chunk_cap(unbounded) == 2048
+        assert transposed._key_chunk_cap(pp) == 1024
+        swa = _muse_pp_cfg(1024, sliding_window=2048)
+        assert swa.serve.transposed_key_chunk_cap is None
+
+
+@pytest.mark.parametrize("cap", [0, -128, 64, 384])
+def test_invalid_chunk_limit(cap):
+    with _tpu7x_info():
+        cfg = _muse_pp_cfg(4096)
+        serve = dataclasses.replace(cfg.serve, transposed_key_chunk_cap=cap)
+        with pytest.raises(ValueError, match="Key chunk cap"):
+            transposed._key_chunk_cap(dataclasses.replace(cfg, serve=serve))
 
 
 def test_dynamic_kv_cache_row0_metadata_and_validation():
