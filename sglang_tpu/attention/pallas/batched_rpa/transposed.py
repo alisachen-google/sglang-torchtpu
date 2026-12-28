@@ -432,6 +432,19 @@ def _key_chunk_size(bkv: int, cap: int = _NO_MAX_KEY_CHUNK_CAP) -> int:
     return bkv // n_chunks
 
 
+def _key_chunk_cap(cfgs: configs.RpaConfigs) -> int:
+    """Bound temporary scores without changing the KV block or page schedule."""
+    cap = cfgs.serve.transposed_key_chunk_cap
+    if cap is None:
+        return _NO_MAX_KEY_CHUNK_CAP
+    if cap <= 0 or cap % TRI_CHUNK or cfgs.bkv_sz % cap:
+        raise ValueError(
+            f"Key chunk cap {cap} must be a positive multiple of {TRI_CHUNK} "
+            f"dividing the KV block of {cfgs.bkv_sz} keys."
+        )
+    return min(cap, _NO_MAX_KEY_CHUNK_CAP)
+
+
 def tile(
     step: jax.Array,
     k: jax.Array,  # [1, KV, aligned_kv_head_dim, bkv] fp8
@@ -509,7 +522,7 @@ def tile(
     # and probabilities stay bounded in VMEM/VREGs, and drop the running max, its
     # reduction and the alpha rescale. store_tile() clears acc after each finished
     # q block, so skipped groups keep acc == 0.
-    kc = _key_chunk_size(bkv)
+    kc = _key_chunk_size(bkv, _key_chunk_cap(cfgs))
     group_tokens = skip_group_tokens(cfgs)
     assert cfgs.bq_sz % group_tokens == 0 and group_tokens % cfgs.bq_c_sz == 0, (
         cfgs.bq_sz,
@@ -1230,14 +1243,15 @@ def tile_tri(
 ):
     """The unshifted streaming tile of a masked tile with a static first query minus first
     key (rel): each compute block scores only its visible key range, one QK and one PV
-    matmul (chunked at kc when the visible span exceeds _NO_MAX_KEY_CHUNK_CAP), with an
+    matmul (chunked at kc when the visible span exceeds the configured cap), with an
     additive mask on the boundary chunks (shared static patterns)."""
     assert cfgs.serve.no_max
     heads = cfgs.aligned_num_q_heads_per_kv_head
     lanes = cfgs.bq_c_sz * heads
     w = cfgs.model.sliding_window
     c = TRI_CHUNK
-    kc = _key_chunk_size(cfgs.bkv_sz)
+    cap = _key_chunk_cap(cfgs)
+    kc = _key_chunk_size(cfgs.bkv_sz, cap)
     biases = {}
 
     def bias(d0: int) -> jax.Array:
@@ -1264,7 +1278,7 @@ def tile_tri(
         for bq_start, (a, b, masked) in blocks:
             cs = slice(bq_start * heads, bq_start * heads + lanes)
             qt = qt_ref[kv_head, :, cs]
-            if b - a <= _NO_MAX_KEY_CHUNK_CAP:
+            if b - a <= cap:
                 spans = ((a, b),)
             else:
                 spans = tuple((s0, min(b, s0 + kc)) for s0 in range(a, b, kc))

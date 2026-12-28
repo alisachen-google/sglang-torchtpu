@@ -563,7 +563,9 @@ def test_streams_fused_math_pipeline_matches_phase1_and_f32_ref(bkv, piece, valu
     qt_hilo = jnp.concatenate([hi, lo], axis=0)  # [2 * hd, 256]
 
     # Phase 1 reference (chunked at kc, exact jnp.exp2 in f32->bf16 matching TPU EUP).
-    kc = transposed._key_chunk_size(bkv)
+    with _tpu7x_info():
+        cap = transposed._key_chunk_cap(_muse_pp_cfg(bkv))
+    kc = transposed._key_chunk_size(bkv, cap)
     kq = jnp.concatenate([k_fp8, k_fp8], axis=0)
     acc_p1 = jnp.zeros((80, lanes), jnp.float32)
     for c0 in range(0, bkv, kc):
@@ -757,9 +759,9 @@ def test_rpa_kernel_allocates_acc_refs_once_at_top_level(bkv, piece, expected_en
 
     def _walk_nested(obj):
         nonlocal nested_acc_refs
-        if hasattr(obj, "jaxpr"):
-            _walk_nested(obj.jaxpr)
-        elif hasattr(obj, "eqns"):
+        # A plain Jaxpr can expose itself as .jaxpr. Inspect equations
+        # first so the traversal reaches nested kernels on those versions.
+        if hasattr(obj, "eqns"):
             for sub in obj.eqns:
                 name = sub.primitive.name
                 if name == "dot_general" or "matmul" in name:
@@ -770,6 +772,8 @@ def test_rpa_kernel_allocates_acc_refs_once_at_top_level(bkv, piece, expected_en
                     nested_acc_refs += 1
                 for val in sub.params.values():
                     _walk_nested(val)
+        elif hasattr(obj, "jaxpr"):
+            _walk_nested(obj.jaxpr)
         elif isinstance(obj, (tuple, list)):
             for item in obj:
                 _walk_nested(item)
@@ -799,6 +803,7 @@ def test_rpa_kernel_allocates_acc_refs_once_at_top_level(bkv, piece, expected_en
         (1024, 64, 0, 128),
         (1024, 32, -309, 64),
         (2048, 32, -904, 256),
+        (4096, 32, -2100, 128),
     ],
 )
 def test_mxu_tile_loop_causal_mask_math_matches_phase1(bkv, piece, offset, bq_start):
@@ -829,7 +834,9 @@ def test_mxu_tile_loop_causal_mask_math_matches_phase1(bkv, piece, offset, bq_st
     qt_hilo = jnp.concatenate([hi, lo], axis=0)
 
     # Phase 1 reference masked chunk (full [bkv, 256] q_kv_diff).
-    kc = transposed._key_chunk_size(bkv)
+    with _tpu7x_info():
+        cap = transposed._key_chunk_cap(_muse_pp_cfg(bkv))
+    kc = transposed._key_chunk_size(bkv, cap)
     kq = jnp.concatenate([k_fp8, k_fp8], axis=0)
     kv_iota_full = jax.lax.broadcasted_iota(jnp.int32, (bkv, lanes), 0)
     q_iota_full = jax.lax.broadcasted_iota(jnp.int32, (bkv, lanes), 1) // heads
