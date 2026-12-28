@@ -310,6 +310,42 @@ class _Stage:
 
 
 class TestLoadAhead(CustomTestCase):
+    def test_logprob_boundary_prevents_speculative_load(self):
+        stage = _Stage()
+        stage.req.return_logprob = True
+        stage.req.logprob_start_len = 0
+        self.assertEqual(stage.step([stage.req]), 0)
+        self.assertEqual(stage.controller.ack_load_queue, [])
+
+    def test_next_chunk_keeps_room_before_any_eviction(self):
+        stage = _Stage()
+        stage.load_ahead.reserve_tokens = 4 * SEQ
+        before = _evicted(stage.cache, stage.leaves)
+        self.assertEqual(stage.step([stage.req]), 0)
+        self.assertEqual(stage.load_ahead.num_quota_skips, 1)
+        self.assertEqual(stage.load_ahead.num_pins, 0)
+        self.assertEqual(_evicted(stage.cache, stage.leaves), before)
+
+    def test_shared_and_separate_swa_are_budgeted(self):
+        full = SimpleNamespace(available_size=lambda: 96, held_pages=object())
+        swa = SimpleNamespace(
+            available_size=lambda: 31, held_pages=object(), _pages_per_id=2
+        )
+        alloc = SimpleNamespace(full_attn_allocator=full, swa_attn_allocator=swa)
+        cache = SimpleNamespace(
+            token_to_kv_pool_allocator=alloc,
+            page_size=8,
+            full_evictable_size=lambda: 0,
+            window_evictable_size=lambda pool: 0,
+        )
+        match = SimpleNamespace(host_hit_length=48, window_host_hit_lengths={"swa": 16})
+        self.assertEqual(load_ahead_module._quota(cache, match, 16), 0)
+        swa.available_size = lambda: 32
+        self.assertEqual(load_ahead_module._quota(cache, match, 16), 80)
+        swa.held_pages = full.held_pages
+        self.assertEqual(load_ahead_module._quota(cache, match, 16), 48)
+        self.assertEqual(load_ahead_module._quota(cache, match, 17), 0)
+
     def test_a_queued_host_prefix_is_on_device_before_admission(self):
         stage = _Stage()
         cache, controller = stage.cache, stage.controller

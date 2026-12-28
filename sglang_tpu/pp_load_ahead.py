@@ -40,7 +40,7 @@ Rules (the reasons are next to each check):
     retried under a new object), when a pass could not launch for lack of
     memory, and after one turn of the micro-batch ring. A request is loaded
     ahead at most once, so a prefix evicted again is left to admission.
-  * It never delays a launch: it runs after this iteration's launch, only when a
+  * It runs after this iteration's launch, only when a
     result wait follows, and not when the pass was short of memory.
 Only the PP P/D prefill loop with the buffered hand-off attaches one; every other
 loop keeps ``pp_load_ahead = None``. No L3 storage, linker, buffer-mode host
@@ -60,6 +60,7 @@ from itertools import islice
 from typing import TYPE_CHECKING, Any
 
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.kv.plan import TREE_STATE
 
 if TYPE_CHECKING:
@@ -72,8 +73,8 @@ logger = logging.getLogger(__name__)
 _STATS_LOG_INTERVAL_S = 60.0
 
 
-def host_prefix_anchor(cache: UnifiedRadixCache, req: Req) -> int | None:
-    """The node a load-back for queued ``req`` anchors on when its matched prefix
+def _host_match(cache: UnifiedRadixCache, req: Req):
+    """The match a load-back for queued ``req`` anchors on when its matched prefix
     has Full KV on host; None otherwise. Writes nothing to ``req``.
 
     The match is the one ``matched_prefix_len`` (schedule_policy) makes for a
@@ -91,12 +92,55 @@ def host_prefix_anchor(cache: UnifiedRadixCache, req: Req) -> int | None:
     token_ids = req.origin_input_ids + req.output_ids
     if len(token_ids) < 2:
         return None
+    # Match only the prefix that admission could actually reuse. A logprob
+    # request can cap this well before the end of the prompt.
+    limit = req._compute_max_prefix_len(len(token_ids))
+    if limit <= 0:
+        return None
     result = cache.match_prefix(
-        MatchPrefixParams(key=_req_radix_key(cache, req, token_ids))
+        MatchPrefixParams(
+            key=_req_radix_key(cache, req, token_ids, max_prefix_len=limit)
+        )
     )
     if result.host_hit_length <= 0:
         return None
-    return result.best_match_node
+    return result
+
+
+def host_prefix_anchor(cache: UnifiedRadixCache, req: Req) -> int | None:
+    match = _host_match(cache, req)
+    return match.best_match_node if match is not None else None
+
+
+def _quota(cache, match, reserve: int) -> int:
+    """Full-token limit, or zero if either pool would starve the next pass.
+
+    Budget from logical allocator counts, including pages held by the TPU
+    free fence. Its locally completed events are not identical across PP
+    stages. Recalculate for every candidate after the preceding load pins
+    its path. Device-resident ancestors are charged by load_back itself.
+    """
+    allocator = cache.token_to_kv_pool_allocator
+    full = getattr(allocator, "full_attn_allocator", allocator)
+    window = getattr(allocator, "swa_attn_allocator", None)
+    quota = int(full.available_size()) + cache.full_evictable_size() - reserve
+    need = int(match.host_hit_length)
+    window_need = sum(match.window_host_hit_lengths.values())
+    if window_need:
+        if window is None:
+            return 0
+        if getattr(full, "held_pages", None) is not None and full.held_pages is getattr(
+            window, "held_pages", None
+        ):
+            # Shared pages: SWA consumes full-pool rows too.
+            quota -= window_need * int(getattr(window, "_pages_per_id", 1))
+        else:
+            available = int(window.available_size()) + cache.window_evictable_size(
+                BaseSWAKVPool.WINDOW_SUB_POOL
+            )
+            if available < window_need + 2 * cache.page_size:
+                return 0
+    return quota if quota >= need else 0
 
 
 class _Pin:
@@ -115,7 +159,12 @@ class _Pin:
 class PPLoadAhead:
     """Issues host load-backs for the head of the waiting queue of a PP stage."""
 
-    def __init__(self, *, cache: UnifiedRadixCache, turn: int) -> None:
+    def __init__(
+        self, *, cache: UnifiedRadixCache, turn: int, reserve_tokens: int = 0
+    ) -> None:
+        self.reserve_tokens = reserve_tokens
+        self.num_quota_skips = 0
+        self._wait_seconds = 0.0
         self._cache = cache
         # Iterations a pin may last: one turn of the micro-batch ring, after
         # which every batch formed before the load has had its result processed.
@@ -184,8 +233,11 @@ class PPLoadAhead:
         """Block until every copy ``step`` issued has landed on this stage. Call
         after the result wait and before anything reads the tree's device pages."""
         events, self._events = self._events, []
-        for event in events:
-            event.synchronize()
+        if events:
+            start = time.monotonic()
+            for event in events:
+                event.synchronize()
+            self._wait_seconds += time.monotonic() - start
 
     # ----- internals ------------------------------------------------------------
 
@@ -233,13 +285,21 @@ class PPLoadAhead:
                 if id(req) in self._tried:
                     continue
                 self._tried[id(req)] = req
-                node_id = host_prefix_anchor(cache, req)
-                if node_id is None:
+                match = _host_match(cache, req)
+                if match is None:
                     continue
+                node_id = match.best_match_node
+                quota = _quota(cache, match, self.reserve_tokens)
+                if not quota:
+                    self.num_quota_skips += 1
+                    self.num_declined += 1
+                    # Preserve queue order. Stop at the first host hit that
+                    # needs the headroom reserved for the next prefill.
+                    break
                 # The eager path's own call: it locks the path, evicts for the
                 # pages the load takes, allocates them, commits the nodes and
                 # leaves a receipt that keeps them locked until the ack.
-                if not cache.load_back(node_id):
+                if not cache.load_back(node_id, mem_quota=quota):
                     self.num_declined += 1
                     continue
                 self._pins.append(
@@ -272,6 +332,11 @@ class PPLoadAhead:
         )
         delta = tuple(a - b for a, b in zip(stats, self._stats_logged))
         if any(delta):
+            logger.info(
+                "PP load-ahead cumulative: quota skips %d, uncovered copy wait %.3f s",
+                self.num_quota_skips,
+                self._wait_seconds,
+            )
             logger.info(
                 "PP load-ahead over %.0fs: loads %d / %d tok, load_back declined "
                 "%d; pins dropped: request left the queue %d, pass short of "
@@ -314,7 +379,13 @@ def attach_pp_load_ahead(scheduler: Any) -> PPLoadAhead | None:
     if reason is not None:
         logger.info("PP load-ahead is off: %s.", reason)
         return None
-    load_ahead = PPLoadAhead(cache=scheduler.tree_cache, turn=scheduler.pp_loop_size)
+    reserve = max(
+        2 * scheduler.tree_cache.page_size,
+        int(getattr(scheduler, "chunked_prefill_size", 0) or 0),
+    )
+    load_ahead = PPLoadAhead(
+        cache=scheduler.tree_cache, turn=scheduler.pp_loop_size, reserve_tokens=reserve
+    )
     logger.info(
         "PP load-ahead: queued requests' host prefixes are loaded under the "
         "result wait and pinned for at most %d iterations.",
