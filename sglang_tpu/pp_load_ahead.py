@@ -375,7 +375,7 @@ def attach_pp_load_ahead(scheduler: Any) -> PPLoadAhead | None:
     stages hand off in lockstep or the cache cannot load ahead."""
     if not scheduler._pp_hands_off_after_launch():
         return None
-    reason = load_ahead_unsupported_reason(scheduler.tree_cache)
+    reason = load_ahead_unsupported_reason(getattr(scheduler, "tree_cache", None))
     if reason is not None:
         logger.info("PP load-ahead is off: %s.", reason)
         return None

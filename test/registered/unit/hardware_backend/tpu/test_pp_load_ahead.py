@@ -741,6 +741,8 @@ class TestAttach(CustomTestCase):
         self.assertEqual(load_ahead.turn, 8)
 
     def test_a_cache_it_cannot_serve_gets_none(self):
+        empty = SimpleNamespace(_pp_hands_off_after_launch=lambda: True)
+        self.assertIsNone(attach_pp_load_ahead(empty))
         cache, _, controller = _build()
         self.assertIsNone(load_ahead_unsupported_reason(cache))
         self.assertIsNotNone(load_ahead_unsupported_reason(object()))
