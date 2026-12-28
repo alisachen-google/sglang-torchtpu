@@ -602,6 +602,8 @@ class TpuEnvs:
     # raw staging pages for RDMA and keep the remaining data compressed.
     SGLANG_PD_OFFLOAD_STAGE_SLOT_RATIO = EnvFloat(1.0)
     SGLANG_PD_OFFLOAD_STAGE_STAGING_PAGES = EnvInt(0)
+    # CPU lanes per direction and hosted stage, including the coordinator.
+    SGLANG_PD_OFFLOAD_STAGE_CODEC_WORKERS = EnvInt(1)
     # The same store: full pages it holds per page of sliding window, i.e. how
     # many windows long a stored branch is taken to be. 0: from the stride at
     # which the prefill keeps windows (SGLANG_HICACHE_SWA_RESUME_STRIDE).

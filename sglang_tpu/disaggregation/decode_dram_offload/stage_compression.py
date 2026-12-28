@@ -14,7 +14,8 @@ from __future__ import annotations
 import logging
 import math
 import threading
-from concurrent.futures import ThreadPoolExecutor
+import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any
@@ -35,8 +36,11 @@ class StageBudget:
     ratio: float = 1.0
     # Physically registered blocks shared by in-flight landings and recalls.
     slots: int = 0
+    workers: int = 1
 
     def __post_init__(self):
+        if not 1 <= self.workers <= 4:
+            raise ValueError("Stage codec requires one to four workers per direction")
         if not 0 < self.ratio <= 1 or self.slots < 0:
             raise ValueError("Invalid stage compression budget")
         if self.ratio < 1 and not self.slots:
@@ -47,6 +51,61 @@ class StageBudget:
 
     def fixed(self, size: int) -> int:
         return self.slots * size if self.ratio < 1 else 0
+
+
+class _PageWorkers:
+    """The caller works on one stripe and owns all slots until join."""
+
+    def __init__(self, workers, name):
+        self.workers = workers
+        self.name = name
+        self._calls = self._pages = self._elapsed_ns = 0
+        self.helpers = (
+            ThreadPoolExecutor(max_workers=workers - 1, thread_name_prefix=name)
+            if workers > 1
+            else None
+        )
+
+    def run(self, process, pages, slots):
+        start = time.monotonic_ns()
+        self._dispatch(process, pages, slots)
+        # One coordinator per direction. Report completed operations only.
+        self._elapsed_ns += time.monotonic_ns() - start
+        self._pages += len(pages)
+        self._calls += 1
+        if self._calls & (self._calls - 1) == 0:
+            logger.info(
+                "[dram-offload] %s workers=%d calls=%d pages=%d time_ms=%.3f",
+                self.name,
+                self.workers,
+                self._calls,
+                self._pages,
+                self._elapsed_ns / 1e6,
+            )
+
+    def _dispatch(self, process, pages, slots):
+        if len(pages) != len(slots):
+            raise ValueError("Mismatched stage pages and slots")
+        # Small transfers cost less than a dispatch. Slice both ID lists
+        # together so that even non-contiguous, reversed reads stay paired.
+        lanes = min(self.workers, len(pages) // 2)
+        if lanes < 2:
+            process(pages, slots)
+            return
+        futures = []
+        try:
+            for i in range(1, lanes):
+                futures.append(
+                    self.helpers.submit(process, pages[i::lanes], slots[i::lanes])
+                )
+            process(pages[::lanes], slots[::lanes])
+        finally:
+            # Drain every accepted stripe on partial submit, codec failure
+            # or budget exhaustion, before a rollback can recycle its slots.
+            if futures:
+                wait(futures)
+        for future in futures:
+            future.result()
 
 
 class CompressedStagePool:
@@ -110,6 +169,9 @@ class CompressedStagePool:
             self._limit,
             self._codec.using_native,
         )
+        # Keep recall independent of the landing queue, including its helpers.
+        self._encoders = _PageWorkers(budget.workers, "stage-encode-lane")
+        self._decoders = _PageWorkers(budget.workers, "stage-restore-lane")
         self._raw_bytes = page_bytes
         self._encoded = self._fallback = self._stored_bytes = self._restored = 0
 
@@ -166,8 +228,19 @@ class CompressedStagePool:
         self._receiving[key] = tuple(local)
 
     def _encode(self, key, pages):
+        slots = self._leases[key]
+        # Keep both sampling windows in landing order. Publish the last
+        # code table before any independent page workers can use it.
+        limit = self._codec.refresh_pages or self._codec.calibration_pages
+        warm = min(len(pages), max(0, limit - self._encoded))
+        if warm:
+            self._encode_pages(pages[:warm], slots[:warm])
+        if warm < len(pages):
+            self._encoders.run(self._encode_pages, pages[warm:], slots[warm:])
+
+    def _encode_pages(self, pages, slots):
         scratch = self._codec.make_scratch()
-        for slot, page in zip(self._leases[key], pages, strict=True):
+        for slot, page in zip(slots, pages, strict=True):
             n, raw = self._codec.compress_from_ptrs(self._ptrs[slot], scratch)
             payload = bytes(memoryview(scratch.io_buf)[:n])
             with self._lock:
@@ -247,13 +320,7 @@ class CompressedStagePool:
         """Return leased native page IDs. Run outside the Raiden control lock."""
         slots = self._take(key, len(pages))
         try:
-            buf = np.zeros(self._raw_bytes + 1 + DECODE_SCRATCH_PADDING_BYTES, np.uint8)
-            for page, slot in zip(pages, slots, strict=True):
-                # At most one stale page can be retained while the room closes.
-                with self._lock:
-                    payload = self._values[page]
-                buf[: len(payload)] = np.frombuffer(payload, dtype=np.uint8)
-                self._codec.decompress_to_ptrs(buf, len(payload), self._ptrs[slot])
+            self._decoders.run(self._restore_pages, pages, slots)
             with self._lock:
                 self._restored += len(slots)
                 if self._restored == len(slots):
@@ -264,6 +331,15 @@ class CompressedStagePool:
         except BaseException:
             self.release(key)
             raise
+
+    def _restore_pages(self, pages, slots):
+        buf = np.zeros(self._raw_bytes + 1 + DECODE_SCRATCH_PADDING_BYTES, np.uint8)
+        for page, slot in zip(pages, slots, strict=True):
+            # Each lane may hold a single stale page while the room closes.
+            with self._lock:
+                payload = self._values[page]
+            buf[: len(payload)] = np.frombuffer(payload, dtype=np.uint8)
+            self._codec.decompress_to_ptrs(buf, len(payload), self._ptrs[slot])
 
     def register_read(self, key, uuid, slots):
         if self._leases.get(key) != slots:

@@ -379,6 +379,7 @@ def _stage_decode_extension(
         storage=StageBudget(
             ratio=tpu_envs.SGLANG_PD_OFFLOAD_STAGE_SLOT_RATIO.get(),
             slots=tpu_envs.SGLANG_PD_OFFLOAD_STAGE_STAGING_PAGES.get(),
+            workers=tpu_envs.SGLANG_PD_OFFLOAD_STAGE_CODEC_WORKERS.get(),
         ),
         rank=manager.attn_tp_rank,
         decode_ranks=manager.attn_tp_size,
