@@ -112,7 +112,7 @@ class PullReq(WireMessage, omit_defaults=True):
         _require_port(self.decode_port)
 
 
-class PrefixPull(WireMessage):
+class PrefixPull(WireMessage, omit_defaults=True):
     """Ask the decode to register offered pages [first_page, first_page + num_pages),
     and with them the whole offered window of a hybrid model."""
 
@@ -125,6 +125,7 @@ class PrefixPull(WireMessage):
     # stage's endpoint for the reply. -1 from a tensor-parallel prefill.
     stage: int = -1
     reply_endpoint: str = ""
+    accepts_stage_slots: bool = False
 
     def __post_init__(self) -> None:
         require_non_negative(self.room, "room")
@@ -157,6 +158,8 @@ class PrefixReady(WireMessage, omit_defaults=True):
     # registered, under ``uuid`` and ``swa_uuid`` and at the same page ids.
     draft_endpoint: str = ""
     draft_swa_endpoint: str = ""
+    # Physical full-attention blocks only. Sidecars use the offered IDs.
+    stage_slots: list[int] = msgspec.field(default_factory=list)
 
     def __post_init__(self) -> None:
         require_non_negative(self.room, "room")

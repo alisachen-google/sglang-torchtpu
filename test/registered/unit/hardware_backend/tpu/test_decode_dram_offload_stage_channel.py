@@ -324,7 +324,7 @@ class TestAnnouncementNamesWhatAPushBrings(CustomTestCase):
                     budget_bytes=1 << 30,
                     build_pool=lambda layout, pages: built.append(layout) or object(),
                 )
-                lockstep = SimpleNamespace(max=lambda value: value, all=bool)
+                lockstep = SimpleNamespace(min_max=lambda row: (row, row), all=bool)
                 self.assertIsNotNone(
                     pools.build({stage: announced}, window_pages=2, lockstep=lockstep)
                 )
@@ -351,7 +351,7 @@ class TestAnnouncementNamesWhatAPushBrings(CustomTestCase):
             budget_bytes=1 << 30,
             build_pool=lambda layout, pages: object(),
         )
-        lockstep = SimpleNamespace(max=lambda value: value, all=bool)
+        lockstep = SimpleNamespace(min_max=lambda row: (row, row), all=bool)
         pools.build({stage: other}, window_pages=2, lockstep=lockstep)
         # Built without the draft's window sidecar, offered a part with one.
         self.assertRegex(

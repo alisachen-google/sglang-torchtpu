@@ -69,6 +69,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.stage_agreement import (
     StageBallot,
     Verdict,
 )
+from sglang_tpu.disaggregation.decode_dram_offload.stage_compression import StageBudget
 from sglang_tpu.disaggregation.decode_dram_offload.stage_layout_store import (
     DEFAULT_PAGES_PER_WINDOW_PAGE,
 )
@@ -373,7 +374,12 @@ def _stage_decode_extension(
         own.page_bytes * int(host_pool.transfer.num_host_pages)
     )
     device = host_pool.transfer._device_tensors[0][0].device
+
     pools = StagePoolSet(
+        storage=StageBudget(
+            ratio=tpu_envs.SGLANG_PD_OFFLOAD_STAGE_SLOT_RATIO.get(),
+            slots=tpu_envs.SGLANG_PD_OFFLOAD_STAGE_STAGING_PAGES.get(),
+        ),
         rank=manager.attn_tp_rank,
         decode_ranks=manager.attn_tp_size,
         budget_bytes=budget,
