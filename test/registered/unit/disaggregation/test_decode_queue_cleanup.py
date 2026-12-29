@@ -990,6 +990,7 @@ class TestAdmissionOverlap(CustomTestCase):
                 _verify_kv_checksums=lambda _: calls.append("verify"),
                 ngram_embedding_manager=MagicMock(),
                 chunked_req=None,
+                result_queue=[],
                 future_map=object(),
                 enable_overlap=True,
                 use_overlap_streams=True,

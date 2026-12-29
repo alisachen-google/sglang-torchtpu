@@ -380,6 +380,43 @@ class TestRuntimeEnvironment(unittest.TestCase):
         with mock.patch.dict(os.environ, pp), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(agentic.main(["prefill", "24", "--dry-run"]), 0)
 
+    def test_muse_decode_polling_overlay_only_changes_the_interval(self):
+        import contextlib
+        import io
+        import json
+        import os
+        from pathlib import Path
+        from unittest import mock
+
+        from benchmark.tpu.recipe.configs.muse_spark import agentic
+
+        overlay = json.loads(
+            Path(agentic.__file__).with_name("pd_decode_polling.json").read_text()
+        )
+        self.assertEqual(overlay, {"disaggregation_decode_polling_interval": 2})
+
+        def render(overrides):
+            env = {
+                "MUSE_PD_PREFILL_TP8": "1",
+                "MUSE_PD_PREFILL": "pp",
+                "MUSE_PD_PROFILE": "8:4:64",
+                "MUSE_PD_ARGS_JSON": json.dumps(overrides),
+                "MUSE_PD_ENV_JSON": "{}",
+            }
+            output = io.StringIO()
+            with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(output):
+                self.assertEqual(agentic.main(["decode", "80", "--dry-run"]), 0)
+            return json.loads(output.getvalue())
+
+        baseline = {"disaggregation_decode_extra_slots": 16}
+        control = render(baseline)
+        self.assertEqual(control["server_args"]["disaggregation_mode"], "decode")
+        self.assertEqual(
+            control["server_args"]["disaggregation_decode_extra_slots"], 16
+        )
+        control["server_args"].update(overlay)
+        self.assertEqual(render({**baseline, **overlay}), control)
+
 
 if __name__ == "__main__":
     unittest.main()
