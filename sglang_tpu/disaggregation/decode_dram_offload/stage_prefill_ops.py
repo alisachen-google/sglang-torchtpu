@@ -1327,6 +1327,8 @@ class StageRecallOps:
         # Room -> the prompt pages its request resumes from without a recall,
         # matched once, at the room's first slot in the bootstrap queue.
         self._covered_pages: Dict[int, int] = {}
+        self._early_tokens = tpu_envs.SGLANG_PD_OFFLOAD_EARLY_COLD_TOKENS.get()
+        self._early_votes: dict[int, bool] = {}
         self._pulls: Dict[int, _Pull] = {}
         # Room -> (request, node, receipt) of a committed pull.
         self._pins: Dict[int, Tuple[Any, Any, Any]] = {}
@@ -1449,6 +1451,23 @@ class StageRecallOps:
             self.resolve(room)
             return 0
         return len(blocks)
+
+    def early_offer(self, room: int, pages: int) -> bool:
+        """Freeze the cost comparison at the first votable cold offer.
+
+        Leave a factor of two for changes in coverage or pull time while
+        votes travel. Without both estimates, wait for the regular ballot.
+        """
+        tokens = pages * self._ctx.page_size
+        if self._early_tokens <= 0 or tokens < self._early_tokens:
+            return False
+        if room not in self._early_votes:
+            pull = self._pull_time.seconds(pages)
+            compute = self._recompute_s(0, tokens)
+            self._early_votes[room] = (
+                pull is not None and compute is not None and 2 * pull < compute
+            )
+        return self._early_votes[room]
 
     def lacks(self, room: int, pages: int) -> bool:
         req = self._req(room)
@@ -1773,7 +1792,12 @@ class StageRecallOps:
 
     def drop_departed(self, queued_reqs: List[Any]) -> None:
         queued = {req.bootstrap_room for req in queued_reqs}
-        for rooms in (self._offered, self._limit_s, self._traced_votes):
+        for rooms in (
+            self._offered,
+            self._limit_s,
+            self._traced_votes,
+            self._early_votes,
+        ):
             for room in [room for room in rooms if room not in queued]:
                 del rooms[room]
         # Matched again if the request comes back; queue membership is the
@@ -1793,6 +1817,7 @@ class StageRecallOps:
         for room in self._covered_pages:
             self._ctx.channel.forget_covered_prefix(room)
         self._covered_pages.clear()
+        self._early_votes.clear()
         for room, (_, node, receipt) in list(self._pins.items()):
             del self._pins[room]
             self._ctx.cache.dec_host_lock_ref(node, receipt)
