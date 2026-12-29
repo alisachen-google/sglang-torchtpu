@@ -439,6 +439,50 @@ class TestRecallUnderWritePressure(unittest.TestCase):
     def _starts(self, ring):
         return [e[2] for e in ring.same_on_every_stage(self, "start")]
 
+    def test_writers_fill_between_vote_and_landing(self):
+        # At slot 8 the offers become known. At slot 12 the pushes begin.
+        # The lagged evaluation reaching stage zero at slot 17 still saw
+        # an empty writer set on downstream stages.
+        for serial in (False, True):
+            with self.subTest(serial=serial):
+                ring = _Ring(stages=8, lag=8, max_inflight_pages=24, context_pages=8)
+                ring.rooms = [1000, 1001, 1002]
+                for ops in ring.ops:
+                    ops.serializes_pushes = serial
+                    ops.offers.update(zip(ring.rooms, (3, 5, 7)))
+                    ops.lacking.update(ring.rooms)
+                ring.step(4)
+                writers = 1 if serial else workers.MAX_INFLIGHT
+                for ops in ring.ops:
+                    ops.pick_result = [(str(i), f"leaf{i}") for i in range(writers)]
+                # One local send fails. Its position stays occupied until
+                # every stage sees the collective completion.
+                ring.ops[-1].begin_ok = False
+                ring.step(10)
+                for ops in ring.ops:
+                    ops.pick_result = None
+                self.assertEqual(len(ring.same_on_every_stage(self, "begin")), writers)
+                self.assertEqual(self._starts(ring), [])
+                ring.step(5)
+                self.assertEqual(self._starts(ring), [1000, 1001])
+                for stage in ring.stages:
+                    self.assertEqual(stage.recall.stats["write_waits"], 1)
+                for ops in ring.ops[:-1]:
+                    ops.outcomes[1] = True
+                ring.step(12)
+                self.assertEqual(self._starts(ring), ring.rooms)
+                finished = ring.same_on_every_stage(self, "finish")
+                self.assertEqual(len(finished), 1)
+                self.assertEqual(finished[0][2:], (1, False))
+                starts = ring.same_on_every_stage(self, "start")
+                self.assertEqual(starts[-1][0], finished[0][0] + 1)
+                for ops in ring.ops:
+                    ops.outcomes.update({i: True for i in range(2, writers + 1)})
+                    ops.read_outcomes.update({room: True for room in ring.rooms})
+                ring.step(12)
+                self.assertEqual(len(ring.same_on_every_stage(self, "commit")), 3)
+                self.assertTrue(all(not stage.busy() for stage in ring.stages))
+
     def test_saturated_writes_wait_only_until_one_settles(self):
         for stored in (True, False):
             with self.subTest(stored=stored):
