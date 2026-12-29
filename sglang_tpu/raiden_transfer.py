@@ -153,9 +153,12 @@ class PiecewiseEvent:
 
 # Above every rank's Raiden KV port block on the node (PORTS_PER_RANK ports
 # per worker, well under 64 workers).
-HOST_POOL_CONTROL_PORT_OFFSET = PORTS_PER_RANK * 64
-# A rank's full KV pool, and the sliding-window pool of a hybrid model.
-HOST_POOLS_PER_RANK = 2
+_HOST_CONTROL_RANKS = 64
+HOST_POOL_CONTROL_PORT_OFFSET = PORTS_PER_RANK * _HOST_CONTROL_RANKS
+# A local Full/SWA pair plus additional stage pools and draft sidecars. With
+# the default KV base, 16 pools x 64 ranks fit below the ephemeral range.
+HOST_POOLS_PER_RANK = 16
+_host_pool_index_lock = threading.Lock()
 _host_pools_built = 0
 
 
@@ -185,15 +188,22 @@ def host_control_port_candidates():
     push failed, "pull already started" or "block not registered").
     """
     global _host_pools_built
-    index, _host_pools_built = _host_pools_built, _host_pools_built + 1
+    with _host_pool_index_lock:
+        index = _host_pools_built
+        _host_pools_built += 1
     if index < HOST_POOLS_PER_RANK:
         rank = get_tensor_model_parallel_rank() + _pipeline_stage_offset()
-        yield (
+        # Keep the first pair at its old address. Give each subsequent pair
+        # a new block above every rank's previous pair.
+        pair, side = divmod(index, 2)
+        port = (
             envs.SGLANG_RAIDEN_KV_PORT.get()
             + HOST_POOL_CONTROL_PORT_OFFSET
-            + rank * HOST_POOLS_PER_RANK
-            + index
+            + 2 * (pair * _HOST_CONTROL_RANKS + rank)
+            + side
         )
+        if 0 <= rank < _HOST_CONTROL_RANKS and 0 < port <= 65535:
+            yield port
     for _ in range(2):
         yield get_free_port()
 
@@ -288,6 +298,7 @@ class RaidenKVTransfer:
                     logger.warning("host pool control port %d is taken", port)
                     continue
                 self._host_control_port = port
+                logger.info("Raiden host pool control port %d", port)
                 break
             else:
                 raise RuntimeError(
