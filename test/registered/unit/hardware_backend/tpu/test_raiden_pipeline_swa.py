@@ -990,7 +990,7 @@ class Buffer:
         return 1
 
 
-def _initialize(groups, *, bounded_staging=True, real_budget=False):
+def _initialize(groups, *, bounded_staging=True, real_budget=False, host="10.0.0.1"):
     """RaidenPoolTransfer(...) over fake tpu-sync natives; the result records
     the engines, stores, work units and slot plans it made. Slot counts come
     from RaidenKVManager's host budget with ``real_budget``, else fixed."""
@@ -1005,7 +1005,7 @@ def _initialize(groups, *, bounded_staging=True, real_budget=False):
         attn_cp_size=1,
         pp_size=1,
         pp_rank=0,
-        local_ip="10.0.0.1",
+        local_ip=host,
         _control_port=31000,
         _local_rank=0,
         _timeout_s=120,
@@ -1074,7 +1074,9 @@ def _initialize(groups, *, bounded_staging=True, real_budget=False):
         )
         port = 32000 + 10 * len(r.stores)
         return SimpleNamespace(
-            reshard_service_port=port, raiden_controller_address=f"10.0.0.1:{port + 1}"
+            reshard_service_port=port,
+            # The native store appends its own port to the advertised host.
+            raiden_controller_address=f"{store_server_ip}:{port + 1}",
         )
 
     def client(address):
@@ -1131,6 +1133,28 @@ def hybrid_groups():
         draft_seq_along_lane=None,
         num_draft_swa=0,
     )
+
+
+@pytest.mark.parametrize(
+    "host, expected",
+    [
+        ("192.0.2.10", "192.0.2.10"),
+        ("node.example", "node.example"),
+        ("2001:db8::a", "[2001:db8::a]"),
+        ("[2001:db8::a]", "[2001:db8::a]"),
+    ],
+)
+def test_pipeline_controller_addresses(host, expected):
+    r = _initialize(hybrid_groups(), host=host)
+    assert r.error is None
+    assert [e["raiden_controller_address"] for e in r.engines] == [
+        f"{expected}:32011",
+        f"{expected}:32021",
+    ]
+    assert [address for address, _ in r.units] == [
+        f"{expected}:32010",
+        f"{expected}:32020",
+    ]
 
 
 def test_hybrid_worker_builds_a_window_engine_beside_the_full_one():

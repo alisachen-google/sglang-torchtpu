@@ -1086,16 +1086,21 @@ class RaidenPoolTransfer:
         self.ring_store = None
         addresses = None
         if self.rank == 0:
+            address = NetworkAddress(manager.local_ip, manager._control_port)
+            # ReshardStore appends its own port to the advertised host. Without
+            # brackets the port becomes part of an IPv6 literal and the native
+            # workers cannot register with the dispatch controller.
+            store_host = f"[{address.host}]" if address.is_ipv6 else address.host
 
             def store(data_name: str):
                 return ReshardStore(
                     RaidenId(
                         job_name="sglang",
-                        job_replica_id=f"{manager.local_ip}:{manager._control_port}",
+                        job_replica_id=address.to_host_port_str(),
                         data_name=data_name,
                         data_replica_idx=0,
                     ),
-                    store_server_ip=manager.local_ip,
+                    store_server_ip=store_host,
                 )
 
             def store_addresses(owned) -> tuple[str, str]:
