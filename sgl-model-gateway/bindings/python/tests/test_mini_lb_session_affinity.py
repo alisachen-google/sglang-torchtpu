@@ -1505,23 +1505,24 @@ def test_refresh_retries_one_waiter_at_a_time():
 @pytest.mark.parametrize(
     "elapsed, expected",
     [
-        (179.999, 0.0),
+        (-1.0, 0.0),
+        (0.0, 200_000.0),
+        (90.0, 200_000.0 * 2**-0.5),
+        (179.999, 200_000.0 * 2 ** (-179.999 / 180.0)),
         (180.0, 350_000.0),
         (360.0, 275_000.0),
         (1800.0, 0.0),
     ],
 )
-def test_cold_rehome_cost_is_bounded_and_read_only(elapsed, expected):
+def test_rehome_cost_is_bounded_and_read_only(elapsed, expected):
     ws = SessionWorkingSetTracker(max_keys=2)
     ws.record_session("a", D1, 200_000, 0)
     ws.record_session("b", D1, 10, 1)
     before = ws.get_session("a", elapsed)
-    assert ws.cold_rehome_cost("a", D1, 300_000, elapsed, 0.5) == pytest.approx(
-        expected
-    )
-    assert ws.cold_rehome_cost("a", D2, 300_000, elapsed, 0.5) == 0
-    assert ws.cold_rehome_cost("a", D1, 0, elapsed, 0.5) == 0
-    assert ws.cold_rehome_cost("missing", D1, 300_000, elapsed, 0.5) == 0
+    assert ws.rehome_cost("a", D1, 300_000, elapsed, 0.5) == pytest.approx(expected)
+    assert ws.rehome_cost("a", D2, 300_000, elapsed, 0.5) == 0
+    assert ws.rehome_cost("a", D1, 0, elapsed, 0.5) == 0
+    assert ws.rehome_cost("missing", D1, 300_000, elapsed, 0.5) == 0
     assert ws.get_session("a", elapsed) == before
     assert ws.get_rehome_credit(D1, elapsed) == 0
     ws.record_session("c", D2, 30, elapsed)
@@ -1530,14 +1531,14 @@ def test_cold_rehome_cost_is_bounded_and_read_only(elapsed, expected):
 
 
 @pytest.mark.unit
-def test_cold_rehome_cost_respects_shorter_prompts_and_disabled_decay():
+def test_rehome_cost_respects_shorter_prompts_and_disabled_decay():
     ws = SessionWorkingSetTracker(credit_half_life_secs=0)
     ws.record_session("a", D1, 100_000, 0)
-    assert ws.cold_rehome_cost("a", D1, 10_000, 180, 0.5) == 15_000
-    assert ws.cold_rehome_cost("a", D1, 10_000, 180, 0.0) == 10_000
+    assert ws.rehome_cost("a", D1, 10_000, 180, 0.5) == 15_000
+    assert ws.rehome_cost("a", D1, 10_000, 180, 0.0) == 10_000
     ws = SessionWorkingSetTracker(half_life_secs=0)
     ws.record_session("a", D1, 100_000, 0)
-    assert ws.cold_rehome_cost("a", D1, 100_000, 180, 0.5) == 0
+    assert ws.rehome_cost("a", D1, 100_000, 180, 0.5) == 0
 
 
 @pytest.mark.unit
@@ -1546,6 +1547,7 @@ def test_cold_rehome_cost_respects_shorter_prompts_and_disabled_decay():
     [
         ("cold", D1),
         ("recent", D2),
+        ("recent_marginal", D1),
         ("expired", D2),
         ("large_gap", D2),
         ("tiny", D2),
@@ -1557,7 +1559,7 @@ def test_cold_rehome_cost_respects_shorter_prompts_and_disabled_decay():
         ("legacy", D2),
     ],
 )
-def test_only_marginal_cold_migrations_stay_on_their_owner(case, expected):
+def test_only_marginal_migrations_stay_on_their_owner(case, expected):
     clock = _ManualClock()
     pool = PoolConfig(
         name="decode",
@@ -1583,11 +1585,13 @@ def test_only_marginal_cold_migrations_stay_on_their_owner(case, expected):
     loads.update(D2, {field: 2_000_000.0})
     args = dict(prefill_urls=[P1], decode_urls=[D1, D2], routing_key="s")
     assert policy.select(**args, est_tokens=200_000)[1].engine == D1
-    clock.advance({"recent": 30, "expired": 1800}.get(case, 180))
+    clock.advance({"recent": 30, "recent_marginal": 30, "expired": 1800}.get(case, 180))
     loads.update(
         D1,
         {
-            field: 3_000_000.0 if case == "large_gap" else 1_600_000.0,
+            field: {"large_gap": 3_000_000.0, "recent_marginal": 1_550_000.0}.get(
+                case, 1_600_000.0
+            ),
             "num_waiting_reqs": 11 if case == "guardrail" else 0,
         },
     )
@@ -1607,3 +1611,30 @@ def test_only_marginal_cold_migrations_stay_on_their_owner(case, expected):
         assert decision.policy == POLICY_STICKY
         assert loads.get_session_footprint("s") == (D1, 200_000.0)
         assert loads.get_effective(D2, METRIC_DECODE_RESIDENT_KV) == 1_000_000.0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "length,elapsed,expected",
+    [
+        (831_000, 15, D1),
+        (200_000, 15, D2),
+        (831_000, 1800, D2),
+    ],
+)
+def test_recent_move_is_priced_by_the_bounded_prefix(length, elapsed, expected):
+    clock = _ManualClock()
+    loads = EngineLoads(clock=clock, req_token_weight=0, ws_weight=0)
+    pool = DECODE_POOL._replace(
+        load_metric=METRIC_DECODE_RESIDENT_KV,
+        spillover_gate=SpilloverGate(1.25, 1_000_000, 500_000),
+    )
+    policy = SessionAffinityPolicy(decode_pool=pool, loads=loads, rng=random.Random(0))
+    loads.update(D1, {"num_used_tokens": 0})
+    loads.update(D2, {"num_used_tokens": 6_549_022})
+    args = dict(prefill_urls=[P1], decode_urls=[D1, D2], routing_key="long")
+    assert policy.select(**args, est_tokens=830_000)[1].engine == D1
+    clock.advance(elapsed)
+    loads.update(D1, {"num_used_tokens": 8_815_710})
+    loads.update(D2, {"num_used_tokens": 6_549_022})
+    assert policy.select(**args, est_tokens=length)[1].engine == expected
