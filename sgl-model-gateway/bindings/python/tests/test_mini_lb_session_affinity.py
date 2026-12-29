@@ -1499,3 +1499,105 @@ def test_refresh_retries_one_waiter_at_a_time():
         assert not loads._waiters
 
     asyncio.run(run())
+
+
+def _placement_policy(**load_args):
+    loads = EngineLoads(**load_args)
+    return SessionAffinityPolicy(
+        prefill_pool=PREFILL_POOL._replace(guardrails=()),
+        decode_pool=DECODE_POOL._replace(
+            load_metric=METRIC_DECODE_RESIDENT_KV,
+            spillover_gate=SpilloverGate(
+                multiplier=1.25, min_load=1_000_000, min_delta=500_000
+            ),
+            guardrails=(("num_waiting_reqs", 24),),
+        ),
+        loads=loads,
+        rng=random.Random(0),
+    )
+
+
+@pytest.mark.unit
+def test_new_decode_pin_prices_only_unseen_leases_and_logs_actual_scores():
+    policy = _placement_policy()
+    loads = policy.loads
+    _set_load(policy, D1, num_used_tokens=1_000_000, num_running_reqs=2)
+    _set_load(policy, D2, num_used_tokens=1_200_000, num_running_reqs=2)
+    a = loads.acquire_inflight(D1, req_count=10, est_tokens=30_000_000)
+    b = loads.acquire_inflight(D2, req_count=3, est_tokens=0)
+    loads.record_dispatch(D1, req_count=1)
+    base = loads.get_effective(D1, METRIC_DECODE_RESIDENT_KV)
+    assert loads.placement_queue_cost(D1) == 7 * 65536
+    assert loads.placement_queue_cost(D2) == 65536
+    _, dec = _select(policy, "first", prefill_urls=[P1])
+    assert (dec.engine, dec.policy) == (D2, POLICY_NO_AFFINITY)
+    scores = dict(dec.sampled_references)
+    assert scores[D1] == base + 7 * 65536
+    assert dec.load == scores[D2] == 1_200_000 + 2 * 16384 + 65536
+    assert loads.get_effective(D1, METRIC_DECODE_RESIDENT_KV) == base
+    loads.release_inflight(a)
+    loads.release_inflight(b)
+    assert loads.placement_queue_cost(D1) == loads.placement_queue_cost(D2) == 0
+    _, dec = _select(policy, "second", prefill_urls=[P1])
+    assert dec.engine == D1
+
+
+@pytest.mark.unit
+def test_placement_conservatively_discounts_racing_poll_and_running_rows():
+    loads = EngineLoads(placement_queue_weight=100)
+    loads.acquire_inflight(D1, req_count=4)
+    loads.record_dispatch(D1, req_count=1)
+    fence = loads.begin_poll(D1)
+    loads.record_dispatch(D1, req_count=2)
+    loads.update(D1, {"num_running_reqs": 1}, poll_seq=fence)
+    assert loads.placement_queue_cost(D1) == 100
+    loads.update(D1, {"num_running_reqs": 1})
+    assert loads.placement_queue_cost(D1) == 300
+    loads.update(D1, {"num_running_reqs": 5})
+    assert loads.placement_queue_cost(D1) == 0
+
+
+@pytest.mark.unit
+def test_placement_does_not_move_pins_or_rerank_unkeyed_traffic():
+    policy = _placement_policy()
+    _set_load(policy, D1, num_used_tokens=2_000_000)
+    _set_load(policy, D2, num_used_tokens=2_200_000)
+    _, pin = _select(policy, "old")
+    assert pin.engine == D1
+    policy.loads.acquire_inflight(D1, req_count=60)
+    _, sticky = _select(policy, "old")
+    assert (sticky.engine, sticky.policy) == (D1, POLICY_STICKY)
+    assert sticky.load == 2_000_000 + 16384
+    _, no_key = _select(policy, None)
+    assert no_key.engine == D1
+    _, new = _select(policy, "new")
+    assert new.engine == D2
+
+
+@pytest.mark.unit
+def test_placement_still_honors_guardrails_and_reachability():
+    policy = _placement_policy()
+    _set_load(policy, D1)
+    policy.loads.acquire_inflight(D1, req_count=60)
+    _set_load(policy, D2, num_waiting_reqs=50)
+    assert _select(policy, "one")[1].engine == D1
+    _set_load(policy, D2)
+    policy.loads.mark_unreachable(D2)
+    assert _select(policy, "two")[1].engine == D1
+    _set_load(policy, D1, num_waiting_reqs=50)
+    with pytest.raises(EngineOverloaded):
+        _select(policy, "three")
+
+
+@pytest.mark.unit
+def test_placement_weight_is_finite_nonnegative_and_counts_requests(monkeypatch):
+    name = "SGLANG_MINI_LB_DECODE_PLACEMENT_QUEUE_WEIGHT"
+    for invalid in ("nan", "inf", "-1"):
+        monkeypatch.setenv(name, invalid)
+        with pytest.raises(ValueError, match=name):
+            build_engine_loads_from_env()
+    for weight in (0, 10_000):
+        monkeypatch.setenv(name, str(weight))
+        loads = build_engine_loads_from_env()
+        loads.acquire_inflight(D1, req_count=2, est_tokens=4_000_000)
+        assert loads.placement_queue_cost(D1) == 2 * weight
