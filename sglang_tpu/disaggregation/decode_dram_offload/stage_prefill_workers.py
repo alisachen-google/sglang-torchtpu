@@ -237,11 +237,21 @@ class StageRecallCore:
     """
 
     def __init__(
-        self, ops: Any, *, max_inflight_pages: int, tracer: Any = None
+        self,
+        ops: Any,
+        *,
+        max_inflight_pages: int,
+        context_pages: int,
+        tracer: Any = None,
     ) -> None:
         self._ops = ops
         self._tracer = tracer
         self._max_inflight_pages = max_inflight_pages
+        # A burst of concurrent landings can evict cold branches before
+        # their write-backs complete. Allow a context of reads together,
+        # subject to the existing host limit. A single read keeps that
+        # entire host limit. Both page counts agree across the pipeline.
+        self._concurrent_pages = min(context_pages, max_inflight_pages)
         self._recalls: Dict[int, _Recall] = {}
         self._done = _Recent()
         self.stats = dict.fromkeys(
@@ -301,15 +311,25 @@ class StageRecallCore:
                     votes.any_of.add(f"recall-{room}")
 
     def settle(self, verdict: Verdict) -> None:
-        for room in sorted(self._recalls):
+        # Rooms enter in the same order on all stages (sorted verdicts
+        # below). Let an older blocked read drain the budget before a
+        # stream of smaller, younger reads can take its space.
+        draining = False
+        for room in list(self._recalls):
             recall = self._recalls[room]
             timed = f"recall@{room}" in verdict.all_of
             slow = f"recall~{room}" in verdict.any_of
             if recall.phase == "eval":
                 if timed and f"recall={room}" in verdict.all_of:
                     self._decide_pull(
-                        room, recall, f"recall+{room}" in verdict.any_of, slow
+                        room,
+                        recall,
+                        f"recall+{room}" in verdict.any_of,
+                        slow,
+                        draining=draining,
                     )
+                if recall.phase == "eval" and recall.waited and room in self._recalls:
+                    draining = True
             elif recall.phase == "pull" and f"recall!{room}" in verdict.all_of:
                 del self._recalls[room]
                 failed = f"recall-{room}" in verdict.any_of
@@ -349,8 +369,10 @@ class StageRecallCore:
             )
 
     def _decide_pull(
-        self, room: int, recall: _Recall, lacking: bool, slow: bool
+        self, room: int, recall: _Recall, lacking: bool, slow: bool, *, draining: bool
     ) -> None:
+        inflight = self._inflight_pages()
+        budget = self._concurrent_pages if inflight else self._max_inflight_pages
         if not lacking:
             decision = "held"
         elif slow:
@@ -358,7 +380,7 @@ class StageRecallCore:
             self._ops.skipped()
         elif recall.pages > self._max_inflight_pages:
             decision = "over_budget"
-        elif self._inflight_pages() + recall.pages > self._max_inflight_pages:
+        elif draining or inflight + recall.pages > budget:
             # The landings in flight leave no room now. The request stays in
             # bootstrap and this is decided again at every verdict: giving
             # the offer up computed the whole prompt again (seen: every
@@ -373,8 +395,9 @@ class StageRecallCore:
                 room=room,
                 pages=recall.pages,
                 decision=decision,
-                inflight_pages=self._inflight_pages(),
-                budget_pages=self._max_inflight_pages,
+                inflight_pages=inflight,
+                budget_pages=budget,
+                draining=draining,
             )
         if decision == "wait":
             self.stats["waited"] += not recall.waited
