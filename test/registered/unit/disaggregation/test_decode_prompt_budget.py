@@ -21,7 +21,9 @@ def request(tokens, rid="user"):
     )
 
 
-def admit(running, waiting, *, budget, floor, cap=4, ready=None, probe_only=False):
+def admit(
+    running, waiting, *, budget, floor, cap=4, ready=None, probe_only=False, row_cost=0
+):
     batch = SimpleNamespace(reqs=running, batch_size=lambda: len(running))
     scheduler = SimpleNamespace(
         grammar_manager=SimpleNamespace(has_waiting_grammars=lambda: False),
@@ -46,6 +48,7 @@ def admit(running, waiting, *, budget, floor, cap=4, ready=None, probe_only=Fals
     with (
         envs.SGLANG_DECODE_JOIN_PROMPT_TOKENS.override(budget),
         envs.SGLANG_DECODE_JOIN_MIN_RUNNING.override(floor),
+        envs.SGLANG_DECODE_JOIN_ROW_COST_TOKENS.override(row_cost),
         patch.object(decode, "get_disagg", return_value=config),
         patch.object(decode, "decode_admission_key", return_value=None),
         patch.object(decode, "move"),
@@ -121,3 +124,51 @@ def test_idle_probe_can_run_alone():
     probe.health_check_admission_seq = 1
     joined, _, _ = admit([], [probe], budget=10, floor=1, probe_only=True)
     assert joined == [probe]
+
+
+@pytest.mark.parametrize(
+    "lengths,budget,row_cost,floor,cap,expected",
+    [
+        ([2, 2], 10, 3, 1, 4, 2),  # exact fit
+        ([2, 2], 9, 3, 1, 4, 1),
+        ([2, 2, 1], 4, 7, 2, 4, 2),  # fill the floor despite the charge
+        ([2, 2, 1], 0, 7, 1, 2, 2),  # disabled budget
+        ([2, 2, 1], 4, -7, 1, 4, 2),  # negative cost cannot grant credit
+        ([2, 2, 1], 4, 2, 5, 2, 2),  # never cross the row cap
+    ],
+)
+def test_fixed_cost_on_new_rows(lengths, budget, row_cost, floor, cap, expected):
+    waiting = list(map(request, lengths))
+    joined, _, _ = admit(
+        [], waiting, budget=budget, floor=floor, cap=cap, row_cost=row_cost
+    )
+    assert joined == waiting[:expected]
+    assert all(not r.init_next_round_input.called for r in waiting[expected:])
+
+
+def test_fixed_cost_includes_running_rows_and_preserves_ready_order():
+    # A resident user consumes 4. The next would cost 7. Do not let
+    # a cheaper ready user pass it in the same iteration.
+    big, small = request(4), request(1)
+    joined, _, _ = admit([request(1)], [big, small], budget=10, floor=1, row_cost=3)
+    assert not joined
+    assert not big.init_next_round_input.called
+    assert not small.init_next_round_input.called
+
+
+def test_fixed_cost_excludes_completed_probe_and_pending_restores():
+    probe = request(50, "HEALTH_CHECK_done")
+    probe.finished = lambda: True
+    pending, ready, later = request(7), request(1), request(1)
+    for r in (pending, ready, later):
+        r.kv.restore_done_event = object()
+    joined, restore, _ = admit(
+        [probe, request(1)],
+        [pending, ready, later],
+        budget=8,
+        floor=1,
+        row_cost=3,
+        ready={id(ready), id(later)},
+    )
+    assert joined == [ready]
+    restore.assert_called_once_with(ready, None)

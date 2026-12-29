@@ -937,6 +937,9 @@ class Envs:
     # Zero leaves admission governed by the existing row and pool limits.
     SGLANG_DECODE_JOIN_PROMPT_TOKENS = EnvInt(0)
     SGLANG_DECODE_JOIN_MIN_RUNNING = EnvInt(1)
+    # Fixed per-stream compute cost in prompt-token equivalents. Applied
+    # only to the soft admission budget, independent of KV reservations.
+    SGLANG_DECODE_JOIN_ROW_COST_TOKENS = EnvInt(0)
 
     # ===================================================================
     # Distributed and model-parallel runtime

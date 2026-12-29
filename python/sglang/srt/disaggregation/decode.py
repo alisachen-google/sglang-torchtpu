@@ -4940,8 +4940,11 @@ class SchedulerDisaggregationDecodeMixin:
         # stream: each query attends to its own context.
         budget = envs.SGLANG_DECODE_JOIN_PROMPT_TOKENS.get()
         if budget > 0 and num_not_used_batch > 0 and not health_check_only:
+            # Projections and MoE also scale with the number of streams.
+            # Use the same fixed charge for resident and joining users.
+            row_cost = max(0, envs.SGLANG_DECODE_JOIN_ROW_COST_TOKENS.get())
             remaining = budget - sum(
-                len(r.origin_input_ids)
+                row_cost + len(r.origin_input_ids)
                 for r in running_batch.reqs
                 if not is_health_check_req(r)
             )
@@ -4981,7 +4984,7 @@ class SchedulerDisaggregationDecodeMixin:
                 or id(req) in restores_ready
             ):
                 if remaining is not None and not is_health_check_req(req):
-                    tokens = len(req.origin_input_ids)
+                    tokens = row_cost + len(req.origin_input_ids)
                     # Always fill to the floor, even for a prompt larger
                     # than the budget. Close this pass at the first ready
                     # request that would exceed it. Keep walking for probe
