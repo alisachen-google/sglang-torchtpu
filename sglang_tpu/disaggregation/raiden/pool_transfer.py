@@ -171,6 +171,8 @@ def pool_manifest(groups: Any, attn_tp_size: int = 1) -> list[dict]:
             elif index < num_target + num_draft:
                 if draft_sal:
                     pools[-1]["seq_along_lane"] = True
+                if kind in getattr(groups, "draft_padded_kinds", ()):
+                    pools[-1]["draft_head_padded"] = True
             if kind == "fa" and full_shards and full_shards[index] > 1:
                 # This rank holds its 1/shards of every page (a split latent or
                 # index-key cache); tpu-sync does not read it.
@@ -194,6 +196,42 @@ def pool_manifest(groups: Any, attn_tp_size: int = 1) -> list[dict]:
     if len(tags) != len(set(tags)):
         raise ValueError("Raiden pipeline transfer requires distinct global layer IDs")
     return pools
+
+
+def _single_head_fp8_pages(groups, pools, *, producer: bool) -> dict[str, int]:
+    """Page bytes per decoder rank for a padded draft or its native receiver.
+
+    The common PP layout fingerprint cannot cover the draft, since all but
+    the last stage have none. BF16 and single-head FP8 use the same number
+    of bytes. Require a separate agreement before sending a padded page.
+    """
+    pages = {}
+    for pool in pools:
+        tag = pool["tag"]
+        if (
+            not is_draft_pool(tag)
+            or pool.get("dtype_tag") != "float8_e4m3fn"
+            or pool_is_seq_along_lane(pool)
+        ):
+            continue
+        swa = is_swa_pool(tag)
+        heads = getattr(
+            groups, "draft_swa_kv_head_num" if swa else "draft_kv_head_num", None
+        )
+        if (
+            not heads
+            or (not producer and heads != 1)
+            or (producer and not pool.get("draft_head_padded"))
+        ):
+            continue
+        tensor = (groups.swa if swa else groups.full)[pool["storage_index"]]
+        if len(tensor.shape) == 5 and tuple(tensor.shape[2:4]) == (heads, 4):
+            pages[tag] = pool["block_stride_bytes"] // heads
+    if producer and any(
+        p.get("draft_head_padded") and p["tag"] not in pages for p in pools
+    ):
+        raise ValueError("PP draft requires one FP8 word per destination head")
+    return pages
 
 
 def state_pools(groups: Any, attn_tp_size: int, *, first_index: int = 0) -> list[dict]:
@@ -598,6 +636,7 @@ class RaidenPoolTransfer:
     head_shard: tuple[int, int] | None = None
     draft_kv_heads: int | None = None
     draft_swa_kv_heads: int | None = None
+    single_head_fp8_pages: dict[str, int] | None = None
 
     def __init__(self, manager, groups):
         from tpu_sync.api.torch.reshard_client import ReshardClient
@@ -613,6 +652,9 @@ class RaidenPoolTransfer:
         # A pool family with another block count gets an engine of its own.
         self.pools, side_pools = pool_side_engine.split_manifest(
             pool_manifest(groups, manager.attn_tp_size)
+        )
+        self.single_head_fp8_pages = _single_head_fp8_pages(
+            groups, self.pools + side_pools, producer=self.producer
         )
         family = pool_side_engine.family_of(side_pools)
         self._check_pools(family)
@@ -1422,6 +1464,13 @@ class RaidenPoolTransfer:
             raise ValueError(
                 "Raiden pipeline consumers of one request disagree on attention TP"
             )
+        if self.single_head_fp8_pages and any(
+            meta.get("single_head_fp8_pages") != self.single_head_fp8_pages
+            for meta in self.replies[room].values()
+        ):
+            raise ValueError(
+                "PP draft needs matching FP8 single-head pages on every decoder rank"
+            )
         return widths.pop()
 
     def _page_shards(self) -> dict:
@@ -2142,6 +2191,11 @@ class RaidenPoolTransfer:
                 attn_tp_size=mgr.attn_tp_size,
                 attn_tp_rank=mgr.attn_tp_rank,
                 page_shards=self._page_shards(),
+                **(
+                    {"single_head_fp8_pages": self.single_head_fp8_pages}
+                    if self.single_head_fp8_pages
+                    else {}
+                ),
                 **(dict(page_stripes=page_stripes) if page_stripes else {}),
                 prefix_len=int(prefix_len),
                 pool_count=len(self.pools),

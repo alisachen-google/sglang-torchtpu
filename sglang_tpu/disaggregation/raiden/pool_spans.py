@@ -541,11 +541,37 @@ def pool_kv_heads(
     )
 
 
+def _head_padded_draft(
+    pool: dict, tensor: Any, heads: int, dst_tp: int, src_tp: int
+) -> bool:
+    """Recognize only a producer explicitly laid out for single-head consumers."""
+    if not pool.get("draft_head_padded"):
+        return False
+    if (
+        not is_draft_pool(pool["tag"])
+        or _kv_rank(tensor) != _FUSED_KV_RANK
+        or pool_is_seq_along_lane(pool)
+        or src_tp != 1
+        or heads <= 1
+        or dst_tp != heads
+        or int(tensor.shape[2]) != heads
+        or int(tensor.shape[3]) != 4
+        or pool.get("dtype_tag") != "float8_e4m3fn"
+        or tensor.element_size() != 1
+    ):
+        raise ValueError(
+            f"Invalid one-head FP8 draft transfer for {pool['tag']} to TP {dst_tp}"
+        )
+    return True
+
+
 def splits_head_packs(pool: dict, tensor: Any, total_kv_heads: int, tp: int) -> bool:
     """Whether a rank at attention TP ``tp`` holds part of a 32-bit pack of a
     fused page: fp8 packs two kv-heads into each word, whose bytes interleave,
     so a span cannot take one of them. SEQ_ALONG_LANE packs along head_dim."""
     if _kv_rank(tensor) != _FUSED_KV_RANK or pool_is_seq_along_lane(pool):
+        return False
+    if _head_padded_draft(pool, tensor, total_kv_heads, tp, 1):
         return False
     heads, _ = _heads_per_rank(tp, total_kv_heads)
     return heads % max(1, int(tensor.shape[3]) // 2) != 0
@@ -588,6 +614,7 @@ def head_slice_spans(
             draft_swa_total_kv_heads=draft_swa_total_kv_heads,
             src_tp=src_tp,
         )
+        padded = _head_padded_draft(pool, tensor, heads, dst_attn_tp, src_tp)
         runs = head_runs(
             src_tp=src_tp, src_rank=src_rank, dst_tp=dst_attn_tp, total_kv_heads=heads
         )
@@ -619,6 +646,7 @@ def head_slice_spans(
             )
         else:
             spans = _fused_run_spans(
+                head_padded=padded,
                 tensor=tensor,
                 num_pages=len(blocks),
                 runs=runs,
@@ -642,6 +670,7 @@ def head_slice_spans(
 
 def _fused_run_spans(
     *,
+    head_padded: bool = False,
     tensor: Any,
     num_pages: int,
     runs: list[HeadRun],
@@ -665,6 +694,11 @@ def _fused_run_spans(
     if kv_packing not in (1, 2, 4) or kv_packing * element_size != 4:
         raise ValueError("Raiden fused KV requires native 32-bit dtype packing")
     heads_per_pack = max(1, kv_packing // 2)
+    if head_padded:
+        # The producer wrote K, V, 0, 0 for *each* head. A single-head
+        # consumer uses exactly this padded row. Keep the 32-bit word whole.
+        hp_bytes *= heads_per_pack
+        heads_per_pack = 1
     src_heads, _ = _heads_per_rank(src_tp, total_kv_heads)
     dst_heads, _ = _heads_per_rank(dst_tp, total_kv_heads)
     src_row = -(-src_heads // heads_per_pack) * heads_per_pack * hp_bytes
@@ -870,6 +904,8 @@ def part_spans(
             src_shard=src_shard,
         )
     if dst_attn_tp == 1:
+        if any(pool.get("draft_head_padded") for pool in pools):
+            raise ValueError("A padded PP draft needs one destination rank per KV head")
         return source_spans(pools, full, swa, stripe=stripe) + last
     if stripe is not None:
         raise ValueError(

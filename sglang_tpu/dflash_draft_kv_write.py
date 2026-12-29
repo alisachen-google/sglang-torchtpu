@@ -13,6 +13,7 @@ import torch
 
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
 from sglang.srt.models.dflash import DFlashDraftModel
+from sglang_tpu.kv_head_packing import scatter_kv_ref
 from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool
 from sglang_tpu.models.dflash_mla import DFlashMLAAttention
 
@@ -175,26 +176,9 @@ def _scatter_layer_kv(
     if kv_pool.kv_pack_heads > 1:
         raise NotImplementedError("DFLASH draft KV writes need an unpacked KV pool")
     buf = kv_pool.get_fused_kv_buffer(layer_idx)
-    num_tokens = int(loc.shape[0])
-    head_dim = kv_pool.head_dim
-
-    if kv_pool.v_head_dim < head_dim:
-        v = torch.nn.functional.pad(v, (0, head_dim - kv_pool.v_head_dim))
-    kv = torch.stack([k, v], dim=2).reshape(num_tokens, kv_pool.head_num * 2, head_dim)
-    kv = torch.nn.functional.pad(
-        kv,
-        (
-            0,
-            kv_pool.padded_head_dim - head_dim,
-            0,
-            kv_pool.num_kv_heads_x2 - kv_pool.head_num * 2,
-        ),
-    )
-    buf.flatten(0, 1).index_copy_(
-        0,
-        loc.to(torch.long),
-        kv.view(num_tokens, *buf.shape[2:]).to(kv_pool.store_dtype),
-    )
+    if kv_pool.v_head_dim < kv_pool.head_dim:
+        v = torch.nn.functional.pad(v, (0, kv_pool.head_dim - kv_pool.v_head_dim))
+    scatter_kv_ref(buf, loc.to(torch.long), k, v)
 
 
 def get_contiguous_slot_spans(

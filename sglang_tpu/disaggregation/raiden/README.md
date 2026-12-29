@@ -334,9 +334,22 @@ Pool geometry and materialized TPU layouts must match between peers, and
 prefill and decode must both use hybrid SWA memory or both run with
 `--disable-hybrid-swa-memory`. Every pipeline stage needs at least one
 full-attention layer and, with hybrid SWA memory, at least one sliding-window
-layer. Speculative decoding is supported only on the decode, and only when its
-draft has no separate KV pool and takes no draft hidden states from the
-prefill.
+layer. The last prefill stage can supply the decoder's separate DFlash
+draft KV. The earlier stages have no draft pool.
+
+When a TP1 pipeline stage supplies exactly one DFlash KV head to each
+decoder rank, the usual FP8 packing would split a word. To give each
+rank a whole word, set `SGLANG_RAIDEN_DRAFT_DST_TP` on the prefill to the
+decode attention TP, equal to the global draft head count. Use
+`--speculative-draft-kv-cache-dtype fp8_e4m3` and the
+`pallas_tpu_rpa_v3` draft backend on both sides. Leave the prefill on its
+standard draft writer, with the fused draft writer and draft megakernel
+disabled. The last stage stores K, V and two zeros per head. Every decoder
+rank must report matching single-head FP8 pages before transfer. The
+decoder uses its native layout. This preserves the BF16 wire byte count
+and does not change draft weight precision. The default destination setting
+of zero leaves the producer layout unchanged.
+
 Host staging uses bounded leases when the installed Raiden supports per-pool
 staging, which hybrid SWA memory requires. Older PP-capable wheels use full
 host mirrors; startup measures their

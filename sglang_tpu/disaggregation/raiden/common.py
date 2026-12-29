@@ -240,6 +240,8 @@ class RaidenKVCacheGroups:
     # one), are SEQ_ALONG_LANE; the pipeline transfer slices heads by them.
     target_seq_along_lane: bool = False
     draft_seq_along_lane: Optional[bool] = None
+    # Draft pools that give each head a full FP8 word on the producer.
+    draft_padded_kinds: tuple[str, ...] = ()
 
 
 def _is_seq_along_lane_pool(pool: Optional[KVCache]) -> bool:
@@ -486,6 +488,7 @@ def get_raiden_kv_caches(
     full_ring = list(groups.full_ring) or [0] * len(full)
     target_seq_along_lane = _is_seq_along_lane_pool(pool)
     draft_seq_along_lane: Optional[bool] = None
+    draft_padded_kinds = ()
     num_draft_full = num_draft_swa = num_hidden_full = 0
     draft_kv_head_num: Optional[int] = None
     draft_swa_kv_head_num: Optional[int] = None
@@ -522,6 +525,11 @@ def get_raiden_kv_caches(
         draft_kv_head_num = getattr(full_draft_pool, "head_num", None)
         draft_swa_kv_head_num = getattr(swa_draft_pool, "head_num", None)
         draft_seq_along_lane = _is_seq_along_lane_pool(draft_pool)
+        draft_padded_kinds = tuple(
+            kind
+            for kind, subpool in (("fa", full_draft_pool), ("swa", swa_draft_pool))
+            if getattr(subpool, "KV_HEAD_STRIDE", 2) == 4
+        )
 
     if hidden_pool is not None:
         full.append(hidden_pool.buffer)
@@ -618,4 +626,5 @@ def get_raiden_kv_caches(
         seq_along_lane=target_seq_along_lane or bool(draft_seq_along_lane),
         target_seq_along_lane=target_seq_along_lane,
         draft_seq_along_lane=draft_seq_along_lane,
+        draft_padded_kinds=draft_padded_kinds,
     )

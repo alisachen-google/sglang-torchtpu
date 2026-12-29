@@ -26,7 +26,11 @@ from sglang_tpu.disaggregation.raiden.pool_spans import (
     splits_head_packs,
 )
 from sglang_tpu.experimental.speculative import pd_hidden_pool
-from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool, TpuSeqAlongLaneKVPool
+from sglang_tpu.kv_pool import (
+    TpuFusedMHATokenToKVPool,
+    TpuPPDraftFP8KVPool,
+    TpuSeqAlongLaneKVPool,
+)
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
@@ -336,26 +340,29 @@ def test_sal_producer_missing_heads_is_refused():
         head_slice_spans(pl.pool_manifest(groups), groups.full, [0], [], 8, HEADS)
 
 
-def test_sal_target_with_fused_bf16_draft_transfers_and_fingerprints():
-    """Muse PP8 -> TP8 with DFlash2: FP8 SEQ_ALONG_LANE target paired with BF16
+@pytest.mark.parametrize("padded", [False, True])
+def test_sal_target_with_fused_draft_transfers_and_fingerprints(monkeypatch, padded):
+    """Muse PP8 -> TP8 with DFlash2: FP8 SEQ_ALONG_LANE target paired with a
     fused SWA draft (8 total draft heads -> 1 head per TP8 decode rank)."""
+    draft_cls = TpuPPDraftFP8KVPool if padded else TpuFusedMHATokenToKVPool
+    draft_dtype = torch.float8_e4m3fn if padded else torch.bfloat16
+    if padded:
+        monkeypatch.setenv("SGLANG_RAIDEN_DRAFT_DST_TP", "8")
     dst_tp = 8
     draft_heads = 8
     getter = lambda t: ((4, 3, 2, 1, 0), ((8, 128),), t.element_size() * 8)  # noqa: E731
 
     target_stage0 = _sal_swa_pool(heads=HEADS, swa_ids=[0], full_ids=[1], swa_pages=3)
     target_stage7 = _sal_swa_pool(heads=HEADS, swa_ids=[58], full_ids=[59], swa_pages=3)
-    draft_stage7 = _pool(
-        TpuFusedMHATokenToKVPool, heads=draft_heads, dtype=torch.bfloat16, pages=3
-    )
+    draft_stage7 = _pool(draft_cls, heads=draft_heads, dtype=draft_dtype, pages=3)
     # Build an all-SWA draft pool matching windowed_draft.py.
     draft_stage7_swa = SWAKVPool(
         size=draft_stage7.size,
         size_swa=draft_stage7.size,
         swa_attention_layer_ids=[0, 1],
         full_attention_layer_ids=[],
-        token_to_kv_pool_class=TpuFusedMHATokenToKVPool,
-        dtype=torch.bfloat16,
+        token_to_kv_pool_class=draft_cls,
+        dtype=draft_dtype,
         head_num=draft_heads,
         head_dim=HEAD_DIM,
         page_size=PAGE,
@@ -371,7 +378,7 @@ def test_sal_target_with_fused_bf16_draft_transfers_and_fingerprints():
         swa_attention_layer_ids=[0, 1],
         full_attention_layer_ids=[],
         token_to_kv_pool_class=TpuFusedMHATokenToKVPool,
-        dtype=torch.bfloat16,
+        dtype=draft_dtype,
         head_num=draft_heads // dst_tp,
         head_dim=HEAD_DIM,
         page_size=PAGE,
@@ -410,8 +417,38 @@ def test_sal_target_with_fused_bf16_draft_transfers_and_fingerprints():
     )
     assert fp0 == fp7 == fpd
 
-    # Verify head slicing for the BF16 fused draft SWA layers on the side engine.
+    # Verify head slicing for the fused draft SWA layers on the side engine.
     _, side_pools = pool_side_engine.split_manifest(p_stage7)
+    assert [bool(p.get("draft_head_padded")) for p in side_pools] == [
+        False,
+        padded,
+        padded,
+    ]
+    assert not any(p.get("draft_head_padded") for p in p_decode)
+    pages = pl._single_head_fp8_pages(g_stage7, side_pools, producer=True)
+    _, decode_side = pool_side_engine.split_manifest(p_decode)
+    assert pages == pl._single_head_fp8_pages(g_decode, decode_side, producer=False)
+    assert bool(pages) is padded
+    if padded:
+        assert pages == {f"draft.swa.l{i}": PAGE * 4 * HEAD_DIM for i in range(2)}
+        with pytest.raises(ValueError, match="one FP8 word"):
+            pl._single_head_fp8_pages(
+                g_stage7,
+                [dict(p, dtype_tag="bfloat16") for p in side_pools],
+                producer=True,
+            )
+        transfer = pl.RaidenPoolTransfer.__new__(pl.RaidenPoolTransfer)
+        transfer.single_head_fp8_pages = pages
+        transfer.replies = {
+            7: {
+                r: {"attn_tp_size": dst_tp, "single_head_fp8_pages": pages}
+                for r in range(dst_tp)
+            }
+        }
+        assert transfer._dst_attn_tp(7) == dst_tp
+        transfer.replies[7][5].pop("single_head_fp8_pages")
+        with pytest.raises(ValueError, match="every decoder rank"):
+            transfer._dst_attn_tp(7)
     for buf in g_stage7.swa:
         _randomize(buf, seed=11)
     assert not any(
@@ -439,7 +476,7 @@ def test_sal_target_with_fused_bf16_draft_transfers_and_fingerprints():
         _pool(
             TpuFusedMHATokenToKVPool,
             heads=draft_heads // dst_tp,
-            dtype=torch.bfloat16,
+            dtype=draft_dtype,
             pages=3,
         ).get_fused_kv_buffer(0)
         for _ in range(dst_tp)

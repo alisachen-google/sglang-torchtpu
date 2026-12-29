@@ -149,6 +149,9 @@ class TpuFusedMHATokenToKVPool(MHATokenToKVPool):
     # into its HiCache storage key; a subclass that changes the arrangement
     # must restate it, or pages it writes would be read back by this layout.
     KV_LAYOUT_NAME = "token-major"
+    # K and V normally take adjacent elements. A draft producer can also
+    # reserve trailing padding per head so a TP rank receives a whole word.
+    KV_HEAD_STRIDE = 2
     # HiCache io backends (--hicache-io-backend) that can offload this pool to
     # host; hicache_hook refuses the rest at startup. torch_tpu's host pool
     # stores this 5D row verbatim; TPU DMA backends add themselves through
@@ -185,7 +188,7 @@ class TpuFusedMHATokenToKVPool(MHATokenToKVPool):
         ):
             num_kv_heads, head_dim = 1, num_kv_heads * head_dim
         packing = _torch_dtype_packing(store_dtype)
-        num_kv_heads_x2 = _cdiv(num_kv_heads * 2, packing) * packing
+        num_kv_heads_x2 = _cdiv(num_kv_heads * cls.KV_HEAD_STRIDE, packing) * packing
         padded_head_dim = (
             _cdiv(head_dim, cls.HEAD_DIM_ALIGNMENT) * cls.HEAD_DIM_ALIGNMENT
         )
@@ -288,7 +291,8 @@ class TpuFusedMHATokenToKVPool(MHATokenToKVPool):
         self.kv_cache_layout = f"{self.kv_pool_layout()}:{self.kv_layout_tag()}"
         # K and V are interleaved along the kv-heads axis, then packed in 32-bit lanes.
         self.num_kv_heads_x2 = (
-            _cdiv(self.head_num * 2, self.kv_packing) * self.kv_packing
+            _cdiv(self.head_num * self.KV_HEAD_STRIDE, self.kv_packing)
+            * self.kv_packing
         )
 
         if self.size % self.page_size != 0:
@@ -589,7 +593,7 @@ class TpuFusedMHATokenToKVPool(MHATokenToKVPool):
         return list(self.kv_buffer)
 
     def _logical_kv_view(self, layer_id: int) -> torch.Tensor:
-        """Return a logical [num_tokens, num_kv_heads*2, head_dim] view.
+        """Flatten the page and pack axes, retaining any padding within a row.
 
         Used by HiCache / radix cache helpers that want to read K and V back
         out separately. Note the head dim has padding to a multiple of 128.
@@ -602,14 +606,15 @@ class TpuFusedMHATokenToKVPool(MHATokenToKVPool):
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait()
         view = self._logical_kv_view(layer_id)
-        # K heads are the even indices of the interleaved KV axis.
-        return view[:, 0 : 2 * self.head_num : 2, : self.head_dim]
+        stride = self.KV_HEAD_STRIDE
+        return view[:, 0 : stride * self.head_num : stride, : self.head_dim]
 
     def get_value_buffer(self, layer_id: int) -> torch.Tensor:
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait()
         view = self._logical_kv_view(layer_id)
-        return view[:, 1 : 2 * self.head_num : 2, : self.head_dim]
+        stride = self.KV_HEAD_STRIDE
+        return view[:, 1 : stride * self.head_num : stride, : self.head_dim]
 
     def get_kv_buffer(self, layer_id: int) -> Tuple[torch.Tensor, torch.Tensor]:
         return self.get_key_buffer(layer_id), self.get_value_buffer(layer_id)
@@ -658,6 +663,38 @@ class TpuFusedMHATokenToKVPool(MHATokenToKVPool):
         # them twice and inflated every KV-transfer byte count by that factor.
         kv_item_lens = [buf[0].nbytes for buf in self.kv_buffer]
         return kv_data_ptrs, kv_data_lens, kv_item_lens
+
+
+class TpuPPDraftFP8KVPool(TpuFusedMHATokenToKVPool):
+    """Write-only DFlash prefill pool with one FP8 K/V pair per word.
+
+    One decoder rank owns exactly one head. Match its native four-element
+    row on the producer so Raiden can transfer a whole pack per rank. The
+    prefill never runs draft attention against this producer-only layout.
+    """
+
+    KV_LAYOUT_NAME = "token-major-pp-draft-head"
+    KV_HEAD_STRIDE = 4
+    PACKS_HEADS = False
+    kv_offload_io_backends = frozenset({"torch_tpu"})
+
+    @classmethod
+    def kv_bytes_per_token_per_layer(
+        cls, *, num_kv_heads, head_dim, v_head_dim, store_dtype
+    ):
+        from sglang_tpu.envs import envs
+
+        dst_tp = envs.SGLANG_RAIDEN_DRAFT_DST_TP.get()
+        if store_dtype != torch.float8_e4m3fn or num_kv_heads != dst_tp or dst_tp <= 1:
+            raise ValueError(
+                "PP draft FP8 pages require e4m3 and one KV head per destination rank"
+            )
+        return super().kv_bytes_per_token_per_layer(
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            v_head_dim=v_head_dim,
+            store_dtype=store_dtype,
+        )
 
 
 class TpuFlywheelKVPool(TpuFusedMHATokenToKVPool):
@@ -1839,5 +1876,8 @@ class TpuDcpSplitMLATokenToKVPool(TpuSplitMLATokenToKVPool):
 # tpu-sync (Raiden) copies whole pages by their dim-0 block id, so it serves
 # any page-major pool exposing page_buffers.
 register_hicache_io_backend_pools(
-    TPU_HICACHE_IO_BACKEND, TpuFusedMHATokenToKVPool, TpuSeqAlongLaneKVPool
+    TPU_HICACHE_IO_BACKEND,
+    TpuFusedMHATokenToKVPool,
+    TpuSeqAlongLaneKVPool,
+    TpuPPDraftFP8KVPool,
 )
