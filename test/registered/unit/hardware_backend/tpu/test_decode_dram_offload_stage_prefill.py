@@ -146,7 +146,7 @@ class _Ops:
 
 
 class _Ring:
-    def __init__(self, stages=4, lag=3, max_inflight_pages=100):
+    def __init__(self, stages=4, lag=3, max_inflight_pages=100, context_pages=100):
         self.slot = 0
         self.evicted = set()
         # Leaves whose push cannot begin beside the pushes in flight; a fact
@@ -157,7 +157,11 @@ class _Ring:
         self.stages = [
             workers.StagePrefillWorkers(
                 workers.StagePushCore(ops),
-                workers.StageRecallCore(ops, max_inflight_pages=max_inflight_pages),
+                workers.StageRecallCore(
+                    ops,
+                    max_inflight_pages=max_inflight_pages,
+                    context_pages=context_pages,
+                ),
             )
             for ops in self.ops
         ]
@@ -414,6 +418,86 @@ class TestPush(unittest.TestCase):
         for stage in ring.stages:
             stage.push.reset()
         self.assertEqual(self._push_once(ring), 2)
+
+
+class TestRecallUnderWritePressure(unittest.TestCase):
+    def _overlap(self, writes, pages=(3, 5, 7)):
+        ring = _Ring(stages=8, lag=7, max_inflight_pages=24, context_pages=8)
+        for ops in ring.ops:
+            ops.pick_result = [(f"k{i}", f"leaf{i}") for i in range(writes)]
+        ring.step(12)
+        ring.rooms = list(range(1000, 1000 + len(pages)))
+        for ops in ring.ops:
+            ops.pick_result = None
+            ops.lacking.update(ring.rooms)
+            ops.offers.update(zip(ring.rooms, pages))
+        ring.step(23)
+        return ring
+
+    def _starts(self, ring):
+        return [e[2] for e in ring.same_on_every_stage(self, "start")]
+
+    def test_saturated_writes_wait_only_until_one_settles(self):
+        for stored in (True, False):
+            with self.subTest(stored=stored):
+                ring = self._overlap(workers.MAX_INFLIGHT)
+                self.assertEqual(self._starts(ring), [1000, 1001])
+                for ops in ring.ops[:-1]:
+                    ops.outcomes[1] = True
+                ring.step(12)
+                self.assertEqual(self._starts(ring), [1000, 1001])
+                ring.ops[-1].outcomes[1] = stored
+                ring.step(20)
+                self.assertEqual(self._starts(ring), [1000, 1001, 1002])
+                for ops in ring.ops:
+                    ops.read_outcomes.update({1000: True, 1001: False, 1002: True})
+                ring.step(12)
+                self.assertEqual(
+                    [e[2] for e in ring.same_on_every_stage(self, "abandon")], [1001]
+                )
+                for stage in ring.stages:
+                    self.assertEqual(stage.recall.stats["write_waits"], 1)
+                    self.assertFalse(stage.recall.has_recalls_in_flight())
+
+    def test_available_write_slot_keeps_parallel_reads(self):
+        for writes in (0, workers.MAX_INFLIGHT - 1):
+            ring = self._overlap(writes)
+            self.assertEqual(self._starts(ring), [1000, 1001, 1002])
+            for stage in ring.stages:
+                self.assertEqual(stage.recall.stats["write_waits"], 0)
+
+    def test_progress_with_no_write_completions(self):
+        ring = self._overlap(workers.MAX_INFLIGHT, pages=(10, 7))
+        self.assertEqual(self._starts(ring), [1000])
+        for ops in ring.ops:
+            ops.read_outcomes[1000] = False
+        ring.step(12)
+        self.assertEqual(self._starts(ring), [1000, 1001])
+
+    def test_younger_small_offer_waits_for_the_older_read(self):
+        ring = self._overlap(workers.MAX_INFLIGHT, pages=(7, 4))
+        self.assertEqual(self._starts(ring), [1000])
+        # A smaller room arriving later cannot jump the waiting read.
+        ring.rooms.append(9999)
+        for ops in ring.ops:
+            ops.offers[9999] = 1
+            ops.lacking.add(9999)
+        ring.step(20)
+        self.assertEqual(self._starts(ring), [1000])
+        for ops in ring.ops:
+            ops.read_outcomes[1000] = True
+        ring.step(12)
+        self.assertEqual(self._starts(ring), [1000, 1001, 9999])
+
+    def test_slow_waiter_can_still_fall_back(self):
+        ring = self._overlap(workers.MAX_INFLIGHT, pages=(7, 4))
+        self.assertEqual(self._starts(ring), [1000])
+        ring.ops[-1].slow = True
+        ring.step(12)
+        self.assertEqual(self._starts(ring), [1000])
+        self.assertEqual(len(ring.same_on_every_stage(self, "skipped")), 1)
+        for stage in ring.stages:
+            self.assertNotIn(1001, stage.recall.open_rooms())
 
 
 class TestRecall(unittest.TestCase):

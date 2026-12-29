@@ -136,6 +136,7 @@ class _Stage:
         self.queue = SimpleNamespace(queue=[])
         self.scheduler = SimpleNamespace(
             tree_cache=self.cache,
+            model_config=SimpleNamespace(context_len=64 * page_size),
             # The engine attaches the extension while it builds the queue.
             disagg_prefill_bootstrap_queue=None,
             waiting_queue=[],

@@ -131,6 +131,9 @@ class StagePushCore:
         self._next_seq = 1
         self.stats = dict.fromkeys(("started", "stored", "declined", "stale"), 0)
 
+    def at_capacity(self) -> bool:
+        return len(self._pushes) >= MAX_INFLIGHT
+
     def has_pushes_in_flight(self) -> bool:
         return bool(self._pushes)
 
@@ -140,7 +143,7 @@ class StagePushCore:
         self._begun.clear()
 
     def votes(self, votes: Votes) -> None:
-        if len(self._pushes) < MAX_INFLIGHT:
+        if not self.at_capacity():
             for key, leaf in self._ops.pick(MAX_INFLIGHT - len(self._pushes)):
                 self._proposed[key] = leaf
                 self._proposed.move_to_end(key)
@@ -168,7 +171,7 @@ class StagePushCore:
                 continue
             # Every stage cast this key, so every stage holds its leaf.
             leaf = self._proposed.get(name[5:])
-            full = len(self._pushes) >= MAX_INFLIGHT
+            full = self.at_capacity()
             if full or (leaf is not None and not self._ops.has_room(leaf)):
                 # No room now, on every stage alike. The key is not spent: a
                 # later verdict begins the push once one in flight settled.
@@ -237,11 +240,17 @@ class StageRecallCore:
     """
 
     def __init__(
-        self, ops: Any, *, max_inflight_pages: int, tracer: Any = None
+        self,
+        ops: Any,
+        *,
+        max_inflight_pages: int,
+        context_pages: int,
+        tracer: Any = None,
     ) -> None:
         self._ops = ops
         self._tracer = tracer
         self._max_inflight_pages = max_inflight_pages
+        self._busy_pages = min(context_pages, max_inflight_pages)
         self._recalls: Dict[int, _Recall] = {}
         self._done = _Recent()
         self.stats = dict.fromkeys(
@@ -251,6 +260,7 @@ class StageRecallCore:
                 "pulled_pages",
                 "held",
                 "waited",
+                "write_waits",
                 "over_budget",
                 "too_slow",
                 "late",
@@ -301,15 +311,35 @@ class StageRecallCore:
                     votes.any_of.add(f"recall-{room}")
 
     def settle(self, verdict: Verdict) -> None:
-        for room in sorted(self._recalls):
+        # A full set of write-backs pins the very leaves that host
+        # eviction would normally take. Large concurrent reads can then
+        # evict the next branches before they have a chance to be stored.
+        # Only under that pressure, serve in offer order and let a blocked
+        # read drain the budget. All stages insert in sorted verdict order.
+        busy = "push_full" in verdict.all_of
+        draining = False
+        order = list(self._recalls) if busy else sorted(self._recalls)
+        for room in order:
             recall = self._recalls[room]
             timed = f"recall@{room}" in verdict.all_of
             slow = f"recall~{room}" in verdict.any_of
             if recall.phase == "eval":
                 if timed and f"recall={room}" in verdict.all_of:
                     self._decide_pull(
-                        room, recall, f"recall+{room}" in verdict.any_of, slow
+                        room,
+                        recall,
+                        f"recall+{room}" in verdict.any_of,
+                        slow,
+                        busy=busy,
+                        draining=draining,
                     )
+                if (
+                    busy
+                    and recall.waited
+                    and recall.phase == "eval"
+                    and room in self._recalls
+                ):
+                    draining = True
             elif recall.phase == "pull" and f"recall!{room}" in verdict.all_of:
                 del self._recalls[room]
                 failed = f"recall-{room}" in verdict.any_of
@@ -349,8 +379,18 @@ class StageRecallCore:
             )
 
     def _decide_pull(
-        self, room: int, recall: _Recall, lacking: bool, slow: bool
+        self,
+        room: int,
+        recall: _Recall,
+        lacking: bool,
+        slow: bool,
+        *,
+        busy: bool,
+        draining: bool,
     ) -> None:
+        inflight = self._inflight_pages()
+        # The first read always has the entire original host allowance.
+        budget = self._busy_pages if busy and inflight else self._max_inflight_pages
         if not lacking:
             decision = "held"
         elif slow:
@@ -358,7 +398,7 @@ class StageRecallCore:
             self._ops.skipped()
         elif recall.pages > self._max_inflight_pages:
             decision = "over_budget"
-        elif self._inflight_pages() + recall.pages > self._max_inflight_pages:
+        elif draining or inflight + recall.pages > budget:
             # The landings in flight leave no room now. The request stays in
             # bootstrap and this is decided again at every verdict: giving
             # the offer up computed the whole prompt again (seen: every
@@ -373,10 +413,18 @@ class StageRecallCore:
                 room=room,
                 pages=recall.pages,
                 decision=decision,
-                inflight_pages=self._inflight_pages(),
-                budget_pages=self._max_inflight_pages,
+                inflight_pages=inflight,
+                budget_pages=budget,
+                push_full=busy,
+                draining=draining,
             )
         if decision == "wait":
+            if (
+                busy
+                and not recall.waited
+                and inflight + recall.pages <= self._max_inflight_pages
+            ):
+                self.stats["write_waits"] += 1
             self.stats["waited"] += not recall.waited
             recall.waited = True
             return
@@ -402,6 +450,12 @@ class StagePrefillWorkers:
     def cast(self, rooms: Iterable[int]) -> Votes:
         votes = Votes()
         self.recall.votes(votes, rooms)
+        # Carry this vote only alongside an evaluation. A stage never
+        # changes the read order based on a local transfer completion.
+        if self.push.at_capacity() and any(
+            key.startswith("recall=") for key in votes.all_of
+        ):
+            votes.all_of.add("push_full")
         self.push.votes(votes)
         return votes
 
