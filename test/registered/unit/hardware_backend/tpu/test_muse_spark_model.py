@@ -592,6 +592,7 @@ class TestMuseSparkPipelineParallel(CustomTestCase):
             )
             self.capture_aux_hidden_states = False
             self._megakernel = None
+            self._pp_stage = None
 
         fake_non_first = SimpleNamespace(
             pp_group=SimpleNamespace(
@@ -765,9 +766,16 @@ def _fake_megakernel_model(n_layers: int = 3):
     decoder.rotary_emb = MuseSparkInterleavedRope(8, max_position=64, base=10000.0)
     decoder.embed_tokens = torch.nn.Embedding(vocab, hidden, dtype=torch.bfloat16)
     decoder.norm = MuseSparkRMSNorm(hidden, eps=1e-5)
+    # This fixture skips checkpoint loading. Initialize the empty norm gains
+    # before comparing snapshots across preparation.
+    for module in decoder.modules():
+        if isinstance(module, MuseSparkRMSNorm):
+            torch.nn.init.ones_(module.weight)
     model = torch.nn.Module()
     model.model = decoder
     model.lm_head = torch.nn.Linear(hidden, vocab, bias=False, dtype=torch.bfloat16)
+    model._pp_stage_enabled = False
+    model._pp_stage = None
     model._megakernel_enabled = True
     model._megakernel = None
     return model
@@ -783,8 +791,10 @@ _FREED_BY_EP_MEGAKERNEL = (
 )
 
 
-class TestMuseSparkEpMegakernelWeightRelease(CustomTestCase):
-    def _precompile(self, model, moe_mode: str) -> list:
+class TestMuseSparkMegakernelWeightRelease(CustomTestCase):
+    def _precompile(
+        self, model, moe_mode: str, *, max_rows: int = 64, mode: str = "null"
+    ) -> list:
         import sglang_tpu.models.muse_spark as muse_mod
         from sglang_tpu.megakernels.muse_megakernel.ops import MuseMegakernel
 
@@ -792,7 +802,16 @@ class TestMuseSparkEpMegakernelWeightRelease(CustomTestCase):
             patch.object(
                 MuseMegakernel,
                 "from_model",
-                return_value=SimpleNamespace(moe_mode=moe_mode),
+                return_value=SimpleNamespace(
+                    moe_mode=moe_mode,
+                    tp_size=8,
+                    max_rows=max_rows,
+                ),
+            ),
+            patch.object(
+                muse_mod,
+                "get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode=mode),
             ),
             patch("sglang_tpu.fp8_lm_head.TpuFp8LmHeadMethod"),
             patch.object(
@@ -875,6 +894,103 @@ class TestMuseSparkEpMegakernelWeightRelease(CustomTestCase):
         self.assertEqual(set(tables), {"cos", "sin"})
         self.assertFalse(getattr(decoder, "native_weights_freed", False))
         self.assertEqual(logs, [])
+
+    def _compile_tp_decode(
+        self,
+        model,
+        *,
+        mode="decode",
+        algorithm="DFLASH",
+        width=4,
+        running=14,
+        max_bs=14,
+        buckets=(1, 3, 14),
+        max_rows=64,
+        compiled=True,
+        vision=False,
+    ):
+        import sglang_tpu.models.muse_spark as muse_mod
+
+        model.vision_enabled = vision
+        graph = SimpleNamespace(
+            enable_torch_compile=compiled,
+            torch_compile_max_bs=max_bs,
+            tpu_compile_bs=buckets,
+        )
+        spec = SimpleNamespace(
+            speculative_algorithm=algorithm, speculative_num_draft_tokens=width
+        )
+        with (
+            patch.object(
+                muse_mod,
+                "get_schedule",
+                return_value=SimpleNamespace(max_running_requests=running),
+            ),
+            patch.object(muse_mod, "get_spec", return_value=spec),
+            patch.object(
+                muse_mod, "get_exec", return_value=SimpleNamespace(graph=graph)
+            ),
+        ):
+            return self._precompile(model, "tp", max_rows=max_rows, mode=mode)
+
+    @parameterized.expand(
+        [
+            ("partial_tile", 4, 14),
+            ("full_tile", 4, 16),
+            ("wide_draft", 8, 8),
+        ]
+    )
+    def test_tp_decode_releases_native_copies(self, _, width, running):
+        model = _fake_megakernel_model()
+        before = dict(model.named_parameters())
+        logs = self._compile_tp_decode(
+            model, width=width, running=running, max_bs=running, buckets=(1, running)
+        )
+        released = {
+            f"model.layers.{i}.{name}"
+            for i in range(len(model.model.layers))
+            for name in _FREED_BY_EP_MEGAKERNEL
+        }
+        after = dict(model.named_parameters())
+        self.assertEqual(before.keys() - after.keys(), released)
+        self.assertTrue(all(before[n].numel() == 0 for n in released))
+        self.assertTrue(all(after[n] is before[n] for n in after))
+        self.assertTrue(model.model.native_weights_freed)
+        self.assertEqual(dict(model.model.rotary_emb.named_buffers()), {})
+        self.assertIn("Muse TP", logs[0])
+
+    @parameterized.expand(
+        [
+            ("prefill", {"mode": "prefill"}),
+            ("vision", {"vision": True}),
+            ("unified", {"mode": "null"}),
+            ("unsupported_spec", {"algorithm": "EAGLE"}),
+            ("unknown_width", {"width": None}),
+            ("missing_bound", {"running": None}),
+            ("eager", {"compiled": False}),
+            ("missing_grid", {"max_bs": None}),
+            ("missing_tile_padding", {"max_rows": 56}),
+            ("schedule", {"running": 17}),
+            ("compile_limit", {"max_bs": 17}),
+            ("compile_bucket", {"buckets": (1, 14, 17)}),
+            ("wide_verify", {"width": 8, "running": 9, "max_bs": 9, "buckets": (1, 9)}),
+        ]
+    )
+    def test_tp_keeps_native_fallback(self, _, changes):
+        model = _fake_megakernel_model()
+
+        def snapshot():
+            return {
+                name: value.detach().contiguous().view(torch.uint8).clone()
+                for name, value in (*model.named_parameters(), *model.named_buffers())
+            }
+
+        before = snapshot()
+        self.assertEqual(self._compile_tp_decode(model, **changes), [])
+        after = snapshot()
+        self.assertEqual(before.keys(), after.keys())
+        self.assertTrue(all(torch.equal(after[n], before[n]) for n in after))
+        self.assertFalse(getattr(model.model, "native_weights_freed", False))
 
     def test_native_decoder_refuses_to_run_once_freed(self):
         from sglang_tpu.models.muse_spark import MuseSparkTextModel
