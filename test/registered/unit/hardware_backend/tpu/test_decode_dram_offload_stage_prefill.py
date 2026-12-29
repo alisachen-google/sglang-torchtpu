@@ -146,7 +146,7 @@ class _Ops:
 
 
 class _Ring:
-    def __init__(self, stages=4, lag=3, max_inflight_pages=100):
+    def __init__(self, stages=4, lag=3, max_inflight_pages=100, context_pages=100):
         self.slot = 0
         self.evicted = set()
         # Leaves whose push cannot begin beside the pushes in flight; a fact
@@ -157,7 +157,11 @@ class _Ring:
         self.stages = [
             workers.StagePrefillWorkers(
                 workers.StagePushCore(ops),
-                workers.StageRecallCore(ops, max_inflight_pages=max_inflight_pages),
+                workers.StageRecallCore(
+                    ops,
+                    max_inflight_pages=max_inflight_pages,
+                    context_pages=context_pages,
+                ),
             )
             for ops in self.ops
         ]
@@ -540,6 +544,54 @@ class TestRecall(unittest.TestCase):
         self.assertEqual([e[2] for e in committed], [1000, 1001])
         self.assertEqual([s.recall.stats["over_budget"] for s in ring.stages], [0] * 4)
         self.assertEqual([s.recall.stats["waited"] for s in ring.stages], [1] * 4)
+
+    def test_parallel_pulls_fill_one_context_then_resume_in_arrival_order(self):
+        ring = _Ring(stages=8, lag=8, max_inflight_pages=24, context_pages=8)
+        ring.rooms = [1001, 1002, 1003]
+        for ops in ring.ops:
+            ops.lacking.update(ring.rooms)
+            ops.offers.update({1001: 3, 1002: 5, 1003: 7})
+        ring.step(28)
+
+        def started():
+            return [e[2] for e in ring.same_on_every_stage(self, "start")]
+
+        self.assertEqual(started(), [1001, 1002])
+        # A newer, lower-numbered room fits when only the first read
+        # lands. The seven-page waiter must be able to make progress.
+        ring.rooms.append(1000)
+        for ops in ring.ops:
+            ops.offers[1000] = 2
+            ops.lacking.add(1000)
+            ops.read_outcomes[1001] = True
+        ring.step(28)
+        self.assertEqual(started(), [1001, 1002])
+        for ops in ring.ops:
+            ops.read_outcomes[1002] = False
+        ring.step(28)
+        self.assertEqual(started(), [1001, 1002, 1003])
+        for ops in ring.ops:
+            ops.read_outcomes[1003] = True
+            ops.read_outcomes[1000] = True
+        ring.step(45)
+        self.assertEqual(started(), [1001, 1002, 1003, 1000])
+        committed = ring.same_on_every_stage(self, "commit")
+        self.assertEqual([e[2] for e in committed], [1001, 1003, 1000])
+        abandoned = ring.same_on_every_stage(self, "abandon")
+        self.assertEqual([e[2] for e in abandoned], [1002])
+        self.assertEqual([s.recall.stats["waited"] for s in ring.stages], [2] * 8)
+        self.assertTrue(all(not stage.busy() for stage in ring.stages))
+
+    def test_single_pull_above_concurrent_limit_keeps_the_host_budget(self):
+        ring = _Ring(max_inflight_pages=12, context_pages=4)
+        for ops in ring.ops:
+            ops.offers[1000] = 12
+            ops.lacking.add(1000)
+            ops.read_outcomes[1000] = True
+        ring.step(24)
+        committed = ring.same_on_every_stage(self, "commit")
+        self.assertEqual([e[2] for e in committed], [1000])
+        self.assertEqual([s.recall.stats["over_budget"] for s in ring.stages], [0] * 4)
 
     def test_a_pull_larger_than_the_whole_budget_is_given_up(self):
         ring = _Ring(max_inflight_pages=4)

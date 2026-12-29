@@ -304,7 +304,11 @@ def _pipeline_prefill_extension(
         workers=StagePrefillWorkers(
             StagePushCore(push, tracer=tracer),
             StageRecallCore(
-                recall, max_inflight_pages=recall.max_inflight_pages(), tracer=tracer
+                recall,
+                max_inflight_pages=recall.max_inflight_pages(),
+                context_pages=(scheduler.model_config.context_len + page_size - 1)
+                // page_size,
+                tracer=tracer,
             ),
         ),
         push=push,
