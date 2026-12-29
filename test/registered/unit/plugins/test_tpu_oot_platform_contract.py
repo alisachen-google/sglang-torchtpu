@@ -836,6 +836,7 @@ class TestTpuDebtRatchet(CustomTestCase):
 # Attributes a patch creates on a core class rather than replaces.
 ADDED_BY_PATCHES = {
     "sglang.srt.mem_cache.unified_radix_cache.UnifiedRadixCache._write_back_copy_ahead",
+    "sglang.srt.mem_cache.unified_radix_cache.UnifiedRadixCache.poll_free_ahead_while_waiting",
 }
 
 

@@ -10,8 +10,8 @@ Anywhere else a load stays one copy. No TPU or tpu-sync.
 from types import SimpleNamespace
 
 import pytest
-
 from sglang.test.ci.ci_register import register_cpu_ci
+
 from sglang_tpu.disaggregation.raiden import copy_bound, landing_log
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.raiden_transfer import (
@@ -241,3 +241,40 @@ def test_only_a_decode_behind_a_pipeline_prefill_restores_in_pieces(monkeypatch)
             assert copy_bound.decode_restore_pages(mib) == 0
         monkeypatch.undo()  # no server configuration published
         assert copy_bound.decode_restore_pages(mib) == 0
+
+
+@pytest.mark.parametrize(
+    ("limit", "width_mib", "expected_pages"),
+    [("32", 1, 32), ("32", 3, 10), ("24", 1, 24), ("0", 2, 1), ("", 1, 256)],
+)
+def test_copy_limit_is_ready_before_decode_registration(
+    monkeypatch, limit, width_mib, expected_pages
+):
+    # The decoder builds its own HiCache before it registers any PP rooms.
+    monkeypatch.setenv("SGLANG_RAIDEN_DECODE_COPY_MIB", limit)
+    monkeypatch.setattr(
+        copy_bound, "get_disagg", lambda: SimpleNamespace(disaggregation_mode="decode")
+    )
+    page_bytes = width_mib * 1024**2
+    with tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.override(True):
+        assert copy_bound.decode_restore_pages(page_bytes) == expected_pages
+        assert copy_bound.copy_pages(page_bytes) == expected_pages
+    # Neither the default nor another test's control budget may be mutated.
+    monkeypatch.delenv("SGLANG_RAIDEN_DECODE_COPY_MIB")
+    assert copy_bound.copy_pages(1024**2) == 256
+
+
+def test_bad_copy_limit_fails_at_first_use(monkeypatch):
+    monkeypatch.setenv("SGLANG_RAIDEN_DECODE_COPY_MIB", "invalid")
+    with pytest.raises(ValueError):
+        copy_bound.copy_pages(1024**2)
+
+
+@pytest.mark.parametrize("mode", ["prefill", "null"])
+def test_copy_limit_does_not_split_restores_on_other_roles(monkeypatch, mode):
+    monkeypatch.setenv("SGLANG_RAIDEN_DECODE_COPY_MIB", "24")
+    monkeypatch.setattr(
+        copy_bound, "get_disagg", lambda: SimpleNamespace(disaggregation_mode=mode)
+    )
+    with tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.override(True):
+        assert copy_bound.decode_restore_pages(1024**2) == 0
