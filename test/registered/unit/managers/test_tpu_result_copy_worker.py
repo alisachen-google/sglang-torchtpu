@@ -296,7 +296,10 @@ def test_view_tail_is_cloned_on_the_submitting_thread(monkeypatch):
     assert tail is draft_tail
 
 
-def test_copy_to_host_resolves_after_the_transfer_lands(monkeypatch):
+@pytest.mark.parametrize(("reserved", "expected"), [(None, {7}), ({8}, {8})])
+def test_copy_to_host_resolves_after_the_transfer_lands(
+    monkeypatch, reserved, expected
+):
     """A single-tensor copy is issued on the worker's stream and resolves only
     once its event has synchronized. A view is copied as it is: a device clone
     would add an eager program per step at the live batch shape. The worker
@@ -304,6 +307,7 @@ def test_copy_to_host_resolves_after_the_transfer_lands(monkeypatch):
     steps = []
     placed = []
     monkeypatch.setattr(cpu_pinning, "_other_cpus", {7})
+    monkeypatch.setattr(cpu_pinning, "_result_copy_cpus", reserved)
     monkeypatch.setattr(
         cpu_pinning.os,
         "sched_setaffinity",
@@ -354,7 +358,7 @@ def test_copy_to_host_resolves_after_the_transfer_lands(monkeypatch):
     view.clone.assert_not_called()
     view.to.assert_called_once_with("cpu", non_blocking=True)
     [(thread, pid, cpus)] = placed
-    assert thread != get_ident() and (pid, cpus) == (0, {7})
+    assert thread != get_ident() and (pid, cpus) == (0, expected)
     assert steps == [
         ("enter", private_stream),
         "copy",
