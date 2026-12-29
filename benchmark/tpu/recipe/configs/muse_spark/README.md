@@ -59,3 +59,39 @@ python3 -m benchmark.tpu.recipe.configs.muse_spark.windowed_draft
 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     python3 -m benchmark.tpu.launch_server --config recipe/configs/muse_spark/agentx_c22.py
 ```
+
+### Opt-in host dispatch test on the TP8 decoder
+
+Use `pd_decode_dispatch.json` on the decoder only, starting with the three
+dispatch settings unset in the control. This selects the existing
+fast AOT wrapper, direct call for eligible split executables and Dynamo
+parameter lifting. Keep the same decoder profile, draft precision and
+cache settings across arms. Start each arm in a separate process with a
+separate compilation cache. The patch points are installed at compile time.
+
+Run this from the repository root with the same decode environment as the
+control. The merge preserves existing settings and selects the three dispatch
+options. The example explicitly keeps BF16 draft weights on both arms.
+
+```bash
+export MUSE_PD_PREFILL_TP8=1 MUSE_PD_PREFILL=pp MUSE_PD_PROFILE=14:4:64
+dispatch=benchmark/tpu/recipe/configs/muse_spark/pd_decode_dispatch.json
+recipe=benchmark.tpu.recipe.configs.muse_spark.agentic
+base=$(python3 -c 'import json, os
+print(json.dumps({**json.loads(os.getenv("MUSE_PD_ENV_JSON") or "{}"),
+                  "SGLANG_TPU_DFLASH_FP8_DRAFT": "0"}))')
+candidate=$(python3 -c 'import json, sys
+env = json.loads(sys.argv[1])
+with open(sys.argv[2]) as f:
+    overlay = json.load(f)
+if env.keys() & overlay.keys():
+    sys.exit("Remove dispatch overrides from the baseline before testing")
+print(json.dumps({**env, **overlay}))' "$base" "$dispatch")
+MUSE_PD_ENV_JSON="$base" python3 -m "$recipe" decode 80 --dry-run
+MUSE_PD_ENV_JSON="$candidate" python3 -m "$recipe" decode 80 --dry-run
+```
+
+Check identical fixed requests with real speculative acceptance before any
+throughput comparison. Monitor output parity, cold and warm KV recall,
+recompilations, the gap between successive main-model calls and client
+token rates. To revert, use the control environment on a fresh decoder.

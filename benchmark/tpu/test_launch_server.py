@@ -380,6 +380,58 @@ class TestRuntimeEnvironment(unittest.TestCase):
         with mock.patch.dict(os.environ, pp), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(agentic.main(["prefill", "24", "--dry-run"]), 0)
 
+    def _check_muse_pd_decode_dispatch(self, program, profile):
+        import contextlib
+        import io
+        import json
+        import os
+        from pathlib import Path
+        from unittest import mock
+
+        from benchmark.tpu.recipe.configs.muse_spark import agentic
+
+        overlay = json.loads(
+            Path(agentic.__file__).with_name("pd_decode_dispatch.json").read_text()
+        )
+        self.assertEqual(
+            overlay,
+            {
+                "SGLANG_TPU_AOT_LEAN_RUNTIME_WRAPPER": "1",
+                "SGLANG_TPU_SPLIT_EXEC_DIRECT_CALL": "1",
+                "SGLANG_TPU_DYNAMO_PARAMS_AS_GRAPH_ATTRS": "2",
+            },
+        )
+
+        def render(extra):
+            env = {
+                "MUSE_PD_PREFILL_TP8": "1",
+                "MUSE_PD_PREFILL": program,
+                "MUSE_PD_PROFILE": profile,
+                "MUSE_PD_ARGS_JSON": '{"hicache_size":6}',
+                "MUSE_PD_ENV_JSON": json.dumps(
+                    {"SGLANG_TPU_DFLASH_FP8_DRAFT": "0", **extra}
+                ),
+            }
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(out):
+                self.assertEqual(agentic.main(["decode", "80", "--dry-run"]), 0)
+            return json.loads(out.getvalue())
+
+        reference = render({})
+        self.assertFalse(overlay.keys() & reference["runtime_env"].keys())
+        self.assertEqual(reference["runtime_env"]["SGLANG_TPU_DFLASH_FP8_DRAFT"], "0")
+        reference["runtime_env"].update(overlay)
+        self.assertEqual(render(overlay), reference)
+
+    def test_muse_pp_high_throughput_decode_dispatch(self):
+        self._check_muse_pd_decode_dispatch("pp", "14:4:64")
+
+    def test_muse_pp_low_batch_decode_dispatch(self):
+        self._check_muse_pd_decode_dispatch("pp", "1:8:64")
+
+    def test_muse_spep_decode_dispatch(self):
+        self._check_muse_pd_decode_dispatch("spep", "8:4:64")
+
 
 if __name__ == "__main__":
     unittest.main()
