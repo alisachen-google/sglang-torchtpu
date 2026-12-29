@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Lossless storage behind the PP decode DRAM host-read interface."""
 
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -15,6 +17,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.decode_stage_branches import 
 from sglang_tpu.disaggregation.decode_dram_offload.stage_compression import (
     CompressedStagePool,
     StageBudget,
+    _PageWorkers,
 )
 from sglang_tpu.disaggregation.decode_dram_offload.stage_layout_store import (
     StageLayoutStore,
@@ -52,11 +55,14 @@ class _Native(FakeHostTransfer):
 
 
 class TestCompressedStage(CustomTestCase):
-    def pool(self, pages=128, slots=4, ratio=0.845):
+    def pool(self, pages=128, slots=4, ratio=0.845, workers=1):
         self.native = _Native(slots)
         pool = CompressedStagePool(
-            self.native, _BYTES, pages, StageBudget(ratio, slots)
+            self.native, _BYTES, pages, StageBudget(ratio, slots, workers)
         )
+        for team in (pool._encoders, pool._decoders):
+            if team.helpers:
+                self.addCleanup(team.helpers.shutdown)
         self.addCleanup(pool._worker.shutdown)
         self.addCleanup(pool._reader.shutdown)
         return pool
@@ -101,6 +107,77 @@ class TestCompressedStage(CustomTestCase):
         slots = pool.materialize("next", [1])
         np.testing.assert_array_equal(self.native.buf[slots[0]], data[3])
         pool.release("next")
+
+    def test_thread_count_and_sampling_order_do_not_change_page_bytes(self):
+        for workers in (0, 5):
+            with self.assertRaises(ValueError):
+                StageBudget(0.90, 16, workers)
+        data = np.random.default_rng(61).integers(0, 8, (139, 2, _LAYER), np.uint8)
+        pages = list(range(len(data)))
+        serial = self.pool(pages=256, slots=139)
+        self.land(serial, pages, data)
+        pool = self.pool(pages=256, slots=139, workers=4)
+        self.land(pool, pages[:50], data[:50])
+        self.land(pool, pages[50:], data[50:])
+        self.assertEqual(pool._codec.active_epoch, 2)
+        self.assertEqual(pool._values, serial._values)
+        self.assertEqual(pool._used, serial._used)
+        selection = [138, 0, 16, 5, 19, 20, 77, 125, 1, 127, 136]
+        slots = pool.materialize("mixed", selection)
+        np.testing.assert_array_equal(self.native.buf[slots], data[selection])
+        pool.release("mixed")
+        with self.assertRaises(KeyError):
+            pool.materialize("missing", [1, 500, 2, 4, 5, 6, 7, 8])
+        self.assertEqual(len(pool._available), 139)
+
+    def test_restore_keeps_all_slots_until_last_worker_even_on_failure(self):
+        pool = self.pool(slots=8, workers=2)
+        slow, failed, finish = (threading.Event() for _ in range(3))
+
+        def faulty(pages, slots):
+            if pages[0] == 0:
+                self.assertTrue(slow.wait(5))
+                failed.set()
+                raise BufferError("full")
+            slow.set()
+            self.assertTrue(finish.wait(5))
+
+        pool._restore_pages = faulty
+        with ThreadPoolExecutor(1) as worker:
+            result = worker.submit(pool.materialize, "restore", list(range(8)))
+            try:
+                self.assertTrue(failed.wait(5))
+                with self.assertRaises(TimeoutError):
+                    result.result(timeout=0.05)
+                self.assertFalse(pool.reserve("early", 1))
+            finally:
+                finish.set()
+            with self.assertRaisesRegex(BufferError, "full"):
+                result.result(timeout=5)
+        self.assertTrue(pool.reserve("next", 8))
+        pool.cancel_reservation("next")
+
+    def test_partial_dispatch_drains_accepted_tasks(self):
+        group = _PageWorkers(3, "test")
+        self.addCleanup(group.helpers.shutdown)
+        called = []
+        submit = group.helpers.submit
+
+        def partial(fn, pages, slots):
+            if pages[0] == 2:
+                raise RuntimeError("shutdown")
+            return submit(fn, pages, slots)
+
+        group.helpers.submit = partial
+        with self.assertRaisesRegex(RuntimeError, "shutdown"):
+            group.run(
+                lambda p, s: called.append((p, s)),
+                list(range(8)),
+                list(range(7, -1, -1)),
+            )
+        self.assertEqual(called, [([1, 4, 7], [6, 3, 0])])
+        with self.assertRaises(ValueError):
+            group.run(None, [], [1])
 
     def test_budget_abort_drops_partial_encoding_and_preserves_held_pages(self):
         pool = self.pool(pages=2, slots=2)
