@@ -978,6 +978,7 @@ class TpuEnvs:
     SGLANG_TPU_RPA_OUT_HEAD_NORM_EPS = EnvFloat(None)
     # Kernel-sweep knobs (anvil --env), read here so the compile cache keys them; unset = the
     # tuned default (dev_int). Muse megakernel tile / plan knobs (ops.py).
+    SGLANG_TPU_MUSE_MK_DEV_GLOBAL_SHALLOW = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_ROW_TILE = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_TILED_PAIR_Y = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_EXPERT_CHUNK = EnvInt(None)

@@ -1,17 +1,147 @@
 # SPDX-License-Identifier: Apache-2.0
 """The dense weight stream (ring of K-major tiles)."""
 
-import os
-
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.megakernels.muse_megakernel.common.consts import LANE, SMALL
-from sglang_tpu.megakernels.muse_megakernel.common.packing import _quant_fp8_rows
 from sglang_tpu.megakernels.muse_megakernel.common.plan import _PACK
 from sglang_tpu.megakernels.muse_megakernel.common.trace import _scope
+
+
+class _CopyPair:
+    """Two half-height async DMAs sharing one ring-slot semaphore.
+
+    TPU DMA semaphores accumulate byte counts, so launching both 256 KiB halves
+    on ``self.sems.at[s_]`` and awaiting both handles ensures all 512 KiB have
+    landed before consumers read the slot.
+    """
+
+    def __init__(self, cp0, cp1):
+        self.cp0 = cp0
+        self.cp1 = cp1
+
+    def start(self):
+        self.cp0.start()
+        self.cp1.start()
+
+    def wait(self):
+        self.cp0.wait()
+        self.cp1.wait()
+
+
+def _dot_tile(lhs_x, w_tile):
+    """BF16/FP8 dot supporting a side-by-side split K-tile ``(w_lo, w_hi)``."""
+    if isinstance(w_tile, tuple):
+        w_lo, w_hi = w_tile
+        hk = w_lo.shape[0]
+        return jnp.dot(
+            lhs_x[:, :hk], w_lo, preferred_element_type=jnp.float32
+        ) + jnp.dot(lhs_x[:, hk:], w_hi, preferred_element_type=jnp.float32)
+    return jnp.dot(lhs_x, w_tile, preferred_element_type=jnp.float32)
+
+
+def _pair_fold_block(own, j: int):
+    """Arrival-ordered K-block for pair-AG fold (G=1, tp=8).
+
+    Visits own (j=0), on-chip partner (j=1), all three same-core remote chips
+    (j=2..4, launching each D2D relay on arrival), then all three partner-relayed
+    remote chips (j=5..7, each 3 full K-blocks after its D2D relay started).
+    """
+    chip = own // 2
+    core = own % 2
+    if j == 0:
+        return own
+    if j == 1:
+        return jnp.bitwise_xor(own, 1)
+    if j <= 4:
+        return 2 * jnp.bitwise_xor(chip, j - 1) + core
+    return 2 * jnp.bitwise_xor(chip, j - 4) + (1 - core)
+
+
+def _fold_square_sum(parts, paired=False):
+    """Reduce per-shard squares independently of the receiving rank.
+
+    Args:
+        parts: Partial sums in the static fold traversal order.
+        paired: Whether partner relays arrive after all same-core blocks.
+
+    XOR with the rank only swaps siblings of a balanced binary tree.
+    Restore XOR order first for the TP8 arrival-ordered relay schedule.
+    """
+    assert len(parts) > 0 and len(parts) & (len(parts) - 1) == 0
+    if paired:
+        assert len(parts) == 8
+        parts = [parts[i] for i in (0, 1, 2, 5, 3, 6, 4, 7)]
+    while len(parts) > 1:
+        parts = [a + b for a, b in zip(parts[::2], parts[1::2])]
+    return parts[0]
+
+
+def _stream_fold_square_step(
+    state: dict,
+    ss_k,
+    ss_buf,
+    s_tmp,
+    r_sl,
+    paired: bool = False,
+):
+    """Stream one TP8 shard's lane-squares into ``(ss_buf, s_tmp)`` bit-exact with
+    ``_fold_square_sum(parts, paired=paired)``.
+
+    Args:
+        state: Per-row-chunk mutable dict ``{"i": int, "saved": list}`` held across
+            the 8 K-blocks of one ``mv_fold`` call.
+        ss_k: Current shard's ``[rc, LANE]`` f32 lane-square sum.
+        ss_buf: Destination VMEM ref ``[R, LANE]`` f32 (``fold_stage[:, 0:LANE]``).
+        s_tmp: Scratch VMEM ref ``[R, LANE]`` f32 (``fold_stage[:, LANE:2*LANE]``),
+            dead until after ``mv_fold`` completes.
+        r_sl: Row slice into ``ss_buf`` / ``s_tmp`` (``slice(None)`` or ``pl.ds(...)``).
+        paired: ``True`` for the arrival-ordered ``G=1`` TP8 relay schedule
+            ``(0, 1, 2, 5, 3, 6, 4, 7)``; ``False`` for XOR-ordered groups.
+    """
+    idx = state["i"]
+    state["i"] = idx + 1
+    saved = state["saved"]
+    if not paired:
+        # Exact tree: ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))
+        if idx == 0:
+            ss_buf[r_sl, :] = ss_k
+        elif idx == 1:
+            ss_buf[r_sl, :] = ss_buf[r_sl, :] + ss_k
+        elif idx == 2:
+            s_tmp[r_sl, :] = ss_k
+        elif idx == 3:
+            ss_buf[r_sl, :] = ss_buf[r_sl, :] + (s_tmp[r_sl, :] + ss_k)
+        elif idx == 4:
+            s_tmp[r_sl, :] = ss_k
+        elif idx == 5:
+            s_tmp[r_sl, :] = s_tmp[r_sl, :] + ss_k
+        elif idx == 6:
+            saved.append(ss_k)
+        elif idx == 7:
+            s6 = saved.pop()
+            ss_buf[r_sl, :] = ss_buf[r_sl, :] + (s_tmp[r_sl, :] + (s6 + ss_k))
+        return
+    # Paired exact tree: ((s0 + s1) + (s2 + s5)) + ((s3 + s6) + (s4 + s7))
+    if idx == 0:
+        ss_buf[r_sl, :] = ss_k
+    elif idx == 1:
+        ss_buf[r_sl, :] = ss_buf[r_sl, :] + ss_k
+    elif idx == 2:
+        s_tmp[r_sl, :] = ss_k
+    elif idx == 3 or idx == 4:
+        saved.append(ss_k)
+    elif idx == 5:
+        ss_buf[r_sl, :] = ss_buf[r_sl, :] + (s_tmp[r_sl, :] + ss_k)
+    elif idx == 6:
+        s3 = saved.pop(0)
+        s_tmp[r_sl, :] = s3 + ss_k
+    elif idx == 7:
+        s4 = saved.pop(0)
+        ss_buf[r_sl, :] = ss_buf[r_sl, :] + (s_tmp[r_sl, :] + (s4 + ss_k))
 
 
 class _WeightStream:
@@ -68,31 +198,66 @@ class _WeightStream:
             return jnp.bitwise_and(l * t_mod + t, self.slots - 1)
         return (l * t_mod + t) % self.slots
 
+    def tile_ref(self, l, t):
+        """Return the bitcast VMEM slice ref for a standard-height tile ``t``."""
+        _, _, _, tk, _, dt = self.tiles[t]
+        pack = _PACK[jnp.dtype(dt)]
+        assert tk // pack <= self.buf.shape[1]
+        return self.buf.at[self._slot(l, t)].bitcast(dt)
+
+    def tile_val(self, l, t):
+        """Read tile ``t`` from VMEM, returning ``(w_lo, w_hi)`` for side-by-side split tiles."""
+        _, _, _, tk, tn, dt = self.tiles[t]
+        pack = _PACK[jnp.dtype(dt)]
+        r_u32 = tk // pack
+        b_ref = self.buf.at[self._slot(l, t)].bitcast(dt)
+        if r_u32 > self.buf.shape[1]:
+            assert r_u32 == 2 * self.buf.shape[1]
+            hk = self.buf.shape[1] * pack
+            return (
+                b_ref[pl.ds(0, hk), pl.ds(0, tn)],
+                b_ref[pl.ds(0, hk), pl.ds(tn, tn)],
+            )
+        return b_ref[pl.ds(0, tk), pl.ds(0, tn)]
+
     def _copy(self, l, t):
         name, ki, ni, tk, tn, dt = self.tiles[t]
         pack = _PACK[jnp.dtype(dt)]
+        r_u32 = tk // pack
         s_ = self._slot(l, t)
         col = self.phys_col(name, ni)
         c0 = ni * tn if isinstance(col, int) else pl.multiple_of(col * tn, LANE)
         pk = self.phys_k(name, ki)
-        r0 = (
-            pk * (tk // pack)
-            if isinstance(pk, int)
-            else pl.multiple_of(pk * (tk // pack), 8)
-        )
-        src = (
-            self.W[name].bitcast(jnp.uint32).at[l, pl.ds(r0, tk // pack), pl.ds(c0, tn)]
-        )
-        return pltpu.make_async_copy(
-            src,
-            self.buf.at[s_, pl.ds(0, tk // pack), pl.ds(0, tn)],
+        r0 = pk * r_u32 if isinstance(pk, int) else pl.multiple_of(pk * r_u32, 8)
+        w_u32 = self.W[name].bitcast(jnp.uint32)
+        h_u32 = self.buf.shape[1]
+        if r_u32 <= h_u32:
+            src = w_u32.at[l, pl.ds(r0, r_u32), pl.ds(c0, tn)]
+            return pltpu.make_async_copy(
+                src,
+                self.buf.at[s_, pl.ds(0, r_u32), pl.ds(0, tn)],
+                self.sems.at[s_],
+            )
+        assert r_u32 == 2 * h_u32 and 2 * tn <= self.buf.shape[2]
+        r1 = r0 + h_u32 if isinstance(pk, int) else pl.multiple_of(r0 + h_u32, 8)
+        cp0 = pltpu.make_async_copy(
+            w_u32.at[l, pl.ds(r0, h_u32), pl.ds(c0, tn)],
+            self.buf.at[s_, pl.ds(0, h_u32), pl.ds(0, tn)],
             self.sems.at[s_],
         )
+        cp1 = pltpu.make_async_copy(
+            w_u32.at[l, pl.ds(r1, h_u32), pl.ds(c0, tn)],
+            self.buf.at[s_, pl.ds(0, h_u32), pl.ds(tn, tn)],
+            self.sems.at[s_],
+        )
+        return _CopyPair(cp0, cp1)
 
     def phys_k(self, name, ki):
         if name not in self.k_rot:
             return ki
-        own, G, s_per, xor_sub = self.k_rot[name]
+        own, G, s_per, xor_sub, pair_seq = self.k_rot[name]
+        if pair_seq:
+            return _pair_fold_block(own, ki)
         pg = jnp.bitwise_xor(own // G, ki // s_per)
         s = ki % s_per
         if xor_sub and s_per >= G:
@@ -115,6 +280,17 @@ class _WeightStream:
             else:
                 # a rolled loop's last layer has no next layer
                 pl.when(next_l < self.W["smalls"].shape[0])(cp.start)
+
+    def flush_prefix(self, n: int):
+        """Issue the first ``n`` held refills while keeping ``hold`` active for the rest."""
+        if n <= 0 or not self.held:
+            return
+        old = self.hold
+        early, self.held = self.held[:n], self.held[n:]
+        self.hold = None
+        for l, t, next_l in early:
+            self.refill(l, t, next_l)
+        self.hold = old
 
     def flush(self):
         """Issue the held refills."""
@@ -144,7 +320,7 @@ class _WeightStream:
         first sub-block and refilled in FIFO tile order after their last sub-block
         completes.
         """
-        own, _, _, xor_sub = self.k_rot[names[0]]
+        own, _, _, xor_sub, pair_seq = self.k_rot[names[0]]
         geo = {n: self.ranges[n] for n in names}
         acc = {n: [None] * geo[n][4] for n in names}
         written = {n: [False] * geo[n][4] for n in names}
@@ -172,18 +348,8 @@ class _WeightStream:
         else:
             row_ranges = [None]
 
-        fold_fp8 = int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_DENSE_FP8", "0")) >= 2
-
-        def _dot_maybe_fp8(x_in, w, dt):
-            if (
-                fold_fp8
-                and jnp.dtype(dt) == jnp.dtype(jnp.float8_e4m3fn)
-                and x_in.shape[0] >= 64
-                and x_in.shape[0] % 32 == 0
-            ):
-                xf, xsc = _quant_fp8_rows(x_in)
-                return jnp.dot(xf, w, preferred_element_type=jnp.float32) * xsc
-            return jnp.dot(x_in, w, preferred_element_type=jnp.float32)
+        def _dot_f32(x_in, w):
+            return _dot_tile(x_in, w)
 
         while t < t_end:
             j, gt = group_of(t), []
@@ -198,10 +364,13 @@ class _WeightStream:
                 spans[u] = (s * bpt, (s + 1) * bpt - 1)
             done = set()
             next_refill = gt[0]
-            pg = jnp.bitwise_xor(own // G, j)
+            pg = None if pair_seq else jnp.bitwise_xor(own // G, j)
             for i in range(G):
-                sub = jnp.bitwise_xor(own % G, i) if xor_sub else i
-                k = pg * G + sub
+                if pair_seq:
+                    k = _pair_fold_block(own, j)
+                else:
+                    sub = jnp.bitwise_xor(own % G, i) if xor_sub else i
+                    k = pg * G + sub
                 wait_block(k)
                 for u in gt:
                     if spans[u][0] == i:
@@ -215,8 +384,11 @@ class _WeightStream:
                             continue
                         name, ki, ni, tk, tn, dt = self.tiles[u]
                         bpt = tk // bw
-                        if bpt > 1 and xor_sub:
-                            pack = _PACK[jnp.dtype(dt)]
+                        pack = _PACK[jnp.dtype(dt)]
+                        if tk // pack > self.buf.shape[1]:
+                            assert bpt == 1
+                            w = self.tile_val(l, u)
+                        elif bpt > 1 and xor_sub:
                             r0_u32 = pl.multiple_of((sub % bpt) * (bw // pack), 8)
                             w = pltpu.bitcast(
                                 self.buf[
@@ -238,35 +410,47 @@ class _WeightStream:
                             if name in acc1_refs:
                                 ref1, c_sl1 = _ref_and_slice(acc1_refs[name], ni, tn)
                                 if isinstance(lhs, tuple):
-                                    p0 = _dot_maybe_fp8(lhs[0], w, dt)
-                                    p1 = _dot_maybe_fp8(lhs[1], w, dt)
+                                    # Store p0 before computing p1 so only one
+                                    # fold-half accumulator is live in VRF at a time.
+                                    p0 = _dot_f32(lhs[0], w)
+                                    if first_w:
+                                        ref0[r_sl, c_sl0] = p0
+                                    else:
+                                        ref0[r_sl, c_sl0] = ref0[r_sl, c_sl0] + p0
+                                    p1 = _dot_f32(lhs[1], w)
+                                    if first_w:
+                                        ref1[r_sl, c_sl1] = p1
+                                    else:
+                                        ref1[r_sl, c_sl1] = ref1[r_sl, c_sl1] + p1
                                 else:
-                                    part = _dot_maybe_fp8(lhs, w, dt)
+                                    part = _dot_f32(lhs, w)
                                     half = part.shape[0] // 2
                                     p0, p1 = part[:half], part[half:]
+                                    if first_w:
+                                        ref0[r_sl, c_sl0] = p0
+                                        ref1[r_sl, c_sl1] = p1
+                                    else:
+                                        ref0[r_sl, c_sl0] = ref0[r_sl, c_sl0] + p0
+                                        ref1[r_sl, c_sl1] = ref1[r_sl, c_sl1] + p1
+                            elif isinstance(lhs, tuple):
+                                p0 = _dot_f32(lhs[0], w)
                                 if first_w:
                                     ref0[r_sl, c_sl0] = p0
-                                    ref1[r_sl, c_sl1] = p1
                                 else:
                                     ref0[r_sl, c_sl0] = ref0[r_sl, c_sl0] + p0
-                                    ref1[r_sl, c_sl1] = ref1[r_sl, c_sl1] + p1
-                            elif isinstance(lhs, tuple):
-                                p0 = _dot_maybe_fp8(lhs[0], w, dt)
-                                p1 = _dot_maybe_fp8(lhs[1], w, dt)
+                                p1 = _dot_f32(lhs[1], w)
                                 if first_w:
-                                    ref0[r_sl, c_sl0] = p0
                                     acc[name][ni] = p1
                                 else:
-                                    ref0[r_sl, c_sl0] = ref0[r_sl, c_sl0] + p0
                                     acc[name][ni] = acc[name][ni] + p1
                             else:
-                                p0 = _dot_maybe_fp8(lhs, w, dt)
+                                p0 = _dot_f32(lhs, w)
                                 if first_w:
                                     ref0[r_sl, c_sl0] = p0
                                 else:
                                     ref0[r_sl, c_sl0] = ref0[r_sl, c_sl0] + p0
                         else:
-                            part = _dot_maybe_fp8(lhs, w, dt)
+                            part = _dot_f32(lhs, w)
                             acc[name][ni] = (
                                 part if acc[name][ni] is None else acc[name][ni] + part
                             )
@@ -314,25 +498,15 @@ class _WeightStream:
         t0, t1, tk, tn, nn, dt = self.ranges[name]
         nk = (t1 - t0) // nn
         is_fp8 = jnp.dtype(dt) == jnp.dtype(jnp.float8_e4m3fn)
-        use_fp8_lhs = (
-            is_fp8
-            and int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_DENSE_FP8", "0")) >= 2
-            and x.shape[0] >= 64
-            and x.shape[0] % 32 == 0
-        )
-        if use_fp8_lhs:
-            xb, x_sc = _quant_fp8_rows(x)
-        else:
-            xb = x.astype(jnp.bfloat16)
-            x_sc = None
+        xb = x.astype(jnp.bfloat16)
         cols = [None] * nn
         for t in range(t0, t1):
             with _scope("ring_wait"):
                 self._copy(l, t).wait()
             _, ki, ni, _, _, _ = self.tiles[t]
-            w = self.buf.at[self._slot(l, t)].bitcast(dt)[pl.ds(0, tk), pl.ds(0, tn)]
+            w = self.tile_val(l, t)
             lhs_s = xb[:, ki * tk : (ki + 1) * tk]
-            part = jnp.dot(lhs_s, w, preferred_element_type=jnp.float32)
+            part = _dot_tile(lhs_s, w)
             cols[ni] = part if cols[ni] is None else cols[ni] + part
             self.refill(l, t, next_l)
             if on_col is not None and ki == nk - 1:
@@ -340,7 +514,7 @@ class _WeightStream:
                 if is_fp8 and isinstance(col, int):
                     r = SMALL[name + "_s"]
                     sc_col = sm[r : r + 1, ni * tn : (ni + 1) * tn]
-                    cols[ni] = cols[ni] * (x_sc * sc_col if use_fp8_lhs else sc_col)
+                    cols[ni] = cols[ni] * sc_col
                 elif (
                     is_fp8
                 ):  # a rotated column's scales: a dynamic lane window of the ref
@@ -348,11 +522,14 @@ class _WeightStream:
                     sc_col = sm_ref[
                         r : r + 1, pl.ds(pl.multiple_of(col * tn, LANE), tn)
                     ]
-                    cols[ni] = cols[ni] * (x_sc * sc_col if use_fp8_lhs else sc_col)
+                    cols[ni] = cols[ni] * sc_col
                 on_col(col, cols[ni])
+                cols[ni] = None
+        if on_col is not None:
+            return None
         out = cols[0] if nn == 1 else jnp.concatenate(cols, axis=1)
         if is_fp8 and on_col is None:
             r = SMALL[name + "_s"]
             sc_col = sm[r : r + 1, : out.shape[1]]
-            out = out * (x_sc * sc_col if use_fp8_lhs else sc_col)
+            out = out * sc_col
         return out
