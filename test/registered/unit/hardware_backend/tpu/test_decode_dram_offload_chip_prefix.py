@@ -34,6 +34,7 @@ from sglang_tpu.disaggregation.decode_dram_offload import (
     stage_pool_builder,
 )
 from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.hicache_write_back_copy_ahead import attach_copy_ahead
 from sglang_tpu.testing.decode_dram_offload import (
     HYBRID_PAGE,
     device_hit,
@@ -490,6 +491,114 @@ class TestStageDecodeServesFromChips(CustomTestCase):
         self.assertFalse(extension.serves_from_chips)
         self.assertFalse(dram_offload_hooks._serves_from_chips(cache))
         self.assertIs(cache._write_back_copy_ahead, window)
+
+    def test_explicit_local_window_keeps_served_prefix_on_host_after_eviction(self):
+        cache, allocator = full_cache()
+        with tpu_envs.SGLANG_TPU_HICACHE_WRITE_BACK_COPY_AHEAD_TOKENS.override(16):
+            attach_copy_ahead(cache=cache, chunked_prefill_size=8)
+            window = cache._write_back_copy_ahead
+            extension = self._attach(cache, pipeline=True)
+        self.assertIsNotNone(window)
+        self.assertIs(cache._write_back_copy_ahead, window)
+        self.assertTrue(extension.serves_from_chips)
+        # Both the explicit budget and the pipeline override are out of scope.
+        # Demotion must still use the policy fixed at attachment.
+        first = list(range(100, 116))
+        insert_tokens(cache, allocator, first)
+        with hooked_eviction():
+            result = cache.evict(EvictParams(num_tokens=len(first)))
+        self.assertEqual(result.num_tokens_evicted, len(first))
+        self.assertEqual(device_hit(cache, first), 0)
+        self.assertEqual(host_hit(cache, first), len(first))
+        self.assertEqual(cache.cache_controller.host.used, len(first))
+        self.assertEqual(allocator.available_size(), 64)
+        self.assertFalse(cache.cache_controller.ack_write_queue)
+        self.assertFalse(cache.cache_controller.write_queue)
+
+    def test_landed_copy_is_demoted_without_a_second_write(self):
+        cache, allocator = full_cache()
+        with tpu_envs.SGLANG_TPU_HICACHE_WRITE_BACK_COPY_AHEAD_TOKENS.override(16):
+            attach_copy_ahead(cache=cache, chunked_prefill_size=8)
+            self._attach(cache, pipeline=True)
+        window = cache._write_back_copy_ahead
+        prefix = list(range(16))
+        insert_tokens(cache, allocator, prefix)
+        window.refill()
+        cache.flush_pending_backups()
+        self.assertEqual(len(window.pending_node_ids), 1)
+        self.assertEqual(cache.cache_controller.host.used, len(prefix))
+        cache.writing_check(write_back=True)
+        window.refill()
+        self.assertEqual(window.pending_node_ids, set())
+        with (
+            hooked_eviction(),
+            patch.object(
+                cache.cache_controller,
+                "write",
+                side_effect=AssertionError("duplicate write"),
+            ),
+        ):
+            cache.evict(EvictParams(num_tokens=len(prefix)))
+        window.refill()
+        self.assertEqual(host_hit(cache, prefix), len(prefix))
+        self.assertEqual(device_hit(cache, prefix), 0)
+        self.assertEqual(allocator.available_size(), 64)
+        cache.evict_host(len(prefix), FULL)
+        self.assertEqual(cache.cache_controller.host.used, 0)
+
+    def test_unset_zero_or_unavailable_window_keeps_evictions_on_chips(self):
+        for budget, attached in [(None, True), (0, True), (-1, True), (8, False)]:
+            with self.subTest(budget=budget, attached=attached):
+                cache, allocator = full_cache()
+                with tpu_envs.SGLANG_TPU_HICACHE_WRITE_BACK_COPY_AHEAD_TOKENS.override(
+                    budget
+                ):
+                    if attached:
+                        attach_copy_ahead(cache=cache, chunked_prefill_size=8)
+                    self._attach(cache, pipeline=True)
+                self.assertIsNone(cache._write_back_copy_ahead)
+                tokens = list(range(100, 116))
+                insert_tokens(cache, allocator, tokens)
+                with hooked_eviction():
+                    result = cache.evict(EvictParams(num_tokens=len(tokens)))
+                self.assertEqual(result.num_tokens_evicted, len(tokens))
+                self.assertTrue(host_is_untouched(cache))
+
+    def test_local_window_is_independent_of_stage_pool_and_reclaims_old_hosts(self):
+        cache, allocator = full_cache(kv_size=64, host_capacity=16)
+        with tpu_envs.SGLANG_TPU_HICACHE_WRITE_BACK_COPY_AHEAD_TOKENS.override(8):
+            attach_copy_ahead(cache=cache, chunked_prefill_size=8)
+            extension = self._attach(cache, pipeline=True)
+        old = []
+        with hooked_eviction():
+            for i in range(5):
+                tokens = list(range(100 * (i + 1), 100 * (i + 1) + 16))
+                insert_tokens(cache, allocator, tokens)
+                cache.evict(EvictParams(num_tokens=len(tokens)))
+                self.assertEqual(host_hit(cache, tokens), len(tokens))
+                for previous in old:
+                    self.assertEqual(host_hit(cache, previous), 0)
+                self.assertEqual(cache.cache_controller.host.used, len(tokens))
+                self.assertEqual(allocator.available_size(), 64)
+                old.append(tokens)
+        self.assertIs(
+            cache.cache_controller.decode_dram_extension.landing, extension.landing
+        )
+
+    def test_explicit_window_does_not_change_tensor_parallel_insertion_policy(self):
+        cache, _ = full_cache()
+        with tpu_envs.SGLANG_TPU_HICACHE_WRITE_BACK_COPY_AHEAD_TOKENS.override(8):
+            attach_copy_ahead(cache=cache, chunked_prefill_size=8)
+            window = cache._write_back_copy_ahead
+            extension = self._attach(cache, pipeline=False)
+        self.assertFalse(extension.serves_from_chips)
+        self.assertIsNotNone(window)
+        self.assertIs(cache._write_back_copy_ahead, window)
+        req = SimpleNamespace()
+        dram_offload_hooks._decode_add(
+            MagicMock(), SimpleNamespace(tree_cache=cache), req
+        )
+        self.assertTrue(req.skip_radix_cache_insert)
 
     def test_a_prefill_never_does(self):
         cache, _ = full_cache()

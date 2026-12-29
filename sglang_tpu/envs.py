@@ -657,6 +657,9 @@ class TpuEnvs:
     # HiCache write_back on raiden (see hicache_write_back_copy_ahead.py): tokens
     # of the next eviction victims kept copied to host. Unset: four chunked-prefill
     # chunks. 0: evictions back up their victims synchronously, as upstream does.
+    # On a decode with a separate PP stage store only a positive, explicit
+    # decode budget enables local write-back. Unset or zero keeps served
+    # prefixes on the device until eviction. Stage memory is independent.
     SGLANG_TPU_HICACHE_WRITE_BACK_COPY_AHEAD_TOKENS = EnvInt(None)
     # Separate copy-ahead token budget for the SWA eviction order under write_back
     # (independent of the Full leaf window when set). Unset: 131072 on the unified

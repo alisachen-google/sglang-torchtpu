@@ -128,11 +128,12 @@ class DecodeDramOffloadExtension(msgspec.Struct, frozen=True):
 
     landing: DecodeDramVictimReceiver
     source: DecodeDramPrefixOfferer
-    # Whether the decode keeps the prompts it served in its radix cache, on its
-    # chips only (``_stage_decode_extension``). Only where no pushed page is in
-    # that cache: there what the decode keeps and what the prefill stored in
-    # its DRAM share no node, no page and no pool.
+    # A PP decode can keep completed requests because its own cache shares
+    # neither nodes nor pages with the stage store.
     serves_from_chips: bool = False
+    # Keep the eviction policy stable for the lifetime of the tree. Switching
+    # to drop-only after demotion could orphan host-only children.
+    local_write_back: bool = False
 
 
 class PipelinePrefillOffloadExtension(msgspec.Struct, frozen=True):
@@ -355,13 +356,10 @@ def _stage_decode_extension(
     """The decode of a pipeline-parallel prefill: pushed branches go to pools
     in the prefill stages' layouts, outside this decode's radix cache.
 
-    That cache is then the decode's alone, and keeps the prompts it served on
-    its chips (``serves_from_chips``): a request of the same conversation finds
-    its prefix there and the prefill sends the pages after it. The decode's
-    host RAM stays the prefill's extension: a kept prefix is never copied to
-    it, neither when the chips need the room (``_evict_device_leaf`` frees it)
-    nor ahead of that (no copy-ahead window, which this cache would otherwise
-    get as a write-back cache)."""
+    The decode keeps completed requests on its chips. An explicit decode
+    copy-ahead budget lets its regular write-back cache also keep evicted
+    prefixes in its private host pool. Prefill still supplies the SWA window
+    and sends the tail after the matched prefix."""
     from sglang_tpu.disaggregation.decode_dram_offload.stage_pool_builder import (
         build_stage_pool,
         stage_pool_layout,
@@ -392,12 +390,30 @@ def _stage_decode_extension(
         resume_stride_tokens=srt_envs.SGLANG_HICACHE_SWA_RESUME_STRIDE.get(),
     )
 
-    cache._write_back_copy_ahead = None
+    # The implicit four-chunk window is sized for prefill. Only an explicit
+    # budget on this decode may opt its private pool into write-back. A
+    # missing window would put every backup on the eviction critical path.
+    copy_tokens = tpu_envs.SGLANG_TPU_HICACHE_WRITE_BACK_COPY_AHEAD_TOKENS.get()
+    local_write_back = (
+        copy_tokens is not None
+        and copy_tokens > 0
+        and cache.is_write_back
+        and cache._write_back_copy_ahead is not None
+    )
+    if not local_write_back:
+        cache._write_back_copy_ahead = None
     if manager.attn_tp_rank == 0:
-        logger.info(
-            "[dram-offload] the decode keeps the prompts it served on its chips: "
-            "an eviction frees them, none is copied to host RAM (no copy-ahead)"
-        )
+        if local_write_back:
+            logger.info(
+                "[dram-offload] decode local write-back with %d copy-ahead tokens "
+                "beside the PP stage store",
+                cache._write_back_copy_ahead.copy_ahead_tokens,
+            )
+        else:
+            logger.info(
+                "[dram-offload] the decode keeps the prompts it served on its chips: "
+                "an eviction frees them, none is copied to host RAM (no copy-ahead)"
+            )
     return DecodeDramOffloadExtension(
         landing=landing,
         source=DecodeStageBranchOfferer(
@@ -407,6 +423,7 @@ def _stage_decode_extension(
             owned_rooms=functools.partial(_owned_rooms, decode_queue),
         ),
         serves_from_chips=True,
+        local_write_back=local_write_back,
     )
 
 
@@ -471,7 +488,7 @@ def _decode_add(
     """Wraps ``DecodePreallocQueue.add``: whether the decode's radix cache
     keeps the request when it finishes.
 
-    Behind a pipeline prefill it does, on the chips only (``serves_from_chips``).
+    Behind a pipeline prefill it keeps the prefix in its own cache.
     Behind a tensor-parallel prefill the pushed sessions are in that cache, in
     the decode's host pool: a request kept beside them would share their nodes
     and be written back among their pages, so its KV is freed at its finish
@@ -758,12 +775,16 @@ def _release_memory_occupation_weights(upstream: Callable, updater: Any, recv_re
 def _evict_device_leaf(upstream: Callable, cache: Any, node_id: Any, tracker: Any):
     """Wraps ``UnifiedRadixCache._evict_device_leaf``: skip a node id the
     walk deleted earlier in the same walk, and keep an unbacked leaf on the
-    device while its deletion would orphan a host-only child. A decode that
-    serves from its chips frees the leaf where a write-back cache would copy
-    it to host RAM first."""
+    device while its deletion would orphan a host-only child. With a local
+    window the regular eviction walk handles both pending and cold victims."""
     if deletion_orphans_host_only_child(cache, node_id) in (None, True):
         return None
-    if _serves_from_chips(cache):
+    extension = _extension(cache)
+    if (
+        isinstance(extension, DecodeDramOffloadExtension)
+        and extension.serves_from_chips
+        and not extension.local_write_back
+    ):
         return drop_device_leaf(cache, node_id, tracker)
     return upstream(cache, node_id, tracker)
 
