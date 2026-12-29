@@ -1687,6 +1687,30 @@ class TestPageByteCheck(CustomTestCase):
         self.assertEqual(check.verify("other", tokens, landed, [0, 1, 2], "full"), 0)
         self.assertEqual(check.stats["unknown_pages"], 4)
 
+    def test_sparse_window_positions_name_the_actual_prefix_once(self):
+        from sglang_tpu.disaggregation.decode_dram_offload.stage_prefill_ops import (
+            PageByteCheck,
+            _lay_out_windows,
+        )
+
+        check = PageByteCheck(page_size=2)
+        tokens = list(range(20))
+        positions, blocks = _lay_out_windows(
+            [(3, [8, 9]), (9, [14, 15]), (10, [15, 16])]
+        )
+        self.assertEqual(positions, [1, 2, 7, 8, 9])
+        self.assertEqual(blocks, [8, 9, 14, 15, 16])
+        pool = self._pool({i: bytes([i]) for i in blocks})
+        check.record("s", tokens, pool, blocks, "window", positions=positions)
+        for end, pages in [(3, [8, 9]), (9, [14, 15]), (10, [15, 16])]:
+            self.assertEqual(
+                check.verify("s", tokens[: 2 * end], pool, pages, "window"), 0
+            )
+        self.assertEqual(check.stats["verified_pages"], 6)
+        self.assertEqual(check.verify("s", tokens[:6], pool, [8, 16], "window"), 1)
+        self.assertEqual(check.verify("s", tokens[:12], pool, [8], "window"), 0)
+        self.assertEqual(check.stats["unknown_pages"], 1)
+
     def test_the_same_prefix_pushed_twice_keeps_both_contents(self):
         """The decode keeps the first bytes it stored for a page; a later push
         of the same tokens computed in other chunks has other bytes."""
@@ -2464,6 +2488,37 @@ class TestStagePushesTheWindowsInsideABranch(_StagePushOpsFixture, CustomTestCas
         ]
         self.assertEqual(registered[-1], [9004, 9008, 7000])
 
+    def test_verifier_tracks_interior_windows_and_draft_sidecars(self):
+        check = self.module.PageByteCheck(page_size=1)
+        self.ops._byte_check = check
+        self.ops._draft_swa_pool = object()
+        ((_, candidate),) = self.ops.pick(4)
+        scope = (candidate.leaf.key.extra_key, candidate.leaf.key.cache_salt)
+
+        def read(pool, pages):
+            prefix = b"d" if pool is self.ops._draft_swa_pool else b"v"
+            return [prefix + int(p).to_bytes(4, "little") for p in pages]
+
+        with patch.object(check, "_content", side_effect=read):
+            self.assertTrue(self.ops.begin(candidate, 3))
+            sent = self.ops._ctx.channel.send_stage_push.call_args.kwargs
+            self.assertEqual(sent["swa_blocks"], [9004, 9008, 7000])
+            for pool, kind in [
+                (self.ops._ctx.swa_host_pool, "window"),
+                (self.ops._draft_swa_pool, "draft window"),
+            ]:
+                for end, page in [(4, 9004), (8, 9008), (12, 7000)]:
+                    self.assertEqual(
+                        check.verify(scope, self.session[:end], pool, [page], kind), 0
+                    )
+                # An earlier window cannot be replaced by the last window.
+                self.assertEqual(
+                    check.verify(scope, self.session[:4], pool, [7000], kind), 1
+                )
+        self.assertEqual(check.stats["verified_pages"], 6)
+        self.assertEqual(check.stats["mismatched_pages"], 2)
+        self.assertEqual(check.stats["unknown_pages"], 0)
+
     def test_stages_agree_on_the_windows_through_the_key(self):
         ((with_both, _),) = self.ops.pick(4)
         self.missing.add(8)
@@ -2543,7 +2598,10 @@ class TestStagePushesTheWindowsInsideTheLastWindow(CustomTestCase):
         # Together with the window at the end they cover seven pages.
         ops = stage.extension.push
         _, pages, last = ops._pages_of(leaf)
-        laid_out = ops_module()._lay_out_windows(inside[1:] + [(len(pages), last)])
+        positions, laid_out = ops_module()._lay_out_windows(
+            inside[1:] + [(len(pages), last)]
+        )
+        self.assertEqual(positions, list(range(23, 30)))
         self.assertEqual((len(laid_out), len(set(laid_out))), (7, 7))
 
     def test_without_a_stride_they_come_too(self):
@@ -2557,15 +2615,16 @@ class TestStagePushesTheWindowsInsideTheLastWindow(CustomTestCase):
         # Apart: one window after the other.
         self.assertEqual(
             lay_out([(4, [40, 41]), (8, [80, 81]), (12, [70, 71])]),
-            [40, 41, 80, 81, 70, 71],
+            ([2, 3, 6, 7, 10, 11], [40, 41, 80, 81, 70, 71]),
         )
         # Pages 8 to 11 and 10 to 13: pages 10 and 11 once.
         self.assertEqual(
-            lay_out([(12, [1, 2, 3, 4]), (14, [3, 4, 5, 6])]), [1, 2, 3, 4, 5, 6]
+            lay_out([(12, [1, 2, 3, 4]), (14, [3, 4, 5, 6])]),
+            ([8, 9, 10, 11, 12, 13], [1, 2, 3, 4, 5, 6]),
         )
         # A branch shorter than a window brings its own pages of it.
-        self.assertEqual(lay_out([(2, [7, 8])]), [7, 8])
-        self.assertEqual(lay_out([(5, [])]), [])
+        self.assertEqual(lay_out([(2, [7, 8])]), ([0, 1], [7, 8]))
+        self.assertEqual(lay_out([(5, [])]), ([], []))
         # What the decode expects of a part: decode_stage_branches.StagePush.
         push = decode_stage_branches.StagePush(
             header=SimpleNamespace(
