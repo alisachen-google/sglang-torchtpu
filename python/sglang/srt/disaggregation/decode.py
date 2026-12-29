@@ -4502,7 +4502,22 @@ class SchedulerDisaggregationDecodeMixin:
             # result, so the fence may poll it: it counts the batches formed
             # after the forward before them had finished.
             fence.count_late_forwards = True
-        defer_prealloc = (
+        # Raiden may have to recycle KV pages while admitting new requests.
+        # Wait until the fence knows about this forward so an allocation under
+        # pressure can synchronize it and retire exactly the pages it covers.
+        prealloc_after_fence = (
+            _is_tpu
+            and fence is not None
+            and not self.enable_hisparse
+            and get_parallel().pp_size == 1
+            # TPU argument resolution normalizes the legacy Raiden name.
+            and get_disagg().disaggregation_transfer_backend
+            in (TransferBackend.TPU_SYNC.value, "raiden")
+            and get_disagg().disaggregation_decode_host_receive_threshold == 1
+        )
+        if prealloc_after_fence:
+            logger.info("Raiden decode preallocation follows KV fence registration")
+        defer_prealloc = prealloc_after_fence or (
             envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
             and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
         )
@@ -4577,12 +4592,14 @@ class SchedulerDisaggregationDecodeMixin:
                 batch_result = self.run_batch(batch)
                 # Allocation may read page indices back to the host. Submit it
                 # before the scheduler's WAR wait, after launching this forward.
-                if prealloc_deferred:
+                if prealloc_deferred and not prealloc_after_fence:
                     self._preallocate_new_requests()
                 self._apply_war_barrier()
                 self.result_queue.append((batch.copy(), batch_result))
                 if self.kv_free_fence is not None:
                     self.kv_free_fence.on_forward_launched(batch_result)
+                if prealloc_deferred and prealloc_after_fence:
+                    self._preallocate_new_requests()
             else:
                 if prealloc_deferred:
                     self._preallocate_new_requests()
