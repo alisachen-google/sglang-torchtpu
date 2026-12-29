@@ -9,7 +9,8 @@ median of 19 ms, 5 to 6% of the stepping time. A decode behind a
 tensor-parallel prefill takes its pages in pieces of tens of megabytes and has
 no such steps.
 
-So both are cut to DECODE_COPY_BYTES per rank:
+Both use SGLANG_RAIDEN_DECODE_COPY_MIB per rank, defaulting to
+DECODE_COPY_BYTES when unset.
 
 - the decode names the pages of one transfer in its request for a room's KV
   (RaidenPoolTransfer.register_decode), and the prefill cuts the room's
@@ -26,15 +27,20 @@ prompt moves as two transfers and a 740K-token one as twelve.
 from __future__ import annotations
 
 from sglang.srt.runtime_context import get_disagg
+
 from sglang_tpu.envs import envs
 
-# Bytes of one copy onto a decode rank's chips.
+# Default bytes of one copy onto a decode rank's chips.
 DECODE_COPY_BYTES = 256 * 1024**2
 
 
 def copy_pages(page_bytes: int) -> int:
     """Pages of ``page_bytes`` each that one copy holds, at least one."""
-    return max(1, DECODE_COPY_BYTES // max(1, int(page_bytes)))
+    # The first local KV pool can be created before the decoder registers
+    # any rooms. Read the same budget there and at room registration.
+    mib = envs.SGLANG_RAIDEN_DECODE_COPY_MIB.get()
+    budget = DECODE_COPY_BYTES if not mib else max(1, int(mib)) * 1024**2
+    return max(1, budget // max(1, int(page_bytes)))
 
 
 def decode_restore_pages(page_bytes: int) -> int:

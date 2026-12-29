@@ -356,24 +356,27 @@ def _cover_by_session(
 
 class TestWriteBackCopyAhead(CustomTestCase):
     def setUp(self):
+        missing = object()
         originals = {
-            name: getattr(UnifiedRadixCache, name)
+            name: vars(UnifiedRadixCache).get(name, missing)
             for name in (
                 "init_hicache",
                 "_evict",
                 "check_hicache_events",
+                "_write_back_copy_ahead",
+                "poll_free_ahead_while_waiting",
                 "_finish_write_through_ack",
                 "writing_check",
                 "backup_node_for_write_back",
             )
         }
-        had_copy_ahead_attr = "_write_back_copy_ahead" in vars(UnifiedRadixCache)
 
         def restore():
             for name, value in originals.items():
-                setattr(UnifiedRadixCache, name, value)
-            if not had_copy_ahead_attr:
-                del UnifiedRadixCache._write_back_copy_ahead
+                if value is not missing:
+                    setattr(UnifiedRadixCache, name, value)
+                elif name in vars(UnifiedRadixCache):
+                    delattr(UnifiedRadixCache, name)
 
         self.addCleanup(restore)
         copy_ahead_module.install(cache_cls=UnifiedRadixCache)

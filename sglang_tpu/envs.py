@@ -593,6 +593,9 @@ class TpuEnvs:
     # Raiden: a DP or TP decode receives KV from a pipeline-parallel prefill;
     # on both engines, a tensor-parallel prefill feeds an attention-DP decode.
     SGLANG_RAIDEN_PIPELINE_TRANSFER = EnvBool(False)
+    # MiB per rank for pipeline receives and decoder host restores.
+    # Keep the empty default and fail on malformed nonempty limits.
+    SGLANG_RAIDEN_DECODE_COPY_MIB = EnvStr("")
     # KV offload to decode DRAM behind a pipeline-parallel prefill: host RAM per
     # decode rank for the pools that keep pushed branches in the prefill
     # stages' layouts. 0 takes the size of the rank's own HiCache host pool.
