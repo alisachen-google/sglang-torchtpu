@@ -136,7 +136,7 @@ class StagePushCore:
         return len(self._pushes) >= MAX_INFLIGHT
 
     def writes_saturated(self) -> bool:
-        # Use the same limit as has_room for the recall ballot. The
+        # Use the same limit as has_room at admission. The
         # verifier can serialize writes even with spare transport slots.
         return self.at_capacity() or (
             self.has_pushes_in_flight() and self._ops.serializes_pushes
@@ -318,13 +318,12 @@ class StageRecallCore:
                 if not outcome:
                     votes.any_of.add(f"recall-{room}")
 
-    def settle(self, verdict: Verdict) -> None:
+    def settle(self, verdict: Verdict, *, busy: bool) -> None:
         # A full set of write-backs pins the very leaves that host
         # eviction would normally take. Large concurrent reads can then
         # evict the next branches before they have a chance to be stored.
         # Only under that pressure, serve in offer order and let a blocked
         # read drain the budget. All stages insert in sorted verdict order.
-        busy = "push_full" in verdict.all_of
         draining = False
         order = list(self._recalls) if busy else sorted(self._recalls)
         for room in order:
@@ -458,17 +457,15 @@ class StagePrefillWorkers:
     def cast(self, rooms: Iterable[int]) -> Votes:
         votes = Votes()
         self.recall.votes(votes, rooms)
-        # Carry this vote only alongside an evaluation. A stage never
-        # changes the read order based on a local transfer completion.
-        if self.push.writes_saturated() and any(
-            key.startswith("recall=") for key in votes.all_of
-        ):
-            votes.all_of.add("push_full")
         self.push.votes(votes)
         return votes
 
     def apply(self, verdict: Verdict) -> None:
-        self.recall.settle(verdict)
+        # An evaluation can travel for several slots. Use the push set
+        # from the preceding verdicts, which all stages applied in order.
+        # A local send failure or completion cannot release a slot. Even
+        # writes retiring in this verdict still pin their paths here.
+        self.recall.settle(verdict, busy=self.push.writes_saturated())
         self.push.settle(verdict)
 
     def busy(self) -> bool:
