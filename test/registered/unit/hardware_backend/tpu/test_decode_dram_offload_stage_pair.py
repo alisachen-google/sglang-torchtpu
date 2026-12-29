@@ -30,6 +30,7 @@ from sglang_tpu.disaggregation.decode_dram_offload import (
     prefill_dram_victim_pusher,
     radix_host_ops,
     stage_pool_builder,
+    stage_prefill_ops,
 )
 from sglang_tpu.disaggregation.decode_dram_offload import (
     stage_prefill_workers as dram_offload_workers,
@@ -195,11 +196,18 @@ class _Pair:
             )
             patcher.start()
             test.addCleanup(patcher.stop)
-        for target, value in (
-            ("stage_pool_layout", _layout),
-            ("build_stage_pool", lambda layout, pages, device: FakeHostTransfer()),
+        # Prefill binds the layout helper at import. Patch the consumer too,
+        # so the pair can run after another test has imported prefill ops.
+        for module, target, value in (
+            (stage_prefill_ops, "stage_pool_layout", _layout),
+            (stage_pool_builder, "stage_pool_layout", _layout),
+            (
+                stage_pool_builder,
+                "build_stage_pool",
+                lambda layout, pages, device: FakeHostTransfer(),
+            ),
         ):
-            patcher = patch.object(stage_pool_builder, target, value)
+            patcher = patch.object(module, target, value)
             patcher.start()
             test.addCleanup(patcher.stop)
         override = tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.override(True)
