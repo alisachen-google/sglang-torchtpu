@@ -1,0 +1,5 @@
+{
+  "server_args": {
+    "swa_full_tokens_ratio": 0.03125
+  }
+}

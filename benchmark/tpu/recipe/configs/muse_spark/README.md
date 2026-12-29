@@ -59,3 +59,36 @@ python3 -m benchmark.tpu.recipe.configs.muse_spark.windowed_draft
 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     python3 -m benchmark.tpu.launch_server --config recipe/configs/muse_spark/agentx_c22.py
 ```
+
+### Testing a larger full-attention KV pool on TP8 decode
+
+For Muse P/D, `pd_decode_window_1_32.json` is an experimental **decode-only**
+overlay. It requests one sliding-window token per 32 full-attention tokens
+instead of one per 16. The allocation still uses the same memory budget.
+A larger full pool may keep more conversation prefixes on the decoder
+between turns and reduce incoming KV traffic. The smaller window pool
+has to serve both running and transferring requests.
+
+Render the candidate with the existing launcher from the repository root.
+
+```bash
+overlay=benchmark/tpu/recipe/configs/muse_spark/pd_decode_window_1_32.json
+MUSE_PD_PREFILL_TP8=1 MUSE_PD_PREFILL=pp MUSE_PD_PROFILE=14:4:64 \
+MUSE_PD_ARGS_JSON="$(python3 -c 'import json,sys
+print(json.dumps(json.load(open(sys.argv[1]))["server_args"]))' "$overlay")" \
+python3 -m benchmark.tpu.recipe.configs.muse_spark.agentic decode 80 --dry-run
+```
+
+If the launch already sets `MUSE_PD_ARGS_JSON`, merge the one field into
+the decode mapping. Leave prefill unchanged. For an SP+EP control use
+`MUSE_PD_PREFILL=spep` with the same decode overlay. Keep the default
+ratio on the baseline. Use identical request limits, draft precision,
+transfer limits and host memory sizes.
+
+This experiment targets the 256-token page, 2,047-token window and
+at most 16 running requests per TP8 decoder. Check the actual pool
+sizes after alignment, including the space needed by in-flight
+transfers. Do not assume this setting fits a smaller KV budget.
+Compare full and window peak usage, retractions, transfer pages per
+completed request, prefix hits, P90 interactivity and both throughputs.
+Count capped replies and verify outputs on real generation first.
