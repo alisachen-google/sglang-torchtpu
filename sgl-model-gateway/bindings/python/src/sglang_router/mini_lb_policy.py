@@ -418,7 +418,7 @@ class SessionWorkingSetTracker:
         engine, tokens, last_seen = entry
         return engine, tokens * self._decay_factor(self._decay_rate, now - last_seen)
 
-    def cold_rehome_cost(
+    def rehome_cost(
         self,
         key: str,
         pinned: str,
@@ -432,19 +432,17 @@ class SessionWorkingSetTracker:
             return 0.0
         _, previous, last_seen = entry
         age = now - last_seen
-        # A recent turn can still hit on Prefill. After a working-set
-        # half-life, the previous decode worker may be the only owner left.
-        if (
-            not self._half_life_secs
-            <= age
-            < _WS_STALE_HALF_LIVES * self._half_life_secs
-        ):
+        if not 0.0 <= age < _WS_STALE_HALF_LIVES * self._half_life_secs:
             return 0.0
-        # Sticky dispatch reserves only incremental growth. A move reserves
-        # the prefix on the destination, adds a fresh footprint and earns
-        # rehome credit. Bound the estimate by both known prompt sizes.
+        # A warm prefill hit still has to cross the network if Decode moves.
+        # Sticky routing reserves only growth. Charge the alternative the
+        # extra pending tokens it would reserve for the same return.
         prefix = min(previous, max(0.0, float(est_tokens)))
         retained = min(prefix, previous * self._decay_factor(self._decay_rate, age))
+        if age < self._half_life_secs:
+            return retained
+        # For older turns, keep accounting for the working set and the
+        # migration credit when Decode may have the only remaining copy.
         credit = prefix if self._credit_half_life_secs > 0 else 0.0
         return credit + (1.0 + ws_weight) * retained
 
@@ -575,8 +573,8 @@ class EngineLoads:
     def get_engine_working_set(self, url: str) -> float:
         return self._working_set.get_engine_working_set(url, self._clock())
 
-    def cold_rehome_cost(self, key: str, pinned: str, est_tokens: float) -> float:
-        return self._working_set.cold_rehome_cost(
+    def rehome_cost(self, key: str, pinned: str, est_tokens: float) -> float:
+        return self._working_set.rehome_cost(
             key, pinned, est_tokens, self._clock(), self._ws_weight
         )
 
@@ -1249,7 +1247,7 @@ class SessionAffinityPolicy:
             and routing_key is not None
             and est_tokens > 0
         ):
-            cost = self.loads.cold_rehome_cost(routing_key, pinned, est_tokens)
+            cost = self.loads.rehome_cost(routing_key, pinned, est_tokens)
             if cost and not gate.should_spill(pinned_load, least_reference_load + cost):
                 return None
         return "primary:load"
