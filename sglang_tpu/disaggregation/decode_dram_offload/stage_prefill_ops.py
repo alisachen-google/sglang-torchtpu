@@ -1670,7 +1670,17 @@ class StageRecallOps:
                 return False
             _, uuid, _, remote, source_pool, indices = source[0]
             reads.append((swa, uuid, endpoint, remote, source_pool, indices, True))
+        # Remap only the main full KV, after sidecars copied the logical IDs.
+        slots = getattr(ready, "stage_slots", ())
+        if slots and (
+            len(slots) != len(pull.blocks)
+            or min(slots) < 0
+            or len(set(slots)) != len(slots)
+        ):
+            return False
         for swa, uuid, endpoint, remote, pool, indices, *draft in reads:
+            if slots and not swa and not draft:
+                remote = slots
             source = _pool_of(swa, bool(draft))
             read_id = ctx.channel.prefix_req_id(room, **source)
             if not ctx.channel.start_host_read(

@@ -597,6 +597,11 @@ class TpuEnvs:
     # decode rank for the pools that keep pushed branches in the prefill
     # stages' layouts. 0 takes the size of the rank's own HiCache host pool.
     SGLANG_PD_OFFLOAD_STAGE_STORE_GB = EnvFloat(0.0)
+    # Budget per logical full-attention page as a fraction of raw bytes. At
+    # 1 the registered host pool directly stores the KV. Below 1, reserve
+    # raw staging pages for RDMA and keep the remaining data compressed.
+    SGLANG_PD_OFFLOAD_STAGE_SLOT_RATIO = EnvFloat(1.0)
+    SGLANG_PD_OFFLOAD_STAGE_STAGING_PAGES = EnvInt(0)
     # The same store: full pages it holds per page of sliding window, i.e. how
     # many windows long a stored branch is taken to be. 0: from the stride at
     # which the prefill keeps windows (SGLANG_HICACHE_SWA_RESUME_STRIDE).

@@ -61,6 +61,9 @@ from sglang_tpu.disaggregation.decode_dram_offload.host_page_metadata import (
     HostPageMetadata,
     discard_host_page_metadata,
 )
+from sglang_tpu.disaggregation.decode_dram_offload.stage_compression import (
+    CompressedStagePool,
+)
 from sglang_tpu.disaggregation.decode_dram_offload.stage_layout_store import (
     StagePoolLayout,
     hosting_rank,
@@ -159,6 +162,7 @@ class PrefixRegistration(msgspec.Struct, frozen=True):
     # Draft sidecars of a pipeline stage, under the same UUIDs and page ids.
     draft_endpoint: str = ""
     draft_swa_endpoint: str = ""
+    stage_slots: List[int] = msgspec.field(default_factory=list)
 
     @property
     def refused(self) -> bool:
@@ -640,9 +644,49 @@ class DramOffloadChannel:
                     req.first_page + req.num_pages,
                 )
             else:
-                registration = self._register_stage_pull_locked(
-                    room, stage, wanted, offer.swa_pages
+                pools = self._stage_pools
+                full = (
+                    pools.transfer(stage)
+                    if pools is not None and pools.has(stage)
+                    else None
                 )
+                if not isinstance(full, CompressedStagePool):
+                    registration = self._register_stage_pull_locked(
+                        room, stage, wanted, offer.swa_pages
+                    )
+                elif req.accepts_stage_slots:
+                    key = self.stage_prefix_req_id(room, stage)
+                    # Materialization can be large. Do not block the scheduler's
+                    # transfer progress or wait for staging space holding _lock.
+                    if full.prepare(key, wanted, self._reply_compressed, req, offer):
+                        return
+        self._send_stage_ready(req, registration)
+
+    def _reply_compressed(self, key, pool, slots, req, offer):
+        registration = PrefixRegistration()
+        if slots is not None:
+            with self._lock:
+                try:
+                    if (
+                        self._stage_offers.get(req.room) is offer
+                        and len(offer.pages) >= req.first_page + req.num_pages
+                        and req.room not in self._mgr._aborted
+                    ):
+                        pages = offer.pages[
+                            req.first_page : req.first_page + req.num_pages
+                        ]
+                        registration = self._register_stage_pull_locked(
+                            req.room, req.stage, pages, offer.swa_pages, slots
+                        )
+                finally:
+                    # A partially registered pull may fail on a sidecar. The
+                    # full pages then stay leased until native completion.
+                    if self._read_transfers.get(key) is not pool:
+                        pool.release(key)
+        self._send_stage_ready(req, registration)
+
+    def _send_stage_ready(self, req, registration):
+        room = req.room
         self._send(
             endpoint=req.reply_endpoint,
             message=PrefixReady(
@@ -653,11 +697,17 @@ class DramOffloadChannel:
                 swa_endpoint=registration.swa_endpoint,
                 draft_endpoint=registration.draft_endpoint,
                 draft_swa_endpoint=registration.draft_swa_endpoint,
+                stage_slots=registration.stage_slots,
             ),
         )
 
     def _register_stage_pull_locked(
-        self, room: int, stage: int, pages: List[int], window: List[int]
+        self,
+        room: int,
+        stage: int,
+        pages: List[int],
+        window: List[int],
+        stage_slots: Optional[List[int]] = None,
     ) -> PrefixRegistration:
         pools = self._stage_pools
         if pools is None or not pools.has(stage):
@@ -665,7 +715,7 @@ class DramOffloadChannel:
             return PrefixRegistration()
         # (window, draft sidecar, pages): a sidecar is registered at the page
         # ids, and under the UUID, of the pool it follows.
-        wanted = [(False, False, pages)]
+        wanted = [(False, False, stage_slots or pages)]
         if window:
             wanted.append((True, False, window))
         if pools.has(stage, draft=True):
@@ -696,6 +746,7 @@ class DramOffloadChannel:
             swa_endpoint=endpoints.get((True, False), ""),
             draft_endpoint=endpoints.get((False, True), ""),
             draft_swa_endpoint=endpoints.get((True, True), ""),
+            stage_slots=stage_slots or [],
         )
 
     @staticmethod
@@ -759,6 +810,8 @@ class DramOffloadChannel:
                 first_page=first_page,
                 num_pages=num_pages,
                 stage=stage,
+                accepts_stage_slots=tpu_envs.SGLANG_PD_OFFLOAD_STAGE_SLOT_RATIO.get()
+                < 1,
                 reply_endpoint=_tcp_endpoint(
                     ip=self._mgr.local_ip, port=self._mgr.rank_port
                 ),
@@ -1112,6 +1165,7 @@ class DramOffloadChannel:
                     draft_swa_uuid=ready.draft_swa_uuid,
                     draft_endpoint=ready.draft_endpoint,
                     draft_swa_endpoint=ready.draft_swa_endpoint,
+                    stage_slots=ready.stage_slots,
                 )
 
     # ----- recall, decode side (decode_dram_prefix_offerer.DecodeDramPrefixOfferer) ---------------
@@ -1245,6 +1299,10 @@ class DramOffloadChannel:
     def _withdraw_host_read_locked(self, req_id: str) -> None:
         """Forget a registered read no peer will start, unless it settled."""
         if req_id in self._reads and self._reads[req_id] is None:
+            if isinstance(self._read_transfers[req_id], CompressedStagePool):
+                # Raiden cannot cancel a registered source. Reuse its physical
+                # slots only once drain_host_reads observes native completion.
+                return
             del self._reads[req_id]
             self._poll_failing_since.pop(req_id, None)
             self._read_transfers.pop(req_id).withdraw_read(req_id)

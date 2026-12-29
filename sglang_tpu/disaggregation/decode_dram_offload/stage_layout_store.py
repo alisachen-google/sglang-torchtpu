@@ -268,6 +268,8 @@ class StageLayoutStore:
         # Paths pinned now, by an offer or a landing.
         self._open_pins = 0
         self._clock = 0
+        # Release backing bytes on both rollback and eviction.
+        self.on_drop: Optional[Callable[[int], None]] = None
         # With a trace: called with every page about to be evicted.
         self.on_evict: Optional[Callable[[_Page], None]] = None
         self.stats = dict.fromkeys(
@@ -335,6 +337,7 @@ class StageLayoutStore:
         *,
         with_window: bool = False,
         window_ends: Sequence[int] = (),
+        admit: Optional[Callable[[int], bool]] = None,
     ) -> Optional[Landing]:
         """Reserve pages for a pushed branch of whole pages, evicting the
         least recently used branches for room. None, with nothing changed
@@ -370,6 +373,9 @@ class StageLayoutStore:
             return None
         if held == len(digests) and not want_window:
             self._touch(path[-1])
+            return None
+        # Agree on enough registered landing slots before evicting anything.
+        if admit is not None and not admit(len(digests) - held):
             return None
         # The pages of the window at the end that a stored window of the path
         # holds are shared, and held from here on: the room made below is
@@ -789,6 +795,8 @@ class StageLayoutStore:
         self._leaves.discard(node)
         if node.parent is not None and not node.parent.children:
             self._leaves.add(node.parent)
+        if self.on_drop is not None:
+            self.on_drop(node.page_id)
         self._pages.give([node.page_id])
         self._spares.discard(node)
         if node.window is not None:

@@ -30,6 +30,10 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from sglang_tpu.disaggregation.decode_dram_offload import offload_trace
+from sglang_tpu.disaggregation.decode_dram_offload.stage_compression import (
+    CompressedStagePool,
+    StageBudget,
+)
 from sglang_tpu.disaggregation.decode_dram_offload.stage_layout_store import (
     DEFAULT_PAGES_PER_WINDOW_PAGE,
     Landing,
@@ -164,9 +168,11 @@ class StagePoolSet:
         budget_bytes: int,
         build_pool: Callable[[Any, int], Any],
         pages_per_window_page: int = DEFAULT_PAGES_PER_WINDOW_PAGE,
+        storage: StageBudget = StageBudget(),
     ) -> None:
         self.rank = rank
         self.decode_ranks = decode_ranks
+        self._storage = storage
         self._budget_bytes = budget_bytes
         # Full pages bought per page of sliding window (size_store).
         self._pages_per_window_page = pages_per_window_page
@@ -228,16 +234,37 @@ class StagePoolSet:
         def cost(swa: bool) -> int:
             return sum(
                 layout.page_bytes
+                if draft or is_swa
+                else self._storage.cost(layout.page_bytes)
                 for part in parts.values()
-                for is_swa, _, layout in self._kinds(part, window_pages)
+                for is_swa, draft, layout in self._kinds(part, window_pages)
                 if is_swa == swa
             )
 
-        page_bytes = lockstep.max(cost(False))
-        swa_bytes = lockstep.max(cost(True) if window_pages else 0)
-        # A rank that hosts no stage reports zero; the largest rank sizes all.
+        # Even a rank with no local stages must agree on the storage mode.
+        # Include the staging reservation in the same collective as page sizes.
+        low, high = lockstep.min_max(
+            [
+                cost(False),
+                cost(True) if window_pages else 0,
+                sum(
+                    self._storage.fixed(part.layout.page_bytes)
+                    for part in parts.values()
+                ),
+                int(self.compressed),
+                self._storage.slots,
+                self._budget_bytes,
+                self._pages_per_window_page,
+            ]
+        )
+        if low[3:] != high[3:]:
+            self.refusal = (
+                "inconsistent stage storage configuration across decode ranks"
+            )
+            return None
+        page_bytes, swa_bytes, staging = high[:3]
         pages, windows = size_store(
-            budget_bytes=self._budget_bytes,
+            budget_bytes=max(0, self._budget_bytes - staging),
             page_bytes=max(page_bytes, 1),
             window_page_bytes=swa_bytes,
             window_pages=window_pages if swa_bytes else 0,
@@ -286,8 +313,31 @@ class StagePoolSet:
             kinds.append((True, True, part.draft_swa_layout))
         return kinds
 
+    @property
+    def compressed(self):
+        return self._storage.ratio < 1
+
+    def reservations(self, key):
+        for (stage, _, _), pool in self._pools.items():
+            if isinstance(pool, CompressedStagePool):
+                yield pool, stage_transfer_id(*key, stage)
+
+    def drop(self, page: int) -> None:
+        for pool in self._pools.values():
+            if isinstance(pool, CompressedStagePool):
+                pool.drop(page)
+
     def _add(self, stage: int, swa: bool, draft: bool, layout: Any, pages: int) -> None:
-        self._pools[(stage, swa, draft)] = self._build_pool(layout, pages)
+        if self._storage.ratio < 1 and not (swa or draft) and layout.page_bytes:
+            pool = CompressedStagePool(
+                self._build_pool(layout, self._storage.slots),
+                layout.page_bytes,
+                pages,
+                self._storage,
+            )
+        else:
+            pool = self._build_pool(layout, pages)
+        self._pools[(stage, swa, draft)] = pool
         self._fingerprints[(stage, swa, draft)] = layout.fingerprint()
 
 
@@ -491,28 +541,54 @@ class DecodeStageBranchReceiver:
             )
             return False
         busy = self.store.stats["busy"]
-        landing = self.store.reserve(
-            scope,
-            header.tokens,
-            with_window=with_window,
-            window_ends=push.window_ends(self._page_size)[:-1],
-        )
-        evicted = self._take_traced_evictions()
-        if landing is None:
-            self.stats["declined"] += 1
-            self._trace_push(
-                key,
-                header,
-                "declined",
-                "landing_in_flight" if self.store.stats["busy"] > busy else "no_room",
-                evicted=evicted,
+        reserved = []
+        exhausted = False
+
+        def admit(count):
+            nonlocal exhausted
+            if not count:
+                return True
+            for pool, read_id in self._pools.reservations(key):
+                if not pool.reserve(read_id, count):
+                    exhausted = True
+                    break
+                reserved.append((pool, read_id))
+            exhausted = not self._lockstep.all(not exhausted)
+            return not exhausted
+
+        try:
+            landing = self.store.reserve(
+                scope,
+                header.tokens,
+                with_window=with_window,
+                window_ends=push.window_ends(self._page_size)[:-1],
+                admit=admit if self._pools.compressed else None,
             )
-            return False
-        entry = _StageLanding(push=push, landing=landing, evicted=evicted)
-        started = all(
-            self._start_reads(key, stage, part, entry)
-            for stage, part in sorted(hosted.items())
-        )
+            evicted = self._take_traced_evictions()
+            if landing is None:
+                self.stats["declined"] += 1
+                reason = (
+                    "landing_in_flight"
+                    if self.store.stats["busy"] > busy
+                    else "no_room"
+                )
+                self._trace_push(
+                    key,
+                    header,
+                    "declined",
+                    "no_staging" if exhausted else reason,
+                    evicted=evicted,
+                )
+                return False
+            entry = _StageLanding(push=push, landing=landing, evicted=evicted)
+            started = all(
+                self._start_reads(key, stage, part, entry)
+                for stage, part in sorted(hosted.items())
+            )
+        finally:
+            # Started transfers own their leases through native completion.
+            for pool, read_id in reserved:
+                pool.cancel_reservation(read_id)
         # A rank whose read started cannot release its destination, so every
         # rank keeps its reservation until the started reads settle.
         entry.failed = not self._lockstep.all(started)
@@ -598,6 +674,8 @@ class DecodeStageBranchReceiver:
             windows=sizes[1],
             resume_stride_pages=self._resume_stride_pages,
         )
+        if self._pools.compressed:
+            self.store.on_drop = self._pools.drop
         if self.tracer is not None:
             self.store.on_evict = self._note_evicted_page
         return True
