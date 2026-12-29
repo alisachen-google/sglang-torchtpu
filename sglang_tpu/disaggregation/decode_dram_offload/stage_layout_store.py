@@ -68,12 +68,21 @@ class StagePoolLayout:
     # Bytes of one page over all tensors.
     page_bytes: int
     window: bool = False
+    # Names, in host block order, only for unsplit SEQ_ALONG_LANE FULL KV.
+    full_tags: tuple[str, ...] = ()
 
     def fingerprint(self) -> int:
         """A non-negative int64 naming the layout; a store holds one layout
         per pool and declines pages in any other."""
         text = repr(
-            (self.stage, self.stages, self.tensors, self.page_bytes, self.window)
+            (
+                self.stage,
+                self.stages,
+                self.tensors,
+                self.page_bytes,
+                self.window,
+                self.full_tags,
+            )
         )
         digest = hashlib.blake2b(text.encode(), digest_size=8).digest()
         return int.from_bytes(digest, "little") >> 1

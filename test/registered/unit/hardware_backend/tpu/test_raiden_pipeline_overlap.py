@@ -1318,5 +1318,72 @@ def test_early_close_with_decode_prefix_detects_tail_mismatch(world):
     assert "differ" in world.stages[0].manager.failure_records[ROOM]
 
 
+@pytest.mark.parametrize("outcome", ["success", "failed", "cleared", "failed_first"])
+def test_local_full_prefix_waits_for_both_receives(world, outcome):
+    from sglang_tpu.disaggregation.decode_dram_offload.stage_local_restore import (
+        Restore,
+    )
+
+    d = world.decode
+    for stage in world.stages:
+        stage.early_parts = False
+        stage.early_close = True
+        give_aux_buffers(stage)
+    give_aux_buffers(d)
+    ready = concurrent.futures.Future()
+    task = Restore(ROOM, (71, 22), None, future=ready)
+    page = d.manager.kv_args.page_size
+    full, side = [100, 101, 102, 103], [200]
+
+    def activate(room, blocks, window, hit):
+        assert (room, blocks, window, hit) == (ROOM, full, side, page)
+        return 2, task
+
+    d.local_restore = SimpleNamespace(activate=activate)
+    d.register_decode(ROOM, list(full), list(side), 0, world.infos, prefix_len=page)
+    with pytest.raises(ValueError, match="duplicate local restore"):
+        d.register_decode(ROOM, list(full), list(side), 0, world.infos, prefix_len=page)
+    assert d.receives[ROOM].full == [102, 103]
+    assert d.receives[ROOM].side == side
+    assert d.active(ROOM)
+    world.pump()
+    for stage in world.stages:
+        aux = first_token_aux(stage, 42) if stage is world.stages[-1] else b""
+        stage.close_early(ROOM, [10, 11, 12, 13, 14], [30], aux)
+        world.pump()
+    assert d.maybe_start_pull(ROOM)
+    (transfer,) = world.controller.transfers
+    assert transfer["dst_device_block_ids"] == [102, 103] * 2 + side * 2
+    for stage in world.stages:
+        assert stage.sent[ROOM]["skip"] == 3
+    if outcome == "failed_first":
+        # A local error precedes the native write. Clearing now must not
+        # release the destination until the native engine also reports.
+        native, d.engine.received = d.engine.received, []
+        ready.set_result(False)
+        poll(d)
+        assert not d.manager._completed_recv and not d.manager._failed
+        d.clear(ROOM)
+        assert d.active(ROOM) and ROOM in d.receives
+        d.engine.received = native
+        poll(d)
+        assert not d.manager._completed_recv and d.manager._failed == {str(ROOM)}
+        assert ROOM not in d.receives
+        return
+    poll(d)
+    assert ROOM in d.done_recv and d.active(ROOM)
+    assert not d.manager._completed_recv
+    if outcome == "cleared":
+        d.clear(ROOM)
+        assert ROOM in d.receives
+    ready.set_result(outcome == "success")
+    poll(d)
+    assert not d.active(ROOM)
+    assert bool(d.manager._completed_recv) == (outcome == "success")
+    assert bool(d.manager._failed) == (outcome != "success")
+    if outcome == "cleared":
+        assert ROOM not in d.receives
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

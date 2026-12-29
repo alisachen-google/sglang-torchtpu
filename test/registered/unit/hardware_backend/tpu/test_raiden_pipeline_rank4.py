@@ -452,5 +452,66 @@ def test_sal_target_with_fused_bf16_draft_transfers_and_fingerprints():
             assert torch.equal(consumer[d].view(torch.uint8), want), (rank, s)
 
 
+@pytest.mark.parametrize("ranks", [2, 8])
+def test_restore_matches_raiden_spans_for_real_swa_pools(ranks):
+    """Use the physical host tensor order, with sparse global layer ids."""
+    from sglang_tpu.disaggregation.decode_dram_offload.stage_local_restore import (
+        HeadExchange,
+    )
+    from sglang_tpu.disaggregation.decode_dram_offload.stage_pool_builder import (
+        stage_pool_layout,
+    )
+    from sglang_tpu.tpu_dma_hicache import page_major_tensors
+
+    def geometry(ids, tp, stage):
+        pool = _sal_swa_pool(
+            heads=HEADS // tp, full_ids=ids, swa_ids=[i - 1 for i in ids], swa_pages=3
+        )
+        groups = raiden_common.get_raiden_kv_caches(pool)
+        manifest, _ = pool_side_engine.split_manifest(pl.pool_manifest(groups, tp))
+        pipe = SimpleNamespace(
+            tensors=groups.full,
+            pools=manifest,
+            manager=SimpleNamespace(attn_tp_size=tp),
+            producer=tp == 1,
+            ring=None,
+            moves_state=False,
+            _total_kv_heads=lambda: HEADS,
+        )
+        tensors = page_major_tensors(pool.full_kv_pool)
+        transfer = SimpleNamespace(_device_tensors=[[t] for t in tensors])
+        layout = stage_pool_layout(
+            SimpleNamespace(transfer=transfer),
+            stage=stage,
+            stages=ranks if tp == 1 else 1,
+            pipeline=pipe,
+        )
+        assert layout.full_tags == tuple(f"fa.l{i}" for i in ids)
+        return layout, manifest, tensors
+
+    ids = [4 * i + 3 for i in range(2 * ranks)]
+    target, _, _ = geometry(ids, ranks, 0)
+    stages = [geometry(ids[i : i + 2], 1, i // 2) for i in range(0, len(ids), 2)]
+    plan = HeadExchange.plan([s[0] for s in stages], target)
+    pages = [4, 1, 3]
+    assert plan.layers == tuple((i, i + 1) for i in range(0, len(ids), 2))
+    for stage, (_, manifest, tensors) in enumerate(stages):
+        for i, src in enumerate(tensors):
+            _randomize(src, seed=stage * 2 + i)
+
+        def read(layer, page, tensors=tensors):
+            return _page_bytes(tensors[layer])[page].tobytes()
+
+        packed = np.empty((ranks, 2, len(pages), plan.run_bytes), dtype=np.uint8)
+        plan.pack(SimpleNamespace(read_block_bytes=read), pages, packed)
+        for i, spans in enumerate(
+            part_spans(manifest, tensors, pages, [], ranks, HEADS, with_swa=True)
+        ):
+            consumers = _consumers(ranks, torch.float8_e4m3fn, pages=6)
+            _land(spans, tensors[i], consumers, pages)
+            for rank, consumer in enumerate(consumers):
+                assert np.array_equal(packed[rank, i], _page_bytes(consumer)[pages])
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

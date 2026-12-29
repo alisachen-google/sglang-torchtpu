@@ -221,7 +221,9 @@ class StagePushPart(msgspec.Struct, frozen=True):
 
     @classmethod
     def of(cls, push: VictimPush) -> StagePushPart:
-        def layout(tensors: list, page_bytes: int, window: bool) -> StagePoolLayout:
+        def layout(
+            tensors: list, page_bytes: int, window: bool, full_tags=()
+        ) -> StagePoolLayout:
             return StagePoolLayout(
                 stage=push.stage,
                 stages=push.stages,
@@ -230,6 +232,7 @@ class StagePushPart(msgspec.Struct, frozen=True):
                 ),
                 page_bytes=page_bytes,
                 window=window,
+                full_tags=tuple(full_tags),
             )
 
         return cls(
@@ -242,7 +245,7 @@ class StagePushPart(msgspec.Struct, frozen=True):
             uuid=push.uuid,
             address=push.address,
             swa_address=push.swa_address,
-            layout=layout(push.layout, push.page_bytes, False),
+            layout=layout(push.layout, push.page_bytes, False, push.stage_full_tags),
             swa_layout=layout(push.swa_layout, push.swa_page_bytes, True),
             draft_address=push.draft_address,
             draft_layout=(
@@ -806,6 +809,17 @@ class DramOffloadChannel:
                 for d, shape in (pool_layout.tensors if pool_layout else ())
             ]
 
+        from sglang_tpu.disaggregation.decode_dram_offload.stage_pool_builder import (
+            full_tags,
+        )
+
+        pipeline = getattr(self._mgr, "_pipeline", None)
+        tags = (
+            full_tags(pipeline, self._host_transfer(False))
+            if pipeline is not None
+            else ()
+        )
+
         def message(carries_pages: bool) -> VictimPush:
             return VictimPush(
                 prefill=prefill,
@@ -830,6 +844,7 @@ class DramOffloadChannel:
                 stages=stages,
                 window_pages=window_pages,
                 layout=wire(layout) if carries_pages else [],
+                stage_full_tags=list(tags) if carries_pages else [],
                 page_bytes=layout.page_bytes if carries_pages else 0,
                 swa_layout=wire(swa_layout) if carries_pages else [],
                 swa_page_bytes=(

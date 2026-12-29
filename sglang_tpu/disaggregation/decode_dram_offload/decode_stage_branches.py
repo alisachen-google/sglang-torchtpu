@@ -176,6 +176,7 @@ class StagePoolSet:
         # By (stage, window, draft sidecar).
         self._pools: Dict[Tuple[int, bool, bool], Any] = {}
         self._fingerprints: Dict[Tuple[int, bool, bool], int] = {}
+        self.local_full_layout = None
         self.sizes: Optional[Tuple[int, int]] = None
         # Why no pool can be built; every push is declined from then on.
         self.refusal: Optional[str] = None
@@ -289,6 +290,8 @@ class StagePoolSet:
     def _add(self, stage: int, swa: bool, draft: bool, layout: Any, pages: int) -> None:
         self._pools[(stage, swa, draft)] = self._build_pool(layout, pages)
         self._fingerprints[(stage, swa, draft)] = layout.fingerprint()
+        if not swa and not draft and stage == self.rank:
+            self.local_full_layout = layout
 
 
 @dataclass
@@ -711,7 +714,11 @@ class DecodeStageBranchOfferer:
         lockstep: Any,
         receiver: DecodeStageBranchReceiver,
         owned_rooms: Callable[[], Iterable[int]],
+        local_restore: Any = None,
+        restore_budget: tuple[int, int] | None = None,
     ) -> None:
+        self._restore_budget = restore_budget
+        self._local_restore = local_restore
         self._channel = channel
         self._lockstep = lockstep
         self._receiver = receiver
@@ -722,7 +729,7 @@ class DecodeStageBranchOfferer:
         self.stats = dict.fromkeys(("offers", "offered_pages"), 0)
 
     def offer_stage_prefix(
-        self, *, room: int, tokens: Sequence[int], scope: Any
+        self, *, room: int, tokens: Sequence[int], scope: Any, held_tokens: int = 0
     ) -> None:
         """Pin and offer what the index holds of a request's prompt, before
         its request for KV goes to the stages. The index is the same on every
@@ -751,11 +758,19 @@ class DecodeStageBranchOfferer:
             )
         if match is None:
             return
+        # Ranks need not initialize their workers concurrently. The first
+        # matched offer is a synchronized point, before any rank can reserve.
+        if self._restore_budget is not None:
+            if not self._lockstep.agree(self._restore_budget):
+                raise ValueError("decode ranks disagree on the local FULL restore budget")
+            self._restore_budget = None
         store.pin(match)
         self.offers[room] = match
         self.stats["offers"] += 1
         self.stats["offered_pages"] += match.num_pages
         self._channel.offer_stage_prefix(room, match.pages, match.window)
+        if self._local_restore is not None:
+            self._local_restore.reserve(room, match.pages, held_tokens)
 
     def _trace_offer(
         self, room: int, tokens: Sequence[int], pages: int, reason: str, **fields: Any
@@ -785,16 +800,29 @@ class DecodeStageBranchOfferer:
                 # Closed before the pin goes: a late pull must not register
                 # pages the queue let go of.
                 self._channel.release_prefix_offer(room)
+                if self._local_restore is not None:
+                    self._local_restore.close(room)
                 self._released.add(room)
 
     def unpin_settled_offers(self) -> None:
         """Unpin the closed offers no stage's read can still touch, on any rank."""
+        if self._local_restore is not None:
+            self._local_restore.drain()
         if not self._released:
             return
         self._channel.drain_host_reads()
         rooms = sorted(self._released)
         low, _ = self._lockstep.min_max(
-            [int(not self._channel.host_prefix_pending(room)) for room in rooms]
+            [
+                int(
+                    not self._channel.host_prefix_pending(room)
+                    and (
+                        self._local_restore is None
+                        or not self._local_restore.active(room)
+                    )
+                )
+                for room in rooms
+            ]
         )
         for room, done in zip(rooms, low):
             if done:
