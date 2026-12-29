@@ -188,22 +188,73 @@ class TestHostControlPortRace(RaidenHostTransferFixture, CustomTestCase):
         self.assertEqual(len(ports), 8 * raiden_transfer.HOST_POOLS_PER_RANK)
         self.assertLess(max(ports), 32768)
 
-    def test_each_host_pool_of_a_rank_gets_its_own_port(self) -> None:
-        """The native server binds a port another manager of the process already
-        serves; a hybrid model's full and window pools must not share one."""
+    def test_decode_stage_pools_have_distinct_control_ports(self) -> None:
+        """Local Full + SWA, then stage Full + SWA and both draft pools."""
+        firsts = set()
+        base = 31000 + raiden_transfer.HOST_POOL_CONTROL_PORT_OFFSET
+        for rank in range(8):
+            with (
+                patch("sglang_tpu.raiden_transfer.get_free_port", return_value=50001),
+                patch(
+                    "sglang_tpu.raiden_transfer.get_tensor_model_parallel_rank",
+                    return_value=rank,
+                ),
+                patch(
+                    "sglang_tpu.raiden_transfer._pipeline_stage_offset", return_value=0
+                ),
+                patch.object(raiden_transfer, "_host_pools_built", 0),
+            ):
+                ports = [
+                    next(raiden_transfer.host_control_port_candidates())
+                    for _ in range(6)
+                ]
+            # Existing local HiCache pools retain their original addresses.
+            self.assertEqual(ports[:2], [base + 2 * rank, base + 2 * rank + 1])
+            firsts.update(ports)
+        self.assertEqual(len(firsts), 8 * 6)
+        self.assertGreaterEqual(min(firsts), base)
+        self.assertLess(max(firsts), 32768)
+
+    def test_distinct_primary_ports_for_sixty_four_workers(self) -> None:
+        ports = set()
+        for rank in range(64):
+            with (
+                patch("sglang_tpu.raiden_transfer.get_free_port", return_value=50001),
+                patch(
+                    "sglang_tpu.raiden_transfer.get_tensor_model_parallel_rank",
+                    return_value=rank,
+                ),
+                patch(
+                    "sglang_tpu.raiden_transfer._pipeline_stage_offset", return_value=0
+                ),
+                patch.object(raiden_transfer, "_host_pools_built", 0),
+            ):
+                for _ in range(16):
+                    ports.add(next(raiden_transfer.host_control_port_candidates()))
+                self.assertEqual(
+                    next(raiden_transfer.host_control_port_candidates()), 50001
+                )
+        self.assertEqual(len(ports), 64 * 16)
+        self.assertLess(max(ports), 32768)
+
+    def test_port_outside_tcp_range_falls_back_to_free_port(self) -> None:
         with (
-            patch("sglang_tpu.raiden_transfer.get_free_port", return_value=50001),
+            patch.object(raiden_transfer, "_host_pools_built", 2),
+            patch.object(
+                raiden_transfer.envs.SGLANG_RAIDEN_KV_PORT, "get", return_value=65000
+            ),
+            patch("sglang_tpu.raiden_transfer._pipeline_stage_offset", return_value=0),
             patch(
                 "sglang_tpu.raiden_transfer.get_tensor_model_parallel_rank",
                 return_value=1,
             ),
-            patch.object(raiden_transfer, "_host_pools_built", 0),
+            patch(
+                "sglang_tpu.raiden_transfer.get_free_port", side_effect=[50001, 50002]
+            ),
         ):
-            firsts = [
-                next(raiden_transfer.host_control_port_candidates()) for _ in range(3)
-            ]
-        base = 31000 + raiden_transfer.HOST_POOL_CONTROL_PORT_OFFSET
-        self.assertEqual(firsts, [base + 2, base + 3, 50001])
+            self.assertEqual(
+                list(raiden_transfer.host_control_port_candidates()), [50001, 50002]
+            )
 
 
 # ---- Lower-priority cases: less common paths, wire round trips, wording ----
