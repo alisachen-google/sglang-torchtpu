@@ -56,7 +56,14 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.utils import WeightsMapper
-from sglang.srt.runtime_context import get_exec, get_parallel, process_model_config
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_parallel,
+    get_schedule,
+    get_spec,
+    process_model_config,
+)
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.expert_loading import _wait_for
 from sglang_tpu.fp8_moe import _clear_replaced_param, _free_replaced_storage
@@ -762,8 +769,8 @@ class MuseSparkDecoderLayer(nn.Module):
 
 
 class MuseSparkTextModel(nn.Module):
-    # Set once an EP megakernel has taken over the dense weights (see
-    # free_native_weights_replaced_by_ep_megakernel): this decoder cannot run then.
+    # Set once the megakernel has taken over the dense weights (see
+    # free_native_weights_replaced_by_megakernel): this decoder cannot run then.
     native_weights_freed = False
 
     def __init__(
@@ -850,7 +857,7 @@ class MuseSparkTextModel(nn.Module):
     ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor] | PPProxyTensors:
         if self.native_weights_freed:
             raise RuntimeError(
-                "Muse EP serving: the native decoder's dense weights and RoPE tables were "
+                "Muse serving: the native decoder's dense weights and RoPE tables were "
                 "freed once the megakernel packed its own copies; only megakernel "
                 "programs can run"
             )
@@ -920,13 +927,46 @@ def _nbytes(tensor: torch.Tensor) -> int:
     return tensor.numel() * tensor.element_size()
 
 
-def free_native_weights_replaced_by_ep_megakernel(decoder: "MuseSparkTextModel") -> int:
-    """Release the native decoder's dense weights and RoPE tables; returns the bytes freed.
+def _tp_decode_covers_all_steps(megakernel) -> bool:
+    """Dedicated DFlash decode skips extend warmups and receives KV from prefill.
 
-    For an EP megakernel engine only: every forward there runs a megakernel program on the
-    megakernel's own copies (MuseSparkForConditionalGeneration.forward raises otherwise),
-    so the native layers never read these again. Norm gains, residual gates, the router
-    bias, the embedding and the LM head stay. The native decoder refuses to run afterwards.
+    Keep the native weights whenever an extend step or an oversized verify
+    bucket might run. Check the same padding rule as MuseMegakernel.handles.
+    """
+    if get_disagg().disaggregation_mode != "decode":
+        return False
+    spec = get_spec()
+    graph = get_exec().graph
+    running = get_schedule().max_running_requests
+    width = spec.speculative_num_draft_tokens
+    if (
+        spec.speculative_algorithm != "DFLASH"
+        or not graph.enable_torch_compile
+        or (running or 0) <= 0
+        or (width or 0) <= 0
+        or (graph.torch_compile_max_bs or 0) <= 0
+    ):
+        return False
+
+    from sglang_tpu.megakernels.muse_megakernel.ops import step_rows
+
+    # Check the scheduled maximum and the compiled buckets. Each uses at
+    # most width verify rows per request and one row in ordinary decode.
+    batch = max(
+        running, graph.torch_compile_max_bs, max(graph.tpu_compile_bs or (), default=0)
+    )
+    return (
+        step_rows(batch * width, megakernel.tp_size, megakernel.moe_mode)
+        <= megakernel.max_rows
+    )
+
+
+def free_native_weights_replaced_by_megakernel(decoder: MuseSparkTextModel) -> int:
+    """Release replaced dense weights and RoPE tables on a megakernel-only engine.
+
+    Packing has completed and synchronized. Norm gains, residual gates, router
+    bias, expert tensors, embedding and LM head stay. The native decoder refuses
+    to run afterwards, including on an unexpected forward mode.
     """
     freed = 0
     for layer in decoder.layers:
@@ -947,6 +987,12 @@ def free_native_weights_replaced_by_ep_megakernel(decoder: "MuseSparkTextModel")
         )
     decoder.native_weights_freed = True
     return freed
+
+
+# Keep the original entry point for callers using the EP loader.
+free_native_weights_replaced_by_ep_megakernel = (
+    free_native_weights_replaced_by_megakernel
+)
 
 
 class MuseSparkForConditionalGeneration(nn.Module):
@@ -1038,18 +1084,25 @@ class MuseSparkForConditionalGeneration(nn.Module):
         self._megakernel = MuseMegakernel.from_model(self)
         # The megakernel path also takes the fp8 weight-only LM head.
         self.lm_head.quant_method = TpuFp8LmHeadMethod(self.lm_head)
-        if self._megakernel.moe_mode == "ep":
-            # No native forward exists under EP (forward raises), so the dense weights
-            # the megakernel copied are dead: release them before the KV pool is sized.
-            freed = free_native_weights_replaced_by_ep_megakernel(self.model)
-            torch.accelerator.synchronize()
-            if get_parallel().tp_rank == 0:
-                logger.info(
-                    "Muse EP megakernel: freed %d bytes (%.2f GiB) of native dense "
-                    "weights and RoPE tables per device",
-                    freed,
-                    freed / 2**30,
-                )
+        mode = self._megakernel.moe_mode
+        # EP cannot use native experts. A dedicated TP decode worker can
+        # release the same tensors if its entire step range uses the kernel.
+        if mode != "ep" and not (
+            mode == "tp"
+            and not getattr(self, "vision_enabled", False)
+            and _tp_decode_covers_all_steps(self._megakernel)
+        ):
+            return
+        freed = free_native_weights_replaced_by_megakernel(self.model)
+        torch.accelerator.synchronize()
+        if get_parallel().tp_rank == 0:
+            logger.info(
+                "Muse %s megakernel: freed %d bytes (%.2f GiB) of native dense "
+                "weights and RoPE tables per device",
+                mode.upper(),
+                freed,
+                freed / 2**30,
+            )
 
     def get_input_embeddings(self) -> nn.Module:
         return self.model.embed_tokens
