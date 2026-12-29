@@ -302,7 +302,11 @@ def _pipeline_prefill_extension(
     _stage_pushes[cache.tree_core] = push
     return PipelinePrefillOffloadExtension(
         workers=StagePrefillWorkers(
-            StagePushCore(push, tracer=tracer),
+            StagePushCore(
+                push,
+                tracer=tracer,
+                preview=tpu_envs.SGLANG_PD_OFFLOAD_PUSH_PREVIEW.get(),
+            ),
             StageRecallCore(
                 recall, max_inflight_pages=recall.max_inflight_pages(), tracer=tracer
             ),

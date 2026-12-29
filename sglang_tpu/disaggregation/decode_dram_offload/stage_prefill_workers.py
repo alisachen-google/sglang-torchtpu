@@ -108,6 +108,8 @@ class StagePushCore:
         that picked the same branch at the same length; none when it would
         not push (not serving, no host pressure, nothing pushable, no room
         beside the pushes in flight).
+    preview() -> (key, leaf) or None: one whole leaf that could be sent
+        after a release. No changes to the tree, locks or transfer state.
     has_room(leaf) -> bool: whether its push can begin beside the pushes in
         flight; from the tree and those pushes alone.
     still_pushable(leaf) -> bool: from the tree alone; False also for a leaf
@@ -121,15 +123,18 @@ class StagePushCore:
     finish(seq, stored): unlock; ``stored`` is the same on every stage.
     """
 
-    def __init__(self, ops: Any, *, tracer: Any = None) -> None:
+    def __init__(self, ops: Any, *, tracer: Any = None, preview: bool = False) -> None:
         self._ops = ops
+        self._preview = preview
         # This stage's offload_trace.Tracer, or None.
         self._tracer = tracer
         self._pushes: Dict[int, _Push] = {}
         self._proposed: OrderedDict[str, Any] = OrderedDict()
         self._begun = _Applied()
         self._next_seq = 1
-        self.stats = dict.fromkeys(("started", "stored", "declined", "stale"), 0)
+        self.stats = dict.fromkeys(
+            ("started", "stored", "declined", "stale", "preview_votes", "refilled"), 0
+        )
 
     def has_pushes_in_flight(self) -> bool:
         return bool(self._pushes)
@@ -139,35 +144,68 @@ class StagePushCore:
         self._proposed.clear()
         self._begun.clear()
 
+    def _propose(self, votes: Votes, name: str, leaf: Any) -> None:
+        self._proposed[name] = leaf
+        self._proposed.move_to_end(name)
+        if len(self._proposed) > _REMEMBERED:
+            self._proposed.popitem(last=False)
+        votes.all_of.add(name)
+
     def votes(self, votes: Votes) -> None:
-        if len(self._pushes) < MAX_INFLIGHT:
-            for key, leaf in self._ops.pick(MAX_INFLIGHT - len(self._pushes)):
-                self._proposed[key] = leaf
-                self._proposed.move_to_end(key)
-                if len(self._proposed) > _REMEMBERED:
-                    self._proposed.popitem(last=False)
-                votes.all_of.add(f"push?{key}")
+        free = MAX_INFLIGHT - len(self._pushes)
+        picked = self._ops.pick(free) if free > 0 else []
+        for key, leaf in picked:
+            self._propose(votes, f"push?{key}", leaf)
+        ready = False
         for seq, push in self._pushes.items():
             outcome = False if push.failed_here else self._ops.outcome(seq)
             if outcome is not None:
+                ready = True
                 votes.all_of.add(f"push!{seq}")
                 if not outcome:
                     votes.any_of.add(f"push-{seq}")
+        # Local completion can differ across stages. Only the read-only
+        # preview may depend on it, never pick() or the start of a transfer.
+        if self._preview and ready and not picked:
+            preview = self._ops.preview()
+            if preview is not None:
+                key, leaf = preview
+                self._propose(votes, f"next?{key}", leaf)
+                self.stats["preview_votes"] += 1
 
     def settle(self, verdict: Verdict) -> None:
+        released = False
         for seq in sorted(self._pushes):
             if f"push!{seq}" in verdict.all_of:
+                released = True
                 stored = f"push-{seq}" not in verdict.any_of
                 del self._pushes[seq]
                 self.stats["stored" if stored else "declined"] += 1
                 self._ops.finish(seq, stored)
         names = sorted(name for name in verdict.all_of if name.startswith("push?"))
+        # A repeated verdict can carry an old completion. A preview only
+        # replaces a push we actually released here, never a normal pick.
+        refill = released and not names
+        if refill:
+            # The same branch can become an ordinary proposal a slot later.
+            # Track it under the ordinary name so it starts only once.
+            candidate = min(
+                (n for n in verdict.all_of if n.startswith("next?")), default=None
+            )
+            if candidate is not None:
+                names = [f"push?{candidate[5:]}"]
         self._begun.seen(names)
         for name in names:
             if self._begun.acted_on(name):
                 continue
             # Every stage cast this key, so every stage holds its leaf.
-            leaf = self._proposed.get(name[5:])
+            leaf = self._proposed.get(f"next?{name[5:]}" if refill else name)
+            # A preview can have gone stale while the last pinned push
+            # retired. Check liveness before has_room walks its ancestors.
+            # Leave the ordinary key available for a later proposal.
+            if refill and (leaf is None or not self._ops.still_pushable(leaf)):
+                self.stats["stale"] += 1
+                continue
             full = len(self._pushes) >= MAX_INFLIGHT
             if full or (leaf is not None and not self._ops.has_room(leaf)):
                 # No room now, on every stage alike. The key is not spent: a
@@ -182,7 +220,7 @@ class StagePushCore:
                     )
                 continue
             self._begun.act(name)
-            if leaf is None or not self._ops.still_pushable(leaf):
+            if leaf is None or (not refill and not self._ops.still_pushable(leaf)):
                 if self._tracer is not None and leaf is None:
                     self._tracer.emit(
                         "push_stale", key=name[5:], reason="proposal_forgotten"
@@ -192,6 +230,10 @@ class StagePushCore:
             seq = self._next_seq
             self._next_seq += 1
             self.stats["started"] += 1
+            if refill:
+                self.stats["refilled"] += 1
+                if self._tracer is not None:
+                    self._tracer.emit("push_refill", seq=seq, key=name[5:])
             self._pushes[seq] = _Push(failed_here=not self._ops.begin(leaf, seq))
 
 

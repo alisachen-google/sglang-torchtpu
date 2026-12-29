@@ -872,6 +872,9 @@ class TpuEnvs:
     # idle engine too). 0: only while serving, so that what sits in host RAM
     # when the load stops is pushed when the next request arrives.
     SGLANG_PD_OFFLOAD_PUSH_WHILE_IDLE = EnvBool(True)
+    # PP only. Vote for one already host-backed victim beside a pending
+    # completion. No extra pushes or host pins before a unanimous verdict.
+    SGLANG_PD_OFFLOAD_PUSH_PREVIEW = EnvBool(False)
     # Prefill KV offload to decode DRAM, pipeline stages: an idle engine with
     # a full host pool, once nothing in host RAM is left to push, also copies
     # the sessions that are only on the device to host RAM, one at a time,

@@ -71,6 +71,7 @@ class _Ops:
         self.log = []
         # Local facts the test sets.
         self.pick_result = None
+        self.preview_result = None
         self.begin_ok = True
         self.outcomes = {}
         self.offers = {}
@@ -88,6 +89,9 @@ class _Ops:
     def pick(self, limit=1):
         picked = self.pick_result or []
         return ([picked] if isinstance(picked, tuple) else list(picked))[:limit]
+
+    def preview(self):
+        return self.preview_result
 
     def has_room(self, leaf):
         return leaf not in self.ring.no_room
@@ -146,7 +150,7 @@ class _Ops:
 
 
 class _Ring:
-    def __init__(self, stages=4, lag=3, max_inflight_pages=100):
+    def __init__(self, stages=4, lag=3, max_inflight_pages=100, preview=False):
         self.slot = 0
         self.evicted = set()
         # Leaves whose push cannot begin beside the pushes in flight; a fact
@@ -156,7 +160,7 @@ class _Ring:
         self.ops = [_Ops(self, s) for s in range(stages)]
         self.stages = [
             workers.StagePrefillWorkers(
-                workers.StagePushCore(ops),
+                workers.StagePushCore(ops, preview=preview),
                 workers.StageRecallCore(ops, max_inflight_pages=max_inflight_pages),
             )
             for ops in self.ops
@@ -304,6 +308,93 @@ class TestPush(unittest.TestCase):
         ring.step(6)
         finished = ring.same_on_every_stage(self, "finish")
         self.assertEqual([e[1:] for e in finished], [("finish", 1, False)])
+
+    def _full(self, *, preview=True):
+        ring = _Ring(stages=8, lag=3, preview=preview)
+        for ops in ring.ops:
+            ops.pick_result = [(str(i), i) for i in range(workers.MAX_INFLIGHT)]
+        ring.step(8)
+        self._started(ring)
+        self.assertEqual(
+            len(ring.same_on_every_stage(self, "begin")), workers.MAX_INFLIGHT
+        )
+        for ops in ring.ops:
+            ops.preview_result = ("a", "next")
+        return ring
+
+    def test_a_single_refill_at_the_slot_of_the_collective_release(self):
+        ring = self._full()
+        for ops in ring.ops[:-1]:
+            ops.outcomes[1] = True
+        ring.step(8)
+        self.assertFalse(ring.same_on_every_stage(self, "finish"))
+        ring.ops[-1].outcomes[1] = False
+        ring.step(8)
+        self._propose(ring, "a", "next")
+        ring.step(8)
+        log = ring.same_on_every_stage(self, "begin", "finish")
+        seq = workers.MAX_INFLIGHT + 1
+        self.assertEqual(len(log), seq + 1)
+        self.assertEqual(log[-2][1:], ("finish", 1, False))
+        self.assertEqual(log[-1], (log[-2][0], "begin", "next", seq))
+        for stage in ring.stages:
+            self.assertEqual(stage.counters()["push_refilled"], 1)
+            self.assertEqual(len(stage.push._pushes), workers.MAX_INFLIGHT)
+
+    def test_a_refill_needs_its_own_vote_and_checks_at_release(self):
+        for why in ("disabled", "different", "absent", "no_room", "evicted"):
+            with self.subTest(why=why):
+                ring = self._full(preview=why != "disabled")
+                for ops in ring.ops:
+                    ops.outcomes[1] = True
+                if why == "different":
+                    ring.ops[-1].preview_result = ("b", "other")
+                if why == "absent":
+                    ring.ops[-1].preview_result = None
+                ring.step()
+                if why == "no_room":
+                    ring.no_room.add("next")
+                if why == "evicted":
+                    ring.evicted.add("next")
+                ring.step(8)
+                self.assertEqual(len(ring.same_on_every_stage(self, "finish")), 1)
+                self.assertEqual(
+                    len(ring.same_on_every_stage(self, "begin")), workers.MAX_INFLIGHT
+                )
+                ring.no_room.clear()
+                ring.evicted.clear()
+                self._propose(ring, "a", "next")
+                ring.step(8)
+                self.assertEqual(
+                    len(ring.same_on_every_stage(self, "begin")),
+                    workers.MAX_INFLIGHT + 1,
+                )
+
+    def test_a_preview_alone_cannot_start_a_push_or_replace_a_normal_pick(self):
+        ring = self._full()
+        for i, ops in enumerate(ring.ops):
+            ops.outcomes[1 + i % 2] = True
+        ring.step(8)
+        self.assertFalse(ring.same_on_every_stage(self, "finish"))
+        self.assertEqual(
+            len(ring.same_on_every_stage(self, "begin")), workers.MAX_INFLIGHT
+        )
+        # Each stage sees a different release and has the same preview.
+        # Once a real slot opens it can be filled by an ordinary vote.
+        for ops in ring.ops:
+            ops.preview_result = None
+        ring.step(8)
+        for ops in ring.ops:
+            ops.outcomes[1] = True
+        ring.step(8)
+        for ops in ring.ops:
+            ops.preview_result = ("a", "next")
+            ops.pick_result = ("z", "ordinary")
+            ops.outcomes[2] = True
+        ring.step(8)
+        log = ring.same_on_every_stage(self, "begin")
+        self.assertEqual(len(log), workers.MAX_INFLIGHT + 1)
+        self.assertEqual(log[-1][2], "ordinary")
 
     def test_no_more_pushes_at_once_than_the_bound(self):
         ring = _Ring()

@@ -575,6 +575,59 @@ class TestPipelinePrefillAgainstTensorParallelDecode(CustomTestCase):
         for stage in pair.stages:
             self.assertEqual(stage.extension.workers.push.stats["started"], 0)
 
+    def test_preview_reuses_the_release_vote_with_page_verification(self):
+        def slots_until_next_push(preview):
+            with (
+                tpu_envs.SGLANG_PD_OFFLOAD_PUSH_PREVIEW.override(preview),
+                tpu_envs.SGLANG_PD_OFFLOAD_VERIFY_PAGES.override(True),
+            ):
+                pair = _Pair(self)
+            sessions = [list(range(n, n + 8)) for n in (100, 200)]
+            for room, tokens in enumerate(sessions, start=1):
+                for stage in pair.stages:
+                    insert_tokens(stage.cache, stage.allocator, tokens)
+                pair.request(room, tokens)
+                pair.decode_asks_for(room)
+                pair.ring_step(1, ready={f"rid-{room}"})
+            for stage in pair.stages:
+                stage.cache.evict(EvictParams(num_tokens=16))
+                self.assertIsNotNone(stage.extension.push._byte_check)
+            pair.ring_step(LAG + 2)
+            pair.decode_step()
+            pair.decode_transfers("received")
+            pair.stage_transfers("sent")
+            pair.decode_step()
+            release = None
+            for slot in range(3 * LAG + 6):
+                pair.ring_step()
+                stats = [s.extension.workers.push.stats for s in pair.stages]
+                self.assertTrue(all(r["started"] - r["stored"] <= 1 for r in stats))
+                if stats[0]["stored"] and release is None:
+                    self.assertTrue(all(r["stored"] == 1 for r in stats))
+                    release = slot
+                if stats[0]["started"] == 2:
+                    self.assertTrue(all(r["started"] == 2 for r in stats))
+                    self.assertIsNotNone(release)
+                    break
+            else:
+                self.fail("Second branch was never sent")
+            pair.decode_step()
+            pair.decode_transfers("received")
+            pair.stage_transfers("sent")
+            pair.decode_step()
+            pair.ring_step(LAG + 2)
+            self.assertEqual(pair.holds(), ([False, False], False))
+            store = pair.decode.extension.landing.store
+            self.assertTrue(all(store.holds((None, None), x) for x in sessions))
+            for stage in pair.stages:
+                counts = stage.extension.workers.push.stats
+                self.assertEqual(counts["stored"], 2)
+                self.assertEqual(counts["refilled"], int(preview))
+            return slot - release
+
+        self.assertEqual(slots_until_next_push(False), LAG + 1)
+        self.assertEqual(slots_until_next_push(True), 0)
+
     def test_a_cold_branch_is_pushed_stage_by_stage_and_recalled(self):
         pair = _Pair(self)
         self._serve_and_push(pair)
@@ -1887,6 +1940,66 @@ class TestStagePushesAheadOfEviction(_StagePushOpsFixture, CustomTestCase):
         self.ops._max_pinned_tokens = 8
         self.ops.finish(1, True)
         self.assertEqual(self._leaves(self.ops.pick(4)), [b])
+
+    def test_preview_does_not_pin_copy_or_spend_a_branch(self):
+        self.ops._byte_check = MagicMock()
+        _, first = self.ops.pick(1)[0]
+        self.assertTrue(self.ops.begin(first, 1))
+        self.assertEqual(self.ops.pick(4), [])
+        free = self.host.available_size()
+        with (
+            patch.object(self.ops, "_drop_prefix_pins") as drop,
+            patch.object(self.ops, "_copy_chip_prefix") as copy,
+            patch.object(self.ops, "_stage_to_host") as stage,
+        ):
+            key, candidate = self.ops.preview()
+            self.assertEqual(self.ops.preview()[0], key)
+            self.assertIs(candidate.leaf, root_node(self.cache, self.b[0]))
+            self.assertFalse(self.ops.has_room(candidate))
+            self.assertTrue(self.ops.still_pushable(candidate))
+            self.assertEqual(self.host.available_size(), free)
+            self.assertNotIn(candidate.leaf, self.ops._pushed_len)
+            drop.assert_not_called()
+            copy.assert_not_called()
+            stage.assert_not_called()
+        self.ops.finish(1, True)
+        self.assertTrue(self.ops.has_room(candidate))
+        self.assertEqual(self.ops.pick(1)[0][0], key)
+        self.assertTrue(self.ops.begin(candidate, 2))
+        self.ops.finish(2, True)
+        self.assertIsNone(self.ops.preview())
+
+    def test_preview_leaves_partial_or_unroutable_paths_alone(self):
+        node = root_node(self.cache, self.a[0])
+        self.ops._routes[node] = (2, {0: "tcp://d0"})
+        self.assertIs(self.ops.preview()[1].leaf, root_node(self.cache, self.b[0]))
+        with (
+            patch.object(self.ops, "_held_whole", return_value=None),
+            patch.object(self.ops, "_copy_chip_prefix") as copy,
+            patch.object(self.ops, "_deepest_resume_point") as resume,
+        ):
+            self.assertIsNone(self.ops.preview())
+            copy.assert_not_called()
+            resume.assert_not_called()
+        self.ops._push_forks = True
+        self.assertIsNone(self.ops.preview())
+
+    def test_old_preview_is_stale_after_takeback_use_or_eviction(self):
+        _, candidate = self.ops.preview()
+        with patch.object(self.ops, "_in_use", return_value=True):
+            self.assertFalse(self.ops.still_pushable(candidate))
+        self.ops._covered.add(candidate.leaf)
+        self.assertFalse(self.ops.still_pushable(candidate))
+        self.ops._covered.clear()
+        self.ops._taken_back[candidate.leaf] = 1
+        self.assertFalse(self.ops.still_pushable(candidate))
+        _, current = self.ops.preview()
+        self.assertTrue(self.ops.still_pushable(current))
+        self.cache.evict_host(16, FULL)
+        self.assertFalse(self.ops.still_pushable(current))
+        routes = len(self.ops._routes)
+        self.assertIsNone(self.ops.preview())
+        self.assertEqual(len(self.ops._routes), routes)
 
     def test_with_the_page_check_on_one_push_runs_at_a_time(self):
         """The check digests every pushed page at the begin, on every stage
