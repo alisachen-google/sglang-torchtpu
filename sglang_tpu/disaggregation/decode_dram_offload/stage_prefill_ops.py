@@ -1006,6 +1006,10 @@ class StagePushOps:
             lock(part)
         return locks
 
+    def push_pages(self, candidate: _Candidate) -> int:
+        """Full branch length, charged as in has_room even for shared ancestors."""
+        return candidate.num_tokens // self._ctx.page_size
+
     @property
     def serializes_pushes(self) -> bool:
         """Page verification permits just one concurrent push."""

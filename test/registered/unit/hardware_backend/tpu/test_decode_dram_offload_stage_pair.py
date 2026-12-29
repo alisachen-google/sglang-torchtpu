@@ -940,6 +940,7 @@ class TestHybridWindowTravelsStageByStage(CustomTestCase):
         pair.ring_step(2 * LAG + 4)
         pair.decode_step()
         for stage in pair.stages:
+            self.assertEqual(stage.extension.workers.push.write_pages(), 4)
             self.assertEqual(stage.extension.push.stats["staged"], 1)
             self.assertEqual(stage.host.used, len(session))
             # Copied, and still on the device.
@@ -957,6 +958,7 @@ class TestHybridWindowTravelsStageByStage(CustomTestCase):
         self.assertEqual((landing.store.used_pages, landing.store.used_windows), (4, 1))
         for stage in pair.stages:
             self.assertEqual(stage.extension.workers.push.stats["stored"], 1)
+            self.assertEqual(stage.extension.workers.push.write_pages(), 0)
         self.assertEqual(pair.holds(), ([False, False], False))
 
     def test_a_hybrid_branch_is_pushed_and_recalled_with_its_window(self):
