@@ -438,6 +438,80 @@ class TestEviction(unittest.TestCase):
         self.assertEqual(store.reserve("s", _tokens(1)).new_pages, [0])
 
 
+class TestRefreshLongOffers(unittest.TestCase):
+    def test_at_threshold_the_full_branch_can_be_reused(self):
+        for threshold, kept in ((0, False), (2, True), (3, False)):
+            with self.subTest(threshold=threshold):
+                store = StageLayoutStore(
+                    page_size=PAGE, pages=4, refresh_min_pages=threshold
+                )
+                _land(store, "s", _tokens(1, 2))
+                _land(store, "s", _tokens(3, 4))
+                offer = store.match("s", _tokens(1, 2, 9))
+                self.assertEqual(offer.num_pages, 2)
+                self.assertEqual(store.stats["refreshed_offers"], int(kept))
+                self.assertEqual(store.stats["handed_back"], int(not kept))
+                self.assertFalse(store.has_pins())
+                _land(store, "s", _tokens(5, 6))
+                self.assertEqual(
+                    store.explain("s", _tokens(1, 2))["stored_pages"],
+                    2 if kept else 0,
+                )
+                self.assertEqual(
+                    store.explain("s", _tokens(3, 4))["stored_pages"],
+                    0 if kept else 2,
+                )
+                longer = _land(store, "s", _tokens(1, 2, 9))
+                self.assertEqual(longer.first_new_page, 2 if kept else 0)
+                _check(self, store)
+
+    def test_threshold_counts_resumable_pages(self):
+        store = StageLayoutStore(
+            page_size=PAGE, pages=6, window_pages=2, windows=3, refresh_min_pages=3
+        )
+        _land(store, "s", _tokens(1, 2), with_window=True)
+        _land(store, "s", _tokens(1, 2, 3, 4))
+        # The last two pages have no new sliding window.
+        self.assertEqual(store.match("s", _tokens(1, 2, 3, 4)).num_pages, 2)
+        self.assertEqual(store.stats["refreshed_offers"], 0)
+        self.assertEqual(store.stats["handed_back"], 1)
+        _check(self, store)
+
+    def test_no_window_or_partial_branch_does_not_refresh_a_leaf(self):
+        store = StageLayoutStore(
+            page_size=PAGE, pages=6, window_pages=2, windows=3, refresh_min_pages=1
+        )
+        _land(store, "s", _tokens(1, 2))
+        self.assertIsNone(store.match("s", _tokens(1, 2)))
+        _land(store, "s", _tokens(3, 4), with_window=True)
+        _land(store, "s", _tokens(3, 4, 5), with_window=True)
+        self.assertEqual(store.match("s", _tokens(3, 4, 6)).num_pages, 2)
+        self.assertEqual(store.stats["refreshed_offers"], 0)
+        self.assertEqual(store.stats["handed_back"], 1)
+        _check(self, store)
+
+    def test_refresh_does_not_override_pins_or_change_page_ids(self):
+        store = StageLayoutStore(
+            page_size=PAGE, pages=4, window_pages=2, windows=2, refresh_min_pages=2
+        )
+        first = _land(store, "s", _tokens(1, 2), with_window=True)
+        match = store.match("s", _tokens(1, 2, 3))
+        store.pin(match)
+        for x in (4, 6, 8):
+            _land(store, "s", _tokens(x, x + 1), with_window=True)
+        self.assertEqual(store.stats["refreshed_offers"], 1)
+        self.assertEqual(store.match("s", _tokens(1, 2)), match)
+        self.assertEqual(match.window, first.window)
+        self.assertTrue(store.has_pins())
+        store.unpin(match)
+        self.assertFalse(store.has_pins())
+        _check(self, store)
+
+    def test_rejects_negative_page_count(self):
+        with self.assertRaisesRegex(ValueError, "refresh_min_pages"):
+            StageLayoutStore(page_size=PAGE, pages=1, refresh_min_pages=-1)
+
+
 class TestTheStoreExtendsThePrefill(unittest.TestCase):
     """The store holds what the prefill dropped, not a copy of what it has."""
 

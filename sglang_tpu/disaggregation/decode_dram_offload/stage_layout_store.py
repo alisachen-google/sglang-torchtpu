@@ -238,6 +238,7 @@ class StageLayoutStore:
         window_pages: int = 0,
         windows: int = 0,
         resume_stride_pages: int = 0,
+        refresh_min_pages: int = 0,
     ) -> None:
         if page_size < 1 or pages < 0 or window_pages < 0 or windows < 0:
             raise ValueError("sizes of a stage-layout store are not negative")
@@ -252,6 +253,9 @@ class StageLayoutStore:
         # every window. The prefill keeps its own windows by the same rule
         # (SGLANG_HICACHE_SWA_RESUME_STRIDE).
         self.resume_stride_pages = resume_stride_pages
+        if refresh_min_pages < 0:
+            raise ValueError("refresh_min_pages must be nonnegative")
+        self.refresh_min_pages = refresh_min_pages
         self._pages = _Ids(pages)
         self._windows = _Ids(windows * window_pages)
         # Windows that hold each window id in use: more than one where
@@ -285,6 +289,8 @@ class StageLayoutStore:
                 # Offers: the prefill took the branch back, so the copy here
                 # goes first when room is needed.
                 "handed_back",
+                # Whole-branch offers aged as a fresh access instead.
+                "refreshed_offers",
                 "no_room",
                 "busy",
                 "aborted",
@@ -614,7 +620,14 @@ class StageLayoutStore:
         if path and path[-1] in self._spares and self._superseded(path[-1]):
             self.stats["resumed_at_spare"] += 1
         if whole is not None:
-            self._hand_back(whole)
+            # A long prefix may leave the prefill before another push can
+            # finish. Count only pages a recall could actually resume from.
+            # Refresh the existing leaf without pinning or allocating pages.
+            if self.refresh_min_pages and len(path) >= self.refresh_min_pages:
+                self._touch(whole)
+                self.stats["refreshed_offers"] += 1
+            else:
+                self._hand_back(whole)
         elif path:
             # It parts from a longer branch, whose rest stays the only copy.
             self._touch(path[-1])

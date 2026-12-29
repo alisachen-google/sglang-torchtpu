@@ -315,12 +315,14 @@ class DecodeStageBranchReceiver:
         clock: Callable[[], float] = time.monotonic,
         tracer: Any = None,
         resume_stride_tokens: int = 0,
+        refresh_min_pages: int = 0,
     ) -> None:
         self._channel = channel
         self._lockstep = lockstep
         # Tokens in which the prefill keeps one window to resume from; the
         # store keeps its windows by the same rule. 0: every window.
         self._resume_stride_pages = resume_stride_tokens // page_size
+        self._refresh_min_pages = refresh_min_pages
         # This rank's offload_trace.Tracer, or None; with one, the session a
         # stored branch's last page belongs to, by that page's id.
         self.tracer = tracer
@@ -597,6 +599,7 @@ class DecodeStageBranchReceiver:
             window_pages=window_pages,
             windows=sizes[1],
             resume_stride_pages=self._resume_stride_pages,
+            refresh_min_pages=self._refresh_min_pages,
         )
         if self.tracer is not None:
             self.store.on_evict = self._note_evicted_page
