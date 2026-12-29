@@ -17,6 +17,56 @@ import torch.distributed as dist
 # Arbitrary: pushes a rank offers per agreement round.
 _AGREE_SLOTS = 8
 
+# A typical push has a short sender ID, a sequence and two int64 values.
+# This is a transport budget, not a limit on the accepted keys.
+_FRAME_BYTES = 128 * _AGREE_SLOTS
+_USE_OBJECT = 0xFFFF
+
+
+def _manifest_frame(keys: list) -> torch.Tensor:
+    """Pack flat keys losslessly. Mark anything else for group-wide fallback."""
+    frame = bytearray(_FRAME_BYTES)
+    length = _USE_OBJECT
+    if not keys:
+        length = 0
+    elif all(
+        type(key) is tuple and all(type(x) in (str, int, bytes) for x in key)
+        for key in keys
+    ):
+        try:
+            payload = msgspec.msgpack.encode(keys)
+        except (OverflowError, ValueError, TypeError, msgspec.EncodeError):
+            pass
+        else:
+            if len(payload) <= _FRAME_BYTES - 2:
+                length = len(payload)
+                frame[2 : 2 + length] = payload
+    frame[:2] = length.to_bytes(2, "little")
+    return torch.frombuffer(frame, dtype=torch.uint8)
+
+
+def _common_manifests(group: Any, keys: list) -> Optional[list]:
+    """Agree in one CPU collective. None asks every rank to gather objects."""
+    world = dist.get_world_size(group)
+    frames = torch.empty(world * _FRAME_BYTES, dtype=torch.uint8, device="cpu")
+    dist.all_gather_into_tensor(frames, _manifest_frame(keys), group=group)
+    data = frames.numpy().tobytes()
+    offsets = range(0, len(data), _FRAME_BYTES)
+    lengths = [int.from_bytes(data[i : i + 2], "little") for i in offsets]
+    # Even a locally empty rank must participate. Only the shared headers
+    # determine whether we can finish or need a second collective.
+    if 0 in lengths:
+        return []
+    if _USE_OBJECT in lengths:
+        return None
+    common = set(keys)
+    for i, length in zip(offsets, lengths):
+        common.intersection_update(
+            msgspec.msgpack.decode(data[i + 2 : i + 2 + length], type=tuple[tuple, ...])
+        )
+    return sorted(common)
+
+
 
 class RankLockstep:
     """All-reduces over the CPU group whose ranks must make the same tree
@@ -125,6 +175,9 @@ class RankLockstep:
         common = sorted(keys)[:_AGREE_SLOTS]
         if self._group is None:
             return common
+        result = _common_manifests(self._group, common)
+        if result is not None:
+            return result
         gathered = [None] * dist.get_world_size(self._group)
         dist.all_gather_object(gathered, common, group=self._group)
         return sorted(set(common).intersection(*(set(row) for row in gathered)))
