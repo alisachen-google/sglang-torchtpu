@@ -1752,6 +1752,119 @@ class _StagePushOpsFixture:
         return self.ops.pick()[0]
 
 
+class TestSimultaneousWriteAndRecall(_StagePushOpsFixture, CustomTestCase):
+    """A recall needs eight tokens from a full sixteen-token host pool."""
+
+    HOST_CAPACITY = 16
+
+    def setUp(self):
+        from sglang_tpu.disaggregation.decode_dram_offload import stage_prefill_ops
+
+        super().setUp()
+        self.assertEqual(self.host.available_size(), 0)
+        # The warmer branch is backed by the decoder. The colder one
+        # is up for approval in the same slot as the incoming read.
+        self.ops._covered.add(root_node(self.cache, self.b[0]))
+        req = pushed_req(room=3, tokens=list(range(300, 312)))
+        self.read = stage_prefill_ops.StageRecallOps(
+            self.ops._ctx, stage=0, queued=lambda: [req]
+        )
+        self.read._offered[3] = (list(range(8)), [])
+        self.read._ctx.channel.ask_stage_prefix_pull.return_value = True
+        self.workers = dram_offload_workers.StagePrefillWorkers(
+            dram_offload_workers.StagePushCore(self.ops),
+            dram_offload_workers.StageRecallCore(
+                self.read, max_inflight_pages=self.read.max_inflight_pages()
+            ),
+        )
+
+    def _collide(self, *, approve=True):
+        w = self.workers
+        first = w.cast([3])
+        self.assertIn("recall?3:8", first.all_of)
+        verdict = dram_offload_workers.Verdict
+        w.apply(verdict(frozenset({"recall?3:8"})))
+        both = w.cast([3])
+        (proposal,) = [v for v in both.all_of if v.startswith("push?")]
+        self.assertIn("recall=3", both.all_of)
+        self.assertIn("recall+3", both.any_of)
+        votes = set(both.all_of)
+        if not approve:
+            votes.remove(proposal)
+        w.apply(verdict(frozenset(votes), frozenset(both.any_of)))
+        self.read._ctx.channel.ask_stage_prefix_pull.assert_called_once()
+        self.assertEqual(self.read.stats["no_memory"], 0)
+
+    def test_protect_approved_write_when_a_landing_needs_its_pages(self):
+        self._collide()
+        self.assertEqual(self.workers.push.stats["stale"], 0)
+        self.assertEqual(self.workers.push.stats["started"], 1)
+        self.assertEqual(self.ops.stats["landing_guards"], 1)
+        self.assertEqual(host_hit(self.cache, self.a), len(self.a))
+        self.assertEqual(host_hit(self.cache, self.b), 0)
+        self.read.abandon(3)
+        self.ops.finish(1, True)
+        self.cache.evict_host(len(self.a), FULL)
+        self.assertEqual(self.host.available_size(), self.HOST_CAPACITY)
+
+    def test_no_backed_alternative_keeps_normal_eviction(self):
+        self.ops._covered.clear()
+        self._collide()
+        self.assertEqual(self.ops.stats["landing_fallbacks"], 1)
+        self.assertEqual(self.workers.push.stats["stale"], 1)
+        self.assertEqual(host_hit(self.cache, self.a), 0)
+        self.assertEqual(host_hit(self.cache, self.b), len(self.b))
+        self.read.abandon(3)
+
+    def test_never_take_a_locked_alternative(self):
+        leaf = root_node(self.cache, self.b[0])
+        receipt = self.cache.inc_host_lock_ref(leaf.id).to_dec_params()
+        try:
+            self._collide()
+            self.assertEqual(self.ops.stats["landing_guards"], 0)
+            self.assertEqual(host_hit(self.cache, self.a), 0)
+            self.assertEqual(host_hit(self.cache, self.b), len(self.b))
+            self.read.abandon(3)
+        finally:
+            self.cache.dec_host_lock_ref(leaf.id, receipt)
+
+    def test_equal_age_preserves_the_cache_policy(self):
+        _, candidate = self._coldest()
+        other = root_node(self.cache, self.b[0])
+        other.last_access_time = candidate.leaf.last_access_time
+        self.ops.make_room_for_recall([candidate], len(self.b))
+        self.assertEqual(self.ops.stats["landing_guards"], 0)
+        self.assertEqual(self.ops.stats["landing_fallbacks"], 1)
+        self.assertEqual(host_hit(self.cache, self.a), len(self.a))
+        self.assertEqual(host_hit(self.cache, self.b), len(self.b))
+
+    def test_short_alternative_does_not_displace_two_leaves(self):
+        _, candidate = self._coldest()
+        self.ops.make_room_for_recall([candidate], len(self.b) + 1)
+        self.assertEqual(self.ops.stats["landing_fallbacks"], 1)
+        self.assertEqual(host_hit(self.cache, self.a), len(self.a))
+        self.assertEqual(host_hit(self.cache, self.b), len(self.b))
+
+    def test_temporary_lock_is_released_on_eviction_error(self):
+        _, candidate = self._coldest()
+        with patch.object(
+            self.cache, "evict_host", side_effect=RuntimeError("injected")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "injected"):
+                self.ops.make_room_for_recall([candidate], len(self.b))
+        self.cache.evict_host(self.HOST_CAPACITY, FULL)
+        self.assertEqual(self.host.available_size(), self.HOST_CAPACITY)
+
+    def test_disagreement_leaves_the_oldest_branch_evictable(self):
+        self._collide(approve=False)
+        self.assertEqual(self.workers.push.stats["started"], 0)
+        self.assertEqual(host_hit(self.cache, self.a), 0)
+        self.assertEqual(host_hit(self.cache, self.b), len(self.b))
+        self.read.abandon(3)
+        self.cache.evict_host(len(self.b), FULL)
+        self.assertEqual(self.host.available_size(), self.HOST_CAPACITY)
+
+
 class TestStagePushOps(_StagePushOpsFixture, CustomTestCase):
     """What one stage does to its tree for a push, on a real tree."""
 
