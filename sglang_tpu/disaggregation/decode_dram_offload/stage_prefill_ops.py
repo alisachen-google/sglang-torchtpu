@@ -244,6 +244,8 @@ class _Candidate(msgspec.Struct):
     window_ends: Tuple[int, ...] = ()
     # The branch is on the device: its push first copies it to host RAM.
     staged: bool = False
+    # A release-time proposal can outlive a take-back or decline.
+    preview_key: str = ""
 
 
 class _PushState(msgspec.Struct):
@@ -344,6 +346,7 @@ class StagePushOps:
                 "evicted_unstored_tokens",
                 # Longest time the scheduler thread spent on one push, in ms.
                 "pick_max_ms",
+                "preview_max_ms",
                 "begin_max_ms",
             ),
             0,
@@ -783,6 +786,79 @@ class StagePushOps:
         held = "evicted_stored_tokens" if self._decode_holds(node) else None
         self.stats[held or "evicted_unstored_tokens"] += len(node.key)
 
+    def _cold_leaves(self, busy: set, *, preview: bool = False) -> list[Any]:
+        cache = self._ctx.cache
+        # (leaf, whether the decode holds it or is being sent it) of all that
+        # host eviction can take.
+        cold = []
+        for node, (ranks, endpoints) in list(self._routes.items()):
+            pushable = is_live_host_backed_leaf(cache, node)
+            if pushable is None and not preview:
+                self._routes.pop(node, None)
+            if not pushable or len(endpoints) < ranks:
+                continue
+            if node in busy:
+                cold.append((node, True))
+                continue
+            if self._in_use(node):
+                # Its request is still being prefilled or sent. Pushed at this
+                # length the branch would be of no use: a hybrid model resumes
+                # only at the window that ends at its final length, and the
+                # early lengths took the pushes and the decode's windows (seen:
+                # recalls of 512 to 1,024 tokens). The tree keeps what a
+                # request uses, so nothing is lost by waiting.
+                if not preview:
+                    self.stats["skipped_in_use"] += 1
+                continue
+            # A leaf the decode holds is not pushed: it would read no page
+            # of it, and the push would only keep the path host-locked until
+            # the unread registration's native deadline (seen: 120 s for each
+            # of 9 such pushes).
+            cold.append((node, node in self._covered))
+        # Coldest first, the order in which eviction takes them.
+        cold.sort(key=lambda entry: entry[0].last_access_time)
+        return self._about_to_leave(cold)[:_PICK_FROM_COLDEST]
+
+    def preview(self) -> tuple[str, _Candidate] | None:
+        started = time.monotonic()
+        result = self._preview()
+        self._timed("preview_max_ms", started)
+        return result
+
+    def _preview(self) -> tuple[str, _Candidate] | None:
+        """One ready host leaf for the verdict retiring a push. Stages can
+        see different completion times. Do not prune routes, start copies,
+        move pins or stage device pages here. Leave partial paths and forks
+        to the ordinary picker. Admission rechecks room and the whole path
+        after the collective release."""
+        if (
+            self._namespace is None
+            or self._push_forks
+            or not (self._push_while_idle or self._serving())
+            or not self._under_host_pressure()
+        ):
+            return None
+        busy = {push.leaf for push in self._pushes.values()}
+        best = None
+        for node in self._cold_leaves(busy, preview=True):
+            if (
+                best is not None
+                and node.last_access_time != best[1].leaf.last_access_time
+            ):
+                break
+            tokens = self._held_whole(node)
+            if tokens is None or self._pushed_len.get(node) == tokens:
+                continue
+            key, sid = self._key_of(node, tokens)
+            ends = tuple(end for end, _ in self._windows_inside(node))
+            key = _with_windows(key, ends)
+            if best is None or key < best[0]:
+                best = (
+                    key,
+                    _Candidate(node, tokens, sid, window_ends=ends, preview_key=key),
+                )
+        return best
+
     def pick(self, limit: int = 1) -> List[Tuple[str, _Candidate]]:
         started = time.monotonic()
         picked = self._pick(limit)
@@ -811,40 +887,11 @@ class StagePushOps:
                 self._gate("no_host_pressure")
             return []
         busy = {push.leaf for push in self._pushes.values()}
-        cache = self._ctx.cache
-        # (leaf, whether the decode holds it or is being sent it) of all that
-        # host eviction can take.
-        cold = []
-        for node, (ranks, endpoints) in list(self._routes.items()):
-            pushable = is_live_host_backed_leaf(cache, node)
-            if pushable is None:
-                self._routes.pop(node, None)
-            if not pushable or len(endpoints) < ranks:
-                continue
-            if node in busy:
-                cold.append((node, True))
-                continue
-            if self._in_use(node):
-                # Its request is still being prefilled or sent. Pushed at this
-                # length the branch would be of no use: a hybrid model resumes
-                # only at the window that ends at its final length, and the
-                # early lengths took the pushes and the decode's windows (seen:
-                # recalls of 512 to 1,024 tokens). The tree keeps what a
-                # request uses, so nothing is lost by waiting.
-                self.stats["skipped_in_use"] += 1
-                continue
-            # A leaf the decode holds is not pushed: it would read no page
-            # of it, and the push would only keep the path host-locked until
-            # the unread registration's native deadline (seen: 120 s for each
-            # of 9 such pushes).
-            cold.append((node, node in self._covered))
-        # Coldest first, the order in which eviction takes them.
-        cold.sort(key=lambda entry: entry[0].last_access_time)
         picked: List[Tuple[str, _Candidate]] = []
         short_of_room = 0
         start = 0
         # Every slot walks this list: only the coldest few are looked at.
-        leaves = self._about_to_leave(cold)[:_PICK_FROM_COLDEST]
+        leaves = self._cold_leaves(busy)
         self._drop_prefix_pins(keep=leaves)
         while start < len(leaves) and len(picked) < limit:
             # Leaves of one access time are ordered by content, which is the
@@ -1085,6 +1132,12 @@ class StagePushOps:
             return "length_changed"
         if candidate.window_ends != tuple(e for e, _ in self._windows_inside(node)):
             return "windows_changed"
+        if candidate.preview_key:
+            if self._in_use(node) or node in self._covered:
+                return "in_use_or_covered"
+            key, _ = self._key_of(node, tokens)
+            if _with_windows(key, candidate.window_ends) != candidate.preview_key:
+                return "generation_changed"
         # Its push began at an earlier verdict for the same key.
         if self._pushed_len.get(node) == candidate.num_tokens:
             return "already_pushed"
