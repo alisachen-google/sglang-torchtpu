@@ -26,7 +26,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable
+from typing import Any, Callable, Dict, Iterable, Optional
 
 from sglang_tpu.disaggregation.decode_dram_offload.stage_agreement import (
     Verdict,
@@ -108,8 +108,10 @@ class StagePushCore:
         that picked the same branch at the same length; none when it would
         not push (not serving, no host pressure, nothing pushable, no room
         beside the pushes in flight).
-    has_room(leaf) -> bool: whether its push can begin beside the pushes in
+    has_room(leaf, beside=()) -> bool: whether its push can begin beside the pushes in
         flight; from the tree and those pushes alone.
+    make_room_for_recall(candidates, tokens) -> None: try to reclaim host
+        space without evicting a branch approved by this same verdict.
     still_pushable(leaf) -> bool: from the tree alone; False also for a leaf
         whose push at this length began already, which is what keeps a
         verdict that comes back after a gap from beginning it twice.
@@ -153,6 +155,28 @@ class StagePushCore:
                 votes.all_of.add(f"push!{seq}")
                 if not outcome:
                     votes.any_of.add(f"push-{seq}")
+
+    def make_room_for_recall(self, verdict: Verdict, tokens: int) -> None:
+        """Consider only unanimous proposals with capacity in this slot.
+
+        The write still needs its usual liveness and budget checks after
+        recall settlement. Never issue a transfer or spend a key here.
+        """
+        remaining = MAX_INFLIGHT - len(self._pushes)
+        if not remaining:
+            return
+        pending = []
+        for key in sorted(verdict.all_of):
+            if not key.startswith("push?") or self._begun.acted_on(key):
+                continue
+            candidate = self._proposed.get(key[5:])
+            if candidate is None or not self._ops.has_room(candidate, pending):
+                continue
+            pending.append(candidate)
+            if len(pending) == remaining:
+                break
+        if pending:
+            self._ops.make_room_for_recall(pending, tokens)
 
     def settle(self, verdict: Verdict) -> None:
         for seq in sorted(self._pushes):
@@ -223,8 +247,9 @@ class StageRecallCore:
         if none arrived (yet).
     lacks(room, pages) -> bool: whether this stage's tree does not hold the
         offered prefix; from the tree alone.
-    start(room, pages) -> bool: reserve host pages and ask the hosting decode
-        rank for this stage's share; False if it could not.
+    start(room, pages, *, make_room) -> bool: reserve host pages and ask
+        the hosting decode rank for its share. A FULL shortage may use
+        make_room(tokens) to protect an approved write during eviction.
     outcome(room) -> Optional[bool]: None until this stage's read settled or
         was refused; then whether the pages arrived. Drives the read.
     too_slow(room, pages, started) -> bool: whether the request had better
@@ -300,7 +325,9 @@ class StageRecallCore:
                 if not outcome:
                     votes.any_of.add(f"recall-{room}")
 
-    def settle(self, verdict: Verdict) -> None:
+    def settle(
+        self, verdict: Verdict, *, make_room: Optional[Callable[[int], None]] = None
+    ) -> None:
         for room in sorted(self._recalls):
             recall = self._recalls[room]
             timed = f"recall@{room}" in verdict.all_of
@@ -308,7 +335,11 @@ class StageRecallCore:
             if recall.phase == "eval":
                 if timed and f"recall={room}" in verdict.all_of:
                     self._decide_pull(
-                        room, recall, f"recall+{room}" in verdict.any_of, slow
+                        room,
+                        recall,
+                        f"recall+{room}" in verdict.any_of,
+                        slow,
+                        make_room,
                     )
             elif recall.phase == "pull" and f"recall!{room}" in verdict.all_of:
                 del self._recalls[room]
@@ -349,7 +380,12 @@ class StageRecallCore:
             )
 
     def _decide_pull(
-        self, room: int, recall: _Recall, lacking: bool, slow: bool
+        self,
+        room: int,
+        recall: _Recall,
+        lacking: bool,
+        slow: bool,
+        make_room: Optional[Callable[[int], None]],
     ) -> None:
         if not lacking:
             decision = "held"
@@ -382,7 +418,9 @@ class StageRecallCore:
             return
         if decision == "pull":
             recall.phase = "pull"
-            recall.failed_here = not self._ops.start(room, recall.pages)
+            recall.failed_here = not self._ops.start(
+                room, recall.pages, make_room=make_room
+            )
             return
         self.stats[decision] += 1
         del self._recalls[room]
@@ -406,7 +444,11 @@ class StagePrefillWorkers:
         return votes
 
     def apply(self, verdict: Verdict) -> None:
-        self.recall.settle(verdict)
+        # Only a full host pool needs to inspect the write proposals.
+        self.recall.settle(
+            verdict,
+            make_room=lambda tokens: self.push.make_room_for_recall(verdict, tokens),
+        )
         self.push.settle(verdict)
 
     def busy(self) -> bool:

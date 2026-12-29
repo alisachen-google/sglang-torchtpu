@@ -89,8 +89,11 @@ class _Ops:
         picked = self.pick_result or []
         return ([picked] if isinstance(picked, tuple) else list(picked))[:limit]
 
-    def has_room(self, leaf):
+    def has_room(self, leaf, beside=()):
         return leaf not in self.ring.no_room
+
+    def make_room_for_recall(self, pending, tokens):
+        self._did("protect", tuple(pending), tokens)
 
     def still_pushable(self, leaf):
         return leaf not in self.ring.evicted
@@ -125,7 +128,9 @@ class _Ops:
         self._did("lacks", room, pages)
         return room in self.lacking
 
-    def start(self, room, pages):
+    def start(self, room, pages, *, make_room=None):
+        if make_room is not None and getattr(self.ring, "host_short", 0):
+            make_room(self.ring.host_short)
         self._did("start", room, pages)
         return self.start_ok
 
@@ -414,6 +419,27 @@ class TestPush(unittest.TestCase):
         for stage in ring.stages:
             stage.push.reset()
         self.assertEqual(self._push_once(ring), 2)
+
+
+class TestSameSlotProtection(unittest.TestCase):
+    def test_delayed_agreement_guards_only_the_unanimous_candidate(self):
+        ring = _Ring(stages=8, lag=7)
+        ring.host_short = 4
+        for ops in ring.ops:
+            ops.offers[1000] = 8
+            ops.lacking.add(1000)
+        while not ring.stages[0].recall.stats["offers"] and ring.slot < 16:
+            ring.step()
+        self.assertEqual(ring.stages[0].recall.stats["offers"], 1)
+        for ops in ring.ops:
+            ops.pick_result = [("k1", "leaf1"), ("k2", "leaf2")]
+        ring.ops[-1].pick_result.pop()
+        ring.step(18)
+        events = ring.same_on_every_stage(self, "protect", "start", "begin")
+        self.assertEqual(
+            [event[1:] for event in events],
+            [("protect", ("leaf1",), 4), ("start", 1000, 8), ("begin", "leaf1", 1)],
+        )
 
 
 class TestRecall(unittest.TestCase):

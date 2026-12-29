@@ -342,6 +342,8 @@ class StagePushOps:
                 # ones it took with no copy left anywhere.
                 "evicted_stored_tokens",
                 "evicted_unstored_tokens",
+                "landing_guards",
+                "landing_fallbacks",
                 # Longest time the scheduler thread spent on one push, in ms.
                 "pick_max_ms",
                 "begin_max_ms",
@@ -1045,6 +1047,64 @@ class StagePushOps:
             node in landing for node in path_nodes(self._ctx.cache, candidate.leaf)
         )
 
+    def make_room_for_recall(self, pending: Sequence[_Candidate], tokens: int) -> None:
+        """Protect eligible leaves only during one FULL host eviction.
+
+        A read and a write can be approved in the same slot. The read
+        allocates first and can evict the very leaf the write would send.
+        Skip that leaf only when the next victim alone can satisfy the
+        shortage and the decoder already has its branch.
+        """
+        cache = self._ctx.cache
+        core = cache.tree_core
+        leaves = getattr(core, "evictable_host_leaves", None)
+        if not leaves:
+            return
+        protect = [
+            c.leaf
+            for c in pending
+            if not c.staged
+            and c.leaf in leaves
+            and c.leaf not in self._covered
+            and not self._why_not_pushable(c)
+        ]
+        if not protect:
+            return
+        # Match the FULL heap's ordering, including the session policy.
+        # Count only the next tip. Its ancestors could still be shared.
+        full = core.components_by_type[ComponentType.FULL]
+        priority = (
+            full.session_ref_eviction_strategy or core.eviction_strategy.get_priority
+        )
+
+        def order(node):
+            return priority(node), node.last_access_time
+
+        # A tied heap entry can be popped in a different order on each
+        # rank. Leave the normal policy alone when the next tip is unclear.
+        other = leaves.difference(protect)
+        alternative = min(other, key=order, default=None)
+        if (
+            alternative is None
+            or alternative not in self._covered
+            or len(alternative.key) < tokens
+            or order(alternative) <= min(map(order, protect))
+            or any(
+                n is not alternative and order(n) == order(alternative) for n in other
+            )
+        ):
+            self.stats["landing_fallbacks"] += 1
+            return
+        receipts = []
+        try:
+            for leaf in protect:
+                receipt = cache.inc_host_lock_ref(leaf.id).to_dec_params()
+                receipts.append((leaf.id, receipt))
+            self.stats["landing_guards"] += 1
+            cache.evict_host(tokens, ComponentType.FULL)
+        finally:
+            unlock_host_path(cache, receipts)
+
     def still_pushable(self, candidate: _Candidate) -> bool:
         why = self._why_not_pushable(candidate)
         if why and self._tracer is not None:
@@ -1542,7 +1602,13 @@ class StageRecallOps:
         if self._tracer is not None:
             self._tracer.emit("recall_failed_here", room=room, reason=reason)
 
-    def start(self, room: int, pages: int) -> bool:
+    def start(
+        self,
+        room: int,
+        pages: int,
+        *,
+        make_room: Optional[Callable[[int], None]] = None,
+    ) -> bool:
         ctx = self._ctx
         req = self._req(room)
         offered = self._offered.pop(room, None)
@@ -1559,6 +1625,11 @@ class StageRecallOps:
             if not tokens:
                 continue
             short = max(0, tokens - pool.available_size())
+            if short and component == ComponentType.FULL and make_room is not None:
+                make_room(short)
+                # No guard, or incomplete reclaim. Unprotected allocation
+                # keeps priority and can take the proposed leaf if needed.
+                short = max(0, tokens - pool.available_size())
             if short:
                 ctx.cache.evict_host(short, component)
             indices = pool.alloc(tokens)
