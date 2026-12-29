@@ -17,6 +17,7 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 import unittest
 from array import array
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from sglang.srt.managers.cache_controller import BatchDoneCounter, HiCacheAck
@@ -325,6 +326,83 @@ class TestLoadAhead(CustomTestCase):
         self.assertEqual(stage.load_ahead.num_quota_skips, 1)
         self.assertEqual(stage.load_ahead.num_pins, 0)
         self.assertEqual(_evicted(stage.cache, stage.leaves), before)
+
+    def test_quota_skip_can_load_once_when_a_pinned_leaf_is_released(self):
+        stage = _Stage(device_leaves=4)
+        locks = [stage.cache.inc_lock_ref(n).to_dec_params() for n in stage.leaves]
+        before = _evicted(stage.cache, stage.leaves)
+        with patch.object(
+            load_ahead_module, "_host_match", wraps=load_ahead_module._host_match
+        ) as match:
+            for _ in range(3):
+                self.assertEqual(stage.step([stage.req]), 0)
+            self.assertEqual(match.call_count, 1)
+            self.assertEqual(_evicted(stage.cache, stage.leaves), before)
+            stage.cache.dec_lock_ref(stage.leaves[0], locks[0])
+            self.assertEqual(stage.step([stage.req], blocked=True), 0)
+            self.assertEqual(stage.step([stage.req], result_wait=False), 0)
+            self.assertEqual(stage.step([stage.req]), 1)
+            self.assertEqual(match.call_count, 2)
+        stage.load_ahead.land()
+        stage.poll()
+        self.assertEqual(stage.step([stage.req]), 0)
+        self.assertEqual(stage.load_ahead.num_loads, 1)
+        self.assertEqual(stage.load_ahead.num_quota_skips, 1)
+        self.assertEqual(stage.load_ahead.num_recovered, 1)
+        for node, lock in zip(stage.leaves[1:], locks[1:], strict=True):
+            stage.cache.dec_lock_ref(node, lock)
+        stage.step([])
+        stage.cache.sanity_check()
+
+    def test_deferred_load_does_not_survive_departure_or_reset(self):
+        stage = _Stage()
+        ahead = stage.load_ahead
+        ahead.reserve_tokens = 4 * SEQ
+        self.assertEqual(stage.step([stage.req]), 0)
+        self.assertIn(id(stage.req), ahead._deferred)
+        stage.step([])
+        self.assertEqual(ahead._deferred, {})
+        self.assertEqual(stage.step([stage.req]), 0)
+        stage.cache.reset()
+        self.assertEqual(stage.step([stage.req]), 0)
+        self.assertEqual(ahead._deferred, {})
+        self.assertEqual(ahead.num_loads, 0)
+
+    def test_recovery_rechecks_the_current_match_and_never_pins_stale_ids(self):
+        stage = _Stage()
+        ahead = stage.load_ahead
+        ahead.reserve_tokens = 4 * SEQ
+        self.assertEqual(stage.step([stage.req]), 0)
+        ahead.reserve_tokens = 0
+        with patch.object(load_ahead_module, "_host_match", return_value=None) as match:
+            self.assertEqual(stage.step([stage.req]), 0)
+            self.assertEqual(stage.step([stage.req]), 0)
+            self.assertEqual(match.call_count, 1)
+        self.assertEqual(ahead.num_pins, 0)
+        self.assertEqual(ahead.num_recovered, 0)
+        self.assertEqual(stage.controller.ack_load_queue, [])
+
+    def test_pending_request_does_not_block_the_next_candidate_or_loop(self):
+        stage = _Stage()
+        ahead = stage.load_ahead
+        ahead.reserve_tokens = 4 * SEQ
+        second = _req(stage.host_tokens + [8], rid="second")
+        self.assertEqual(stage.step([stage.req, second], formed=2), 0)
+        with patch.object(load_ahead_module, "_host_match", return_value=None) as match:
+            self.assertEqual(stage.step([stage.req, second], formed=2), 0)
+            match.assert_called_once_with(stage.cache, second)
+        # Its earlier estimate would now fit, but the current match is larger.
+        ahead.reserve_tokens = 0
+        huge = SimpleNamespace(host_hit_length=20 * SEQ, window_host_hit_lengths={})
+        with patch.object(load_ahead_module, "_host_match", return_value=huge) as match:
+            huge.best_match_node = stage.host_node
+            for _ in range(3):
+                self.assertEqual(stage.step([stage.req]), 0)
+            self.assertEqual(match.call_count, 1)
+        self.assertEqual(ahead._deferred, {})
+        self.assertEqual(ahead.num_pins, 0)
+        self.assertEqual(ahead.num_recovered, 0)
+        self.assertEqual(stage.controller.ack_load_queue, [])
 
     def test_shared_and_separate_swa_are_budgeted(self):
         full = SimpleNamespace(available_size=lambda: 96, held_pages=object())
