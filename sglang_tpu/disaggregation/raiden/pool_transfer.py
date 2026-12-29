@@ -562,6 +562,8 @@ class Receive(msgspec.Struct):
     twins: dict[tuple, dict] = {}
     # Ring halves (pool_ring_engine) of the same transfers, likewise.
     rings: dict[tuple, dict] = {}
+    # A local FULL prefix is part of this receive and holds the same pages.
+    restore: Any = None
 
 
 class StagingPlan(msgspec.Struct, frozen=True):
@@ -578,6 +580,7 @@ class RaidenPoolTransfer:
     pool's sliding-window layers, gets a second engine (pool_side_engine), and
     a decode's raw ring a third (pool_ring_engine)."""
 
+    local_restore: Any = None
     # The second engine's link, when a pool family has an engine of its own.
     side: pool_side_engine.SideLink | None = None
     # The ring engine's link, on a decode that keeps raw rows in a ring.
@@ -2116,7 +2119,20 @@ class RaidenPoolTransfer:
         if len(ranks) != len(infos) or len(set(endpoints)) != len(infos):
             raise ValueError("Raiden pipeline sources must be distinct workers")
         with self.lock:
+            restore = None
+            if self.local_restore is not None:
+                if room in self.receives and self.receives[room].restore is not None:
+                    raise ValueError(f"duplicate local restore for room {room}")
+                # The scheduler has fenced and recorded the complete destination
+                # here. Only the wire view omits the locally restored pages.
+                count, restore = self.local_restore.activate(
+                    room, full, side, prefix_len
+                )
+                if count:
+                    full = full[count:]
+                    prefix_len += count * mgr.kv_args.page_size
             self.receives[room] = Receive(
+                restore=restore,
                 full=list(full),
                 side=list(side),
                 aux_index=aux_index,
@@ -2739,7 +2755,8 @@ class RaidenPoolTransfer:
                 )
             request = self.receives.get(room)
             return request is not None and (
-                request.future is not None
+                (request.restore is not None and request.restore.active())
+                or request.future is not None
                 or (request.accepted and room not in self.done_recv | self.failed)
                 or time.monotonic() < request.armed_until
                 or any(
@@ -2926,12 +2943,21 @@ class RaidenPoolTransfer:
             sent_rooms = {
                 str(room) for room in self.done_send if self._early_settled(room)
             }
-            received_rooms = {
-                str(room)
-                for room in self.done_recv
-                if room in self.receives and self._receive_settled(self.receives[room])
-            }
+            received_rooms = set()
             failed_rooms = {str(room) for room in self.failed}
+            for room in self.done_recv:
+                request = self.receives.get(room)
+                if request is None or not self._receive_settled(request):
+                    continue
+                # A failed local DMA does not settle the native half. Keep
+                # self.failed for native events so active() protects both.
+                if request.restore is not None:
+                    if not request.restore.future.done():
+                        continue
+                    if request.restore.failed():
+                        failed_rooms.add(str(room))
+                        continue
+                received_rooms.add(str(room))
             for room in list(self.cleared):
                 if not self.active(room):
                     self._forget(room)

@@ -382,15 +382,37 @@ def _stage_decode_extension(
     )
     channel.bind_stage_pools(pools)
     last_log = [0.0]
+    lockstep = RankLockstep.of(scheduler)
     landing = DecodeStageBranchReceiver(
         channel=channel,
-        lockstep=RankLockstep.of(scheduler),
+        lockstep=lockstep,
         pools=pools,
         page_size=page_size,
         log_stats=lambda stats: _log_nonzero(stats, "stage landing", last_log),
         tracer=_tracer_for(manager),
         resume_stride_tokens=srt_envs.SGLANG_HICACHE_SWA_RESUME_STRIDE.get(),
     )
+
+    local_restore = None
+    buffer_pages = tpu_envs.SGLANG_PD_OFFLOAD_LOCAL_RESTORE_BUFFER_PAGES.get()
+    min_pages = tpu_envs.SGLANG_PD_OFFLOAD_LOCAL_RESTORE_MIN_PAGES.get()
+    if buffer_pages:
+        from sglang_tpu.disaggregation.decode_dram_offload.stage_local_restore import (
+            StageLocalRestore,
+        )
+
+        local_restore = StageLocalRestore(
+            pools=pools,
+            host=host_pool,
+            pipeline=manager._pipeline,
+            lockstep=lockstep,
+            page_size=page_size,
+            buffer_pages=buffer_pages,
+            min_pages=min_pages,
+            verify=tpu_envs.SGLANG_PD_OFFLOAD_VERIFY_PAGES.get(),
+            tracer=_tracer_for(manager),
+        )
+        manager._pipeline.local_restore = local_restore
 
     cache._write_back_copy_ahead = None
     if manager.attn_tp_rank == 0:
@@ -402,8 +424,10 @@ def _stage_decode_extension(
         landing=landing,
         source=DecodeStageBranchOfferer(
             channel=channel,
-            lockstep=RankLockstep.of(scheduler),
+            lockstep=lockstep,
             receiver=landing,
+            local_restore=local_restore,
+            restore_budget=(buffer_pages, min_pages),
             owned_rooms=functools.partial(_owned_rooms, decode_queue),
         ),
         serves_from_chips=True,
@@ -663,6 +687,7 @@ def _send_kv_metadata(
             # three times as long to make and pack as the tokens take to hash.
             tokens=req.origin_input_ids[:limit],
             scope=(req.extra_key, req.cache_salt),
+            held_tokens=kwargs.get("decode_prefix_len") or 0,
         )
     elif kwargs["decode_prefix_len"] >= page_size:
         _extension(queue.tree_cache).source.offer_host_prefix(decode_req)

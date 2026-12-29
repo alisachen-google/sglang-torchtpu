@@ -605,6 +605,11 @@ class TpuEnvs:
     # pool, counted from the cold end, free or on the decode already. 0: what
     # the chips hold, at most half of the pool.
     SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS = EnvInt(0)
+    # Per-rank FULL pages per host exchange and DMA on a TP decode. Each
+    # rank contributes one shared strip plus staging. 0 reserves no memory.
+    SGLANG_PD_OFFLOAD_LOCAL_RESTORE_BUFFER_PAGES = EnvInt(0)
+    # Restore only if at least this many FULL pages can skip the return trip.
+    SGLANG_PD_OFFLOAD_LOCAL_RESTORE_MIN_PAGES = EnvInt(256)
     # Debugging: a pipeline prefill hashes the bytes of every host page it
     # pushes to decode DRAM and of every page it recalls, and counts the
     # recalled pages whose bytes it never pushed.

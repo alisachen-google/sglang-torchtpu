@@ -681,6 +681,26 @@ class TestOffers(unittest.TestCase):
             )
         )
 
+    def test_local_reader_keeps_every_rank_pinned_after_the_stage_releases(self):
+        decode = _Decode(ranks=2, stages=2)
+        decode.land(1, _tokens(1, 2))
+        readers = [MagicMock(), MagicMock()]
+        for source, reader in zip(decode.offerers, readers):
+            source._local_restore = reader
+        self._offer(decode, 42, _tokens(1, 2, 3))
+        for reader in readers:
+            reader.reserve.assert_called_once_with(42, [0, 1], 0)
+        readers[0].active.return_value = False
+        readers[1].active.return_value = True
+        decode.owned.clear()
+        decode.each(lambda i: decode.offerers[i].settle_offers())
+        for reader in readers:
+            reader.close.assert_called_once_with(42)
+        assert all(store.has_pins() for store in decode.stores())
+        readers[1].active.return_value = False
+        decode.each(lambda i: decode.offerers[i].settle_offers())
+        assert not any(store.has_pins() for store in decode.stores())
+
     def test_every_rank_offers_the_same_pages_and_pins_them(self):
         decode = _Decode(ranks=4, stages=8, budget_pages=4)
         decode.land(1, _tokens(1, 2))

@@ -250,6 +250,8 @@ class VictimPush(WireMessage, omit_defaults=True):
     draft_page_bytes: int = 0
     draft_swa_layout: list = msgspec.field(default_factory=list)
     draft_swa_page_bytes: int = 0
+    # Omitted by older senders and for other layouts.
+    stage_full_tags: list[str] = msgspec.field(default_factory=list)
 
     def __post_init__(self) -> None:
         require_non_negative(self.first_page, "first_page")

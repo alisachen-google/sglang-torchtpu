@@ -665,7 +665,7 @@ class TestDecodeQueueHooks(DecodeQueueHooksFixture, CustomTestCase):
                 decode_prefix_len=0,
             )
         offload.source.offer_stage_prefix.assert_called_once_with(
-            room=7, tokens=prompt[:16], scope=(None, "t")
+            room=7, tokens=prompt[:16], scope=(None, "t"), held_tokens=0
         )
         offered = offload.source.offer_stage_prefix.call_args.kwargs["tokens"]
         self.assertIsInstance(offered, array)

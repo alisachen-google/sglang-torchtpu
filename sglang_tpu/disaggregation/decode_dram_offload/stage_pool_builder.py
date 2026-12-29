@@ -24,7 +24,12 @@ from sglang_tpu.disaggregation.decode_dram_offload.stage_layout_store import (
 
 
 def stage_pool_layout(
-    host_pool: Any, *, stage: int, stages: int, window: bool = False
+    host_pool: Any,
+    *,
+    stage: int,
+    stages: int,
+    window: bool = False,
+    pipeline: Any = None,
 ) -> StagePoolLayout:
     """The block layout of a prefill stage's HiCache host pool, as its pushes
     describe it to the decode."""
@@ -38,7 +43,48 @@ def stage_pool_layout(
         ),
         page_bytes=sum(int(t.nbytes) // int(t.shape[0]) for t in tensors),
         window=window,
+        full_tags=full_tags(pipeline, host_pool.transfer)
+        if pipeline is not None
+        else (),
     )
+
+
+def full_tags(pipeline: Any, transfer: Any) -> tuple[str, ...]:
+    """Prove that the host transfer uses the pipeline's target FULL tensors,
+    in its order. Matching byte sizes alone do not identify K/V head runs."""
+    if (
+        not getattr(pipeline, "pools", None)
+        or pipeline.ring is not None
+        or pipeline.moves_state
+    ):
+        return ()
+    tp = pipeline.manager.attn_tp_size
+    if pipeline.producer and tp != 1:
+        return ()
+    heads = pipeline._total_kv_heads()
+    layers = transfer._device_tensors
+    if (
+        not heads
+        or heads % tp
+        or not (len(pipeline.pools) == len(pipeline.tensors) == len(layers))
+    ):
+        return ()
+    tags = []
+    for pool, tensor, layer in zip(pipeline.pools, pipeline.tensors, layers):
+        if (
+            not pool["tag"].startswith("fa.l")
+            or not pool.get("seq_along_lane")
+            or pool.get("shards", 1) != 1
+            or pool.get("stripes", 1) != 1
+            or len(layer) != 1
+            or tensor is not layer[0]
+            or len(tensor.shape) != 5
+            or tensor.shape[1] != 2 * (heads // tp)
+            or tensor.shape[-1] % 128
+        ):
+            return ()
+        tags.append(pool["tag"])
+    return tuple(tags) if len(set(tags)) == len(tags) else ()
 
 
 class _PlaceholderPool:
