@@ -107,6 +107,7 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     max_position: int  # rope table rows
     rows_per_req: int  # 1 at decode, the verify block at target-verify
     n_req: int  # requests in the bucket
+    bf16_collectives: bool = False  # Leave expert Y packing under y_quant.
     pool_padded_head_dim: int = 128
     # streaming
     tile_k: int = 1024
@@ -235,6 +236,18 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     pair_ag: int = 0
     # per-source far-chip relay on pair_ag collectives: 0 off, 1 u_ag, 2 u_ag + pool_ag
     pair_ag_relay: int = 0
+    # gate dead ranks (y_block_of_rank(rank) * Rc >= n_live) out of combine and u_ag
+    u_live_gate: bool = True
+    # trim dead padded rows from row-major collectives (o_rs, o_ag, pool, f):
+    # 0 off (full R), 1 R8 = ceil(live_max / 8) * 8 (TPU 8-sublane aligned)
+    dead_row_trim: int = 1
+    # flush the first N held next-layer wqkvg refills right after expert_run (during the
+    # HBM-idle y_rs + combine window) when fused u_ag + fold_f holds next-layer refills
+    early_qkvg_flush: int = 1
+    # compact per-lane e8m0+INT8 residual collectives (o_rs, o_ag, f_ag) aliased in
+    # w13[4:6] on row-tiled R <= 64 TP=8 QBLOCK steps (halves wire bytes vs BF16
+    # at zero extra VMEM while keeping pad_u layouts untouched)
+    compact_hl_e8m0: bool = True
     # combine writes directly into pad_u[me] (drops u_send and the local copy in u_ag)
     alias_u_padu: bool = False
     pair_o_rs: bool = False
@@ -274,6 +287,26 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     qblock: int = 0
     # dense weights left out of the ring (an FFN-section hook streams its own copies)
     dense_skip: tuple = ()
+
+    @property
+    def coll_row_limit(self) -> int:
+        """Static row count transferred by row-major collectives (o_rs, o_ag, pool, f)."""
+        if self.dead_row_trim <= 0:
+            return self.rows
+        live_max = self.n_req * self.rows_per_req
+        if self.dead_row_trim == 1:
+            # Align up to TPU's 8-sublane VREG/DMA granularity.
+            return min(self.rows, -(-live_max // 8) * 8)
+        return min(self.rows, live_max)
+
+    @property
+    def fold_row_chunk(self) -> int:
+        """Rows per resident weight tile pass; zero keeps all rows together."""
+        if self.rows < 256:
+            return 0
+        # BF16 communication pads leave less room for live fold accumulators.
+        # At 256 rows, 64-row passes keep four ring slots under 63 MiB on TPU7x.
+        return 64 if self.bf16_collectives else 128
 
     @property
     def g(self):
