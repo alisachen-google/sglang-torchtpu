@@ -380,6 +380,47 @@ class TestRuntimeEnvironment(unittest.TestCase):
         with mock.patch.dict(os.environ, pp), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(agentic.main(["prefill", "24", "--dry-run"]), 0)
 
+    def test_muse_pd_decode_window_overlay(self):
+        import contextlib
+        import io
+        import json
+        import os
+        from pathlib import Path
+        from unittest import mock
+
+        from benchmark.tpu.recipe.configs.muse_spark import agentic
+
+        path = Path(agentic.__file__).with_name("pd_decode_window_1_32.json")
+        overlay = json.loads(path.read_text())
+        self.assertEqual(overlay, {"server_args": {"swa_full_tokens_ratio": 1 / 32}})
+
+        def render(program, profile, extra):
+            env = {
+                "MUSE_PD_PREFILL_TP8": "1",
+                "MUSE_PD_PREFILL": program,
+                "MUSE_PD_PROFILE": profile,
+                "MUSE_PD_ARGS_JSON": json.dumps({"hicache_size": 6, **extra}),
+            }
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(out):
+                self.assertEqual(agentic.main(["decode", "80", "--dry-run"]), 0)
+            return json.loads(out.getvalue())
+
+        for program in ("pp", "spep"):
+            for profile in ("6:4:64", "14:4:64", "16:4:64", "1:8:64"):
+                with self.subTest(program=program, profile=profile):
+                    baseline = render(program, profile, {})
+                    candidate = render(program, profile, overlay["server_args"])
+                    args = candidate["server_args"]
+                    self.assertEqual(args["page_size"], 256)
+                    self.assertEqual(args["hicache_size"], 6)
+                    self.assertEqual(args["swa_full_tokens_ratio"], 1 / 32)
+                    self.assertEqual(
+                        baseline["server_args"]["swa_full_tokens_ratio"], 1 / 16
+                    )
+                    args["swa_full_tokens_ratio"] = 1 / 16
+                    self.assertEqual(candidate, baseline)
+
 
 if __name__ == "__main__":
     unittest.main()
