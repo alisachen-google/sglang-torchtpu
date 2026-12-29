@@ -278,6 +278,42 @@ class TestAStageVotesByWhatItsPullsTook(CustomTestCase):
             for stage in pair.stages
         ]
 
+    def test_cold_pull_commits_only_after_both_reads(self):
+        with tpu_envs.SGLANG_PD_OFFLOAD_EARLY_COLD_TOKENS.override(16):
+            pair = self._pair()
+        for stage in pair.stages:
+            stage.extension.recall._pull_time.landed(16, 0.3)
+        self._stored_then_returning(pair)
+        pair.ring_step(LAG + 2, ready={"rid-7"})
+        self.assertEqual(self._stats(pair, "early_pulls", "pulls"), [(1, 0)] * 2)
+        self.now += 0.3
+        self._land(pair)
+        self.assertEqual(self._stats(pair, "pulls", "late"), [(1, 0)] * 2)
+        for stage in pair.stages:
+            self.assertEqual(host_hit(stage.cache, self.SESSION), 16)
+
+    def test_one_slow_store_keeps_the_normal_vote_on_a_cold_offer(self):
+        with tpu_envs.SGLANG_PD_OFFLOAD_EARLY_COLD_TOKENS.override(16):
+            pair = self._pair()
+        for stage, delay in zip(pair.stages, (0.25, 3.0)):
+            stage.extension.recall._pull_time.landed(16, delay)
+        self._stored_then_returning(pair)
+        self._decide(pair)
+        self.assertEqual(self._stats(pair, "early_pulls", "too_slow"), [(0, 1)] * 2)
+
+    def test_cold_vote_is_bound_to_first_estimate_and_queue_lifetime(self):
+        with tpu_envs.SGLANG_PD_OFFLOAD_EARLY_COLD_TOKENS.override(16):
+            pair = self._pair()
+        ops = pair.stages[0].extension.recall
+        self.assertFalse(ops.early_offer(1, 16))
+        ops._pull_time.landed(16, 0.3)
+        self.assertFalse(ops.early_offer(1, 16))
+        self.assertFalse(ops.early_offer(2, 15))
+        ops.drop_departed([])
+        self.assertTrue(ops.early_offer(1, 16))
+        ops.release_all()
+        self.assertFalse(ops._early_votes)
+
     def test_the_first_recall_is_begun_and_its_time_is_kept(self):
         pair = self._pair()
         self._stored_then_returning(pair)

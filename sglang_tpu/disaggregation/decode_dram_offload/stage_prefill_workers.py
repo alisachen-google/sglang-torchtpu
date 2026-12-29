@@ -221,6 +221,8 @@ class StageRecallCore:
         the room may leave bootstrap.
     offer(room) -> int: pages the decode offered this stage for the room, 0
         if none arrived (yet).
+    early_offer(room, pages) -> bool: whether this cold offer qualified for
+        an early pull when first ready for a vote here.
     lacks(room, pages) -> bool: whether this stage's tree does not hold the
         offered prefix; from the tree alone.
     start(room, pages) -> bool: reserve host pages and ask the hosting decode
@@ -249,6 +251,8 @@ class StageRecallCore:
                 "offers",
                 "pulls",
                 "pulled_pages",
+                "early_pulls",
+                "early_covered_here",
                 "held",
                 "waited",
                 "over_budget",
@@ -284,6 +288,8 @@ class StageRecallCore:
             pages = self._ops.offer(room)
             if pages:
                 votes.all_of.add(f"recall?{room}:{pages}")
+                if not covered and self._ops.early_offer(room, pages):
+                    votes.all_of.add(f"recall^{room}:{pages}")
         for room, recall in self._recalls.items():
             if not recall.late:
                 votes.all_of.add(f"recall@{room}")
@@ -344,9 +350,23 @@ class StageRecallCore:
             if room in self._recalls:
                 continue
             self.stats["offers"] += 1
-            self._recalls[room] = _Recall(
+            recall = _Recall(
                 pages=pages, phase="eval", lacks_here=bool(self._ops.lacks(room, pages))
             )
+            # Every stage voted cold and cheap on this exact offer. An
+            # older recall (even one still evaluating) keeps priority.
+            # The tree may have changed since the vote. The fresh match
+            # sets the local timeout but cannot decide a collective start.
+            early = (
+                not self._recalls
+                and pages <= self._max_inflight_pages
+                and f"recall^{room}:{pages}" in verdict.all_of
+            )
+            self._recalls[room] = recall
+            if early:
+                self.stats["early_pulls"] += 1
+                self.stats["early_covered_here"] += not recall.lacks_here
+                self._decide_pull(room, recall, lacking=True, slow=False)
 
     def _decide_pull(
         self, room: int, recall: _Recall, lacking: bool, slow: bool

@@ -605,6 +605,9 @@ class TpuEnvs:
     # pool, counted from the cold end, free or on the decode already. 0: what
     # the chips hold, at most half of the pool.
     SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS = EnvInt(0)
+    # Minimum length for a cold PP recall to begin on the offer verdict.
+    # Zero keeps the separate evaluation round for every recall.
+    SGLANG_PD_OFFLOAD_EARLY_COLD_TOKENS = EnvInt(0)
     # Debugging: a pipeline prefill hashes the bytes of every host page it
     # pushes to decode DRAM and of every page it recalls, and counts the
     # recalled pages whose bytes it never pushed.

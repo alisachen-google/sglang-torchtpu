@@ -77,6 +77,7 @@ class _Ops:
         # Room -> pages its request resumes from without a recall.
         self.coverage = {}
         self.lacking = set()
+        self.early = False
         self.start_ok = True
         self.slow = False
         self.read_outcomes = {}
@@ -120,6 +121,9 @@ class _Ops:
 
     def offer(self, room):
         return self.offers.get(room, 0)
+
+    def early_offer(self, room, pages):
+        return self.early
 
     def lacks(self, room, pages):
         self._did("lacks", room, pages)
@@ -422,6 +426,81 @@ class TestRecall(unittest.TestCase):
     def _offer(self, ring, pages=5, stages=None):
         for ops in ring.ops if stages is None else [ring.ops[s] for s in stages]:
             ops.offers[self.ROOM] = pages
+
+    def _cold(self, ring):
+        for ops in ring.ops:
+            ops.lacking.add(self.ROOM)
+            ops.early = True
+        self._offer(ring)
+
+    def test_unanimous_cold_offer_starts_in_the_match_slot_once(self):
+        ring = _Ring(stages=8, lag=7)
+        self._cold(ring)
+        # A stage gains coverage in the meantime. All stages still start.
+        ring.ops[-1].lacking.clear()
+        ring.step(17)
+        match, start = ring.same_on_every_stage(self, "lacks", "start")
+        self.assertEqual(match[0], start[0])
+        self.assertEqual(
+            [s.recall.stats["early_covered_here"] for s in ring.stages], [0] * 7 + [1]
+        )
+        for ops in ring.ops[:-1]:
+            ops.read_outcomes[self.ROOM] = True
+        ring.step(12)
+        self.assertEqual(ring.same_on_every_stage(self, "commit", "resolve"), [])
+        ring.ops[-1].read_outcomes[self.ROOM] = False
+        ring.step(12)
+        events = ring.same_on_every_stage(self, "abandon", "commit", "resolve")
+        self.assertEqual([e[1] for e in events], ["abandon", "resolve"])
+
+    def test_early_pull_can_still_time_out_and_drains_before_abandon(self):
+        ring = _Ring()
+        self._cold(ring)
+        ring.step(6)
+        ring.ops[2].slow = True
+        ring.step(8)
+        self.assertEqual([s.recall.stats["late"] for s in ring.stages], [1] * 4)
+        self.assertEqual(ring.same_on_every_stage(self, "abandon", "commit"), [])
+        self.assertTrue(all(s.recall.has_recalls_in_flight() for s in ring.stages))
+        for ops in ring.ops:
+            ops.read_outcomes[self.ROOM] = False
+        ring.step(8)
+        events = ring.same_on_every_stage(self, "abandon", "commit", "resolve")
+        self.assertEqual([e[1] for e in events], ["resolve", "abandon"])
+        self.assertFalse(any(s.recall.has_recalls_in_flight() for s in ring.stages))
+
+    def test_one_dissent_or_a_partial_prefix_keeps_the_evaluation_round(self):
+        for partial in (False, True):
+            ring = _Ring()
+            self._cold(ring)
+            if partial:
+                for ops in ring.ops:
+                    ops.coverage[self.ROOM] = 1
+            else:
+                ring.ops[-1].early = False
+            ring.step(12)
+            match, start = ring.same_on_every_stage(self, "lacks", "start")
+            self.assertGreater(start[0], match[0])
+
+    def test_a_cold_offer_cannot_jump_an_older_offer_or_the_page_limit(self):
+        for budget in (4, 6):
+            ring = _Ring(max_inflight_pages=budget)
+            self._cold(ring)
+            # Name ordering is lexical in the verdict. Use an older slot.
+            for ops in ring.ops:
+                ops.offers[999] = 3
+                ops.lacking.add(999)
+            ring.rooms = [999]
+            ring.step()
+            ring.rooms.append(self.ROOM)
+            ring.step(14)
+            self.assertEqual(
+                [e[2] for e in ring.same_on_every_stage(self, "start")], [999]
+            )
+            for stage in ring.stages:
+                self.assertEqual(stage.recall.stats["early_pulls"], 1)
+                self.assertEqual(stage.recall.stats["over_budget"], int(budget == 4))
+                self.assertEqual(stage.recall.stats["waited"], int(budget == 6))
 
     def test_every_stage_pulls_when_any_stage_lacks_the_prefix(self):
         ring = _Ring()
