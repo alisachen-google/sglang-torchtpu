@@ -484,6 +484,24 @@ class TestPipelinePrefillAgainstTensorParallelDecode(CustomTestCase):
         )
         self.assertFalse(any(s.extension.workers.busy() for s in pair.stages))
 
+    def test_short_host_session_stays_local_on_both_stages(self):
+        with tpu_envs.SGLANG_PD_OFFLOAD_PUSH_MIN_TOKENS.override(len(self.SESSION) + 1):
+            pair = _Pair(self)
+        self._serve_then_idle(pair)
+        for stage in pair.stages:
+            self.assertGreater(stage.extension.push.stats["skipped_short"], 0)
+            self.assertEqual(stage.extension.workers.push.stats["started"], 0)
+            self.assertEqual(host_hit(stage.cache, self.SESSION), len(self.SESSION))
+            self.assertEqual(len(stage.host.transfer.registrations), 0)
+
+    def test_push_at_the_floor_still_gets_a_verdict(self):
+        with tpu_envs.SGLANG_PD_OFFLOAD_PUSH_MIN_TOKENS.override(len(self.SESSION)):
+            pair = _Pair(self)
+        self._serve_then_idle(pair)
+        for stage in pair.stages:
+            self.assertEqual(stage.extension.workers.push.stats["started"], 1)
+            self.assertEqual(stage.extension.push.stats["skipped_short"], 0)
+
     def test_an_idle_engine_pushes_nothing_with_the_switch_off(self):
         with patch.dict("os.environ", {"SGLANG_PD_OFFLOAD_PUSH_WHILE_IDLE": "0"}):
             pair = _Pair(self)
@@ -503,6 +521,17 @@ class TestPipelinePrefillAgainstTensorParallelDecode(CustomTestCase):
             self.assertEqual(host_hit(stage.cache, self.SESSION), 0)
         pair.ring_step(LAG + 2)
         pair.decode_step()
+
+    def test_short_device_session_stays_on_chip_without_staging(self):
+        with tpu_envs.SGLANG_PD_OFFLOAD_PUSH_MIN_TOKENS.override(len(self.SESSION) + 1):
+            pair = _Pair(self)
+        self._serve_on_the_device_then_idle(pair)
+        for stage in pair.stages:
+            self.assertEqual(stage.extension.push.stats["staged"], 0)
+            self.assertGreater(stage.extension.push.stats["skipped_short"], 0)
+            self.assertEqual(stage.extension.workers.push.stats["started"], 0)
+            self.assertEqual(device_hit(stage.cache, self.SESSION), len(self.SESSION))
+            self.assertEqual(host_hit(stage.cache, self.SESSION), 0)
 
     def test_an_idle_engine_stages_a_device_session_and_pushes_it(self):
         """A session that is only on the device reaches host RAM when the
@@ -1391,6 +1420,23 @@ class TestWhereABranchCanBeLost(CustomTestCase):
         store = pair.decode.extension.landing.store
         self.assertEqual(store.match((None, None), session).num_pages, 6)
 
+    def test_lost_window_cannot_nominate_a_shorter_than_allowed_resume(self):
+        page = self.PAGE
+        with tpu_envs.SGLANG_PD_OFFLOAD_PUSH_MIN_TOKENS.override(5 * page):
+            pair = self._pair()
+        session = list(range(6 * page))
+        for stage in pair.stages:
+            self._insert(stage, session[: 4 * page])
+            leaf = self._insert(stage, session)
+            data = leaf.component_data[ComponentType.SWA]
+            stage.cache.components[ComponentType.SWA].free_host_values(
+                [data.host_value]
+            )
+            data.host_value = None
+            push = stage.extension.push
+            self.assertIsNone(push._deepest_resume_point(leaf))
+            self.assertGreater(push.stats["skipped_short"], 0)
+
     def test_a_branch_without_its_last_window_is_pushed_at_its_resume_point(self):
         """The window at the end left host RAM. The deepest length that still
         has one is worth a push: nothing of the branch was pushed before."""
@@ -1754,6 +1800,30 @@ class _StagePushOpsFixture:
 
 class TestStagePushOps(_StagePushOpsFixture, CustomTestCase):
     """What one stage does to its tree for a push, on a real tree."""
+
+    def test_shorter_cold_paths_do_not_use_the_shortlist(self):
+        tokens = list(range(300, 312))
+        insert_tokens(self.cache, self.allocator, tokens)
+        self.ops.note_decode_of(pushed_req(room=3, tokens=tokens), recalled=False)
+        self.cache.evict(EvictParams(num_tokens=len(tokens)))
+        self.ops._min_push_tokens = len(tokens)
+        used = self.host.used
+        with patch(
+            "sglang_tpu.disaggregation.decode_dram_offload.stage_prefill_ops._PICK_FROM_COLDEST",
+            1,
+        ):
+            [(_, candidate)] = self.ops.pick(1)
+        self.assertEqual(candidate.num_tokens, len(tokens))
+        self.assertEqual(self.ops.stats["skipped_short"], 2)
+        self.assertEqual(self.host.used, used)
+
+    def test_short_paths_still_count_toward_the_free_space_lead(self):
+        self.ops._min_push_tokens = 9
+        with tpu_envs.SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS.override(
+            self.host.available_size() + 1
+        ):
+            self.assertEqual(self.ops.pick(1), [])
+        self.assertEqual(self.ops.stats["skipped_short"], 1)
 
     def test_a_push_that_began_is_not_begun_again_by_a_late_verdict(self):
         """A verdict that comes back after a gap is applied again; the tree
@@ -2262,6 +2332,24 @@ class TestStagePushesASharedPrefixByItself(_StagePushOpsFixture, CustomTestCase)
         self.assertTrue(self.ops.begin(candidate, seq))
         self.ops.finish(seq, True)
 
+    def test_short_fork_does_not_hide_longer_sibling_paths(self):
+        for room, tokens in enumerate(self.visits, 3):
+            self._visit(room, tokens)
+        self.cache.evict(EvictParams(num_tokens=12))
+        self.ops._min_push_tokens = len(self.visits[0])
+        # Until one sibling lands, both cover the same unstored pages.
+        [(_, first)] = self.ops.pick(4)
+        self.assertEqual(self.ops.stats["skipped_short"], 2)
+        self.assertEqual(first.num_tokens, 8)
+        self.assertIsNone(first.fork_peers)
+        self.assertTrue(self.ops.begin(first, 3))
+        self.assertEqual(self.ops.pick(4), [])
+        self.ops.finish(3, True)
+        [(_, second)] = self.ops.pick(4)
+        self.assertEqual(second.num_tokens, 8)
+        self.assertIsNone(second.fork_peers)
+        self.assertIsNot(second.leaf, first.leaf)
+
     def test_prefix_goes_first_then_the_branches_together(self):
         for room, tokens in enumerate(self.visits, 3):
             self._visit(room, tokens)
@@ -2346,6 +2434,15 @@ class TestStageCopiesTheBeginningTheChipsStillHold(
 
     def _acks_land(self):
         self.cache.check_hicache_events()
+
+    def test_short_split_path_never_copies_or_pins_its_beginning(self):
+        self.ops._min_push_tokens = len(self.cold) + 1
+        used = self.host.used
+        self.assertEqual(self.ops.pick(4), [])
+        self.assertEqual(self.host.used, used)
+        self.assertEqual(self.ops.stats["prefix_copies"], 0)
+        self.assertIsNone(self.fork.write_through_pending_id)
+        self.assertFalse(self.ops._prefix_pins)
 
     def test_the_beginning_is_copied_then_the_branch_is_pushed_whole(self):
         self.assertIsNone(self.full(self.fork).host_value)
