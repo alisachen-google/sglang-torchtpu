@@ -1047,6 +1047,10 @@ class TpuEnvs:
     # the online one elsewhere (multimodal_gen/diffusion_ring_attention.py).
     SGLANG_TPU_ENABLE_DIFFUSION_RING_FIXED_M = EnvBool(True)
 
+    # An SSE comment lets MiniLB relay decode output while prefill finishes.
+    # Opt in only when the client can handle validation errors in the stream.
+    SGLANG_TPU_PREFILL_EARLY_STREAM_HEADERS = EnvBool(False)
+
     @classmethod
     def names(cls) -> list[str]:
         return sorted(
