@@ -59,3 +59,42 @@ python3 -m benchmark.tpu.recipe.configs.muse_spark.windowed_draft
 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     python3 -m benchmark.tpu.launch_server --config recipe/configs/muse_spark/agentx_c22.py
 ```
+
+### Test transfer polling every other decode iteration
+
+The scheduler normally polls the transfer queue and considers new
+admissions on each iteration. Use the existing interval on **all decode
+ranks** to compare that default with a poll every other iteration. Keep
+the prefill configuration unchanged. Deferred releases, metadata and
+destination publication, and retraction recovery still run on every
+iteration. A newly ready row can wait until the next poll.
+
+For a PP8 producer and TP8 decoder, render the two decoder configs from
+the repository root. Start from the same profile and explicit overrides
+in both arms.
+
+```sh
+export MUSE_PD_PREFILL_TP8=1 MUSE_PD_PREFILL=pp MUSE_PD_PROFILE=8:4:64
+recipe=benchmark.tpu.recipe.configs.muse_spark.agentic
+base=${MUSE_PD_ARGS_JSON:-}
+overlay=benchmark/tpu/recipe/configs/muse_spark/pd_decode_polling.json
+candidate=$(python3 -c '
+import json, sys
+base = json.loads(sys.argv[1] or "{}")
+with open(sys.argv[2]) as f:
+    tuning = json.load(f)
+if base.keys() & tuning.keys():
+    sys.exit("Clear the decode polling override from the control")
+print(json.dumps({**base, **tuning}))' "$base" "$overlay")
+MUSE_PD_ARGS_JSON="$base" python3 -m "$recipe" decode 80 --dry-run
+MUSE_PD_ARGS_JSON="$candidate" python3 -m "$recipe" decode 80 --dry-run
+```
+
+Check the startup arguments on each decoder. Start with a fixed request
+sequence, real speculative acceptance, KV verification and identical
+weights. Check retries, output tokens, delivered KV and transfer progress
+under pressure. Compare time from the end of the main model to draft
+submission, the full decode cycle, busy rows, TTFT and generated tokens
+per serving chip. A lower poll count can also reduce utilization if
+the decoder needs a steady stream of admissions. Restore the original
+argument set on a fresh decoder to revert.
