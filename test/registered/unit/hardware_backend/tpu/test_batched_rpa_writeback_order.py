@@ -8,6 +8,7 @@ from unittest import mock
 
 from sglang.test.ci.ci_register import register_cpu_ci, register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
+
 from sglang_tpu import pallas_export
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
@@ -40,6 +41,8 @@ class TestBatchedRpaPrefixWritebackOrdering(CustomTestCase):
             for sliding_window, q_lens, prefix_lens in (
                 (None, [768, 1024], [40, 300]),
                 (2048, [4096, 4096], [510, 511]),
+                # Page-aligned prefixes with different nonzero SWA phases.
+                (2048, [1537, 2049], [2176, 2432]),
             ):
                 with self.subTest(
                     sliding_window=sliding_window, prefix_lens=prefix_lens
@@ -114,10 +117,21 @@ class TestBatchedRpaPrefixWritebackOrdering(CustomTestCase):
                         if s >= 0:
                             visits.setdefault((s, k), []).append((q, wb))
 
+                    # Page-phase schedules encode even unshifted sequences
+                    # in pages. Other schedules encode whole KV blocks.
+                    stride = (
+                        cfgs.serve.page_size
+                        if schedule.use_swa_page_phase(cfgs)
+                        else cfgs.bkv_sz
+                    )
+                    writes = [[] for _ in prefix_lens]
                     for (s, k), q_wb_pairs in visits.items():
-                        has_new = (k + 1) * 512 > prefix_lens[s] and k * 512 < kv_arr[s]
+                        start = k * stride
+                        lo = max(start, prefix_lens[s])
+                        hi = min(start + cfgs.bkv_sz, int(kv_arr[s]))
                         wb_qs = [q for q, wb in q_wb_pairs if wb == 1]
-                        if has_new:
+                        if lo < hi:
+                            writes[s].append((lo, hi))
                             last_visiting_q = max(q for q, _ in q_wb_pairs)
                             self.assertEqual(
                                 wb_qs,
@@ -126,6 +140,14 @@ class TestBatchedRpaPrefixWritebackOrdering(CustomTestCase):
                             )
                         else:
                             self.assertEqual(wb_qs, [])
+
+                    # The visit checks alone would miss a dropped KV block.
+                    for s, spans in enumerate(writes):
+                        cursor = prefix_lens[s]
+                        for lo, hi in sorted(spans):
+                            self.assertEqual(lo, cursor, f"seq={s} writes={spans}")
+                            cursor = hi
+                        self.assertEqual(cursor, kv_arr[s], f"seq={s} writes={spans}")
 
 
 if __name__ == "__main__":
