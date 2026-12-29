@@ -75,6 +75,7 @@ from sglang_tpu.megakernels.dflash_megakernel.torch_ops import (
 )
 from sglang_tpu.megakernels.dflash_megakernel.weights import (
     LAYER_WEIGHT_NAMES,
+    dflash_layer_tiles,
 )
 from sglang_tpu.megakernels.dflash_megakernel.weights import (
     pack_dflash_smalls as pack_jax_dflash_smalls,
@@ -1086,6 +1087,38 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
             self.assertEqual(cfg.block_size, block_size)
             self.assertEqual(cfg.kv_dtype, expected_kv)
 
+    @parameterized.expand(
+        [
+            ("bf16_pd", 8, torch.bfloat16, torch.bfloat16, True),
+            ("fp8_kv", 8, torch.bfloat16, torch.float8_e4m3fn, True),
+            ("fp8_weights", 8, torch.float8_e4m3fn, torch.bfloat16, False),
+            ("fp8_both", 8, torch.float8_e4m3fn, torch.float8_e4m3fn, False),
+            ("single", 1, torch.bfloat16, torch.bfloat16, False),
+        ]
+    )
+    def test_draft_conv_columns(self, _name, tp, weight_dtype, kv_dtype, sliced):
+        for width in (4, 8):
+            for b in range(1, max_draft_requests(width) + 1):
+                cfg = draft_config(
+                    n_req=b,
+                    tp=tp,
+                    kv_dtype=kv_dtype,
+                    block_size=width,
+                    weight_dtype=weight_dtype,
+                )
+                self.assertEqual(cfg.conv_slice, sliced)
+                tiles = dflash_layer_tiles(cfg)
+                for name in ("aconv", "mconv"):
+                    cols = []
+                    for rank in range(tp if sliced else 1):
+                        for tile in tiles:
+                            if tile.name != name:
+                                continue
+                            self.assertEqual(tile.sliced_by_rank, sliced)
+                            start = tile.n0 + rank * cfg.conv_proj_local
+                            cols.extend(range(start, start + tile.tn))
+                    self.assertEqual(cols, list(range(cfg.conv_proj_out)))
+
     def test_max_draft_requests_and_check_draft_model_block_size_8(self):
         """block_size=8 caps step kernels at 8 requests (R<=64), passes check_draft_model
         with host_len_slack=8, and unsupported block sizes fail loudly."""
@@ -1289,15 +1322,30 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
             ("bf16_pool_b1_bs4", 1, 4, torch.bfloat16),
             ("bf16_pool_b16_bs4", 16, 4, torch.bfloat16),
             ("bf16_pool_b8_bs8", 8, 8, torch.bfloat16),
+            # BF16 projection slices, including partial and full row tiles.
+            ("sliced_b1_bs4", 1, 4, torch.bfloat16, torch.bfloat16),
+            ("sliced_b8_bs8", 8, 8, torch.bfloat16, torch.bfloat16),
+            ("sliced_fp8_kv", 9, 4, torch.float8_e4m3fn, torch.bfloat16),
         ]
     )
     @unittest.skipUnless(_HAS_PALLAS_EXPORT, "requires JAX and TorchTPU")
     def test_draft_op_exports_from_serving_operands(
-        self, _name: str, n_req: int, block_size: int, kv_dtype: torch.dtype
+        self,
+        _name: str,
+        n_req: int,
+        block_size: int,
+        kv_dtype: torch.dtype,
+        weight_dtype: torch.dtype = torch.float8_e4m3fn,
     ):
         """The draft megakernel program builds from per-rank operands shaped like the
         ones the draft step passes, and returns one row per draft slot."""
-        cfg = draft_config(n_req=n_req, tp=8, kv_dtype=kv_dtype, block_size=block_size)
+        cfg = draft_config(
+            n_req=n_req,
+            tp=8,
+            kv_dtype=kv_dtype,
+            block_size=block_size,
+            weight_dtype=weight_dtype,
+        )
         rows = n_req * cfg.block_size
         fp8 = torch.float8_e4m3fn
         layer_shapes = {
@@ -1319,7 +1367,7 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
             _meta((cfg.hidden, cfg.v_pad), fp8),
             _meta((1, cfg.v_pad), torch.float32),
             *(
-                _meta(layer_shapes[name], fp8)
+                _meta(layer_shapes[name], weight_dtype)
                 for name in LAYER_WEIGHT_NAMES
                 for _ in range(cfg.n_layers)
             ),

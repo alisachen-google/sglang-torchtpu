@@ -207,6 +207,27 @@ class TestBf16WeightStream(CustomTestCase):
         ref_s = np.asarray(lhs_small, np.float32) @ np.asarray(small, np.float32)
         return np.asarray(out_b), np.asarray(out_s), ref_b, ref_s
 
+    def test_sliced_conv_preserves_both_sides_at_expansion(self):
+        from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+            _pack_bf16x2,
+            _unpack_bf16x2,
+        )
+
+        # A rank owns 256 columns. The first four ranks form side 0, the
+        # other four side 1. Include exact ties of both rounding parities.
+        rng = np.random.default_rng(57)
+        deltas = rng.standard_normal((8, 2048), dtype=np.float32)
+        deltas[0, :4] = [1 + 2**-8, 1 + 3 * 2**-8, -1 - 2**-8, -1 - 3 * 2**-8]
+        original = jnp.asarray(deltas)
+        shards = original.reshape(8, 8, 256).transpose(1, 0, 2)
+        gathered = _unpack_bf16x2(_pack_bf16x2(shards))
+        for side in (0, 1):
+            got = gathered[side * 4 : side * 4 + 4].transpose(1, 0, 2).reshape(8, 1024)
+            # _expand_conv_delta_512 casts the unsliced FP32 deltas to
+            # BF16 before expanding the groups.
+            want = original[:, side * 1024 : side * 1024 + 1024].astype(jnp.bfloat16)
+            np.testing.assert_array_equal(got, want.astype(jnp.float32))
+
     def test_bf16_tiles_over_two_slots_give_the_plain_product(self):
         for rows in (8, 48):  # 256 and 128 contraction rows a step
             with self.subTest(rows=rows):
