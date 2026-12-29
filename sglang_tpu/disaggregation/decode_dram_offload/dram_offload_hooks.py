@@ -390,6 +390,7 @@ def _stage_decode_extension(
         log_stats=lambda stats: _log_nonzero(stats, "stage landing", last_log),
         tracer=_tracer_for(manager),
         resume_stride_tokens=srt_envs.SGLANG_HICACHE_SWA_RESUME_STRIDE.get(),
+        refresh_min_pages=tpu_envs.SGLANG_PD_OFFLOAD_STAGE_REFRESH_MIN_PAGES.get(),
     )
 
     cache._write_back_copy_ahead = None

@@ -576,6 +576,13 @@ class TestPipelinePrefillAgainstTensorParallelDecode(CustomTestCase):
             self.assertEqual(stage.extension.workers.push.stats["started"], 0)
 
     def test_a_cold_branch_is_pushed_stage_by_stage_and_recalled(self):
+        self._push_and_recall(refresh=False)
+
+    def test_refresh_keeps_the_full_recall_and_pin_lifecycle(self):
+        with tpu_envs.SGLANG_PD_OFFLOAD_STAGE_REFRESH_MIN_PAGES.override(16):
+            self._push_and_recall(refresh=True)
+
+    def _push_and_recall(self, *, refresh):
         pair = _Pair(self)
         self._serve_and_push(pair)
         landing = pair.decode.extension.landing
@@ -610,6 +617,8 @@ class TestPipelinePrefillAgainstTensorParallelDecode(CustomTestCase):
         pair.decode.extension.source.offer_stage_prefix(
             room=7, tokens=tokens[:-1], scope=(None, None)
         )
+        self.assertEqual(landing.store.stats["refreshed_offers"], int(refresh))
+        self.assertEqual(landing.store.stats["handed_back"], int(not refresh))
         pair.decode_asks_for(7)
         # The room stays in bootstrap while the recall is open.
         pair.ring_step(2 * LAG + 4, ready={"rid-7"})

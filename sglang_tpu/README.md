@@ -219,6 +219,16 @@ branches of one window and as many full pages per window page as the prefill
 keeps between two windows (`SGLANG_HICACHE_SWA_RESUME_STRIDE`); the `[dram-offload] stage landing` log line reports pages and windows
 in use.
 
+By default, an offer covering a whole stored branch makes it an early
+eviction candidate because the prefill can hold the prefix again.
+Set `SGLANG_PD_OFFLOAD_STAGE_REFRESH_MIN_PAGES` on all decode ranks to
+refresh the age of such a branch when at least that many full pages are
+resumable. For example, 512 pages of 256 tokens cover 131,072 tokens.
+Zero disables this behavior. The stage landing counter `refreshed_offers`
+counts qualifying offers even when the prefill declines the recall.
+This can reduce repeat writes if the prefill drops long prefixes, at the
+cost of retaining duplicates that can displace another session's only copy.
+
 What differs from the tensor-parallel pairing:
 
 - The decode cannot load a stage's page into its own HBM. The pushed branches

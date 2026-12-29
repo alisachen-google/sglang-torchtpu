@@ -601,6 +601,9 @@ class TpuEnvs:
     # many windows long a stored branch is taken to be. 0: from the stride at
     # which the prefill keeps windows (SGLANG_HICACHE_SWA_RESUME_STRIDE).
     SGLANG_PD_OFFLOAD_STAGE_PAGES_PER_WINDOW_PAGE = EnvInt(0)
+    # On an offer that covers a stored leaf, refresh its eviction age if at
+    # least this many full pages are resumable. 0 keeps hand-back priority.
+    SGLANG_PD_OFFLOAD_STAGE_REFRESH_MIN_PAGES = EnvInt(0)
     # A pipeline prefill keeps this many tokens of its full-attention host
     # pool, counted from the cold end, free or on the decode already. 0: what
     # the chips hold, at most half of the pool.
