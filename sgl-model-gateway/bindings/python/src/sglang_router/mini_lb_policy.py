@@ -1,12 +1,13 @@
-"""Load-aware P/D placement with optional prefill affinity for MiniLB.
+"""Load-aware P/D placement with optional session affinity for MiniLB.
 
 Prefill pins routing keys to engines and spills overloaded pins to a sampled
-alternative. Requests without a key use sampled load alone. Decode always uses
-sampled load, with no affinity. Both pools enforce guardrails and reject requests
-when no sampled engine passes.
+alternative. Decode affinity is optional. With resident KV scoring, choosing
+a new Decode pin accounts for work still waiting for prefill or transfer.
+Existing pins use the resident score alone when deciding whether to spill.
+Both pools enforce guardrails and reject requests when no sample passes.
 
-PREFILL_SAMPLE_SIZE and DECODE_SAMPLE_SIZE bound each random sample. Loads are raw
-/v1/loads counts summed over DP ranks. Failed polls retain the last load snapshot,
+PREFILL_SAMPLE_SIZE and DECODE_SAMPLE_SIZE bound each random sample. Polled
+counts are summed over DP ranks. Failed polls retain the last load snapshot,
 while engine reachability excludes failing candidates.
 """
 
@@ -64,6 +65,8 @@ _REQUEST_COUNT_METRICS = frozenset(
 )
 
 DEFAULT_DECODE_REQ_TOKEN_WEIGHT = 16384.0
+# Token-equivalent cost per unseen request when choosing a new Decode pin.
+DEFAULT_DECODE_PLACEMENT_QUEUE_WEIGHT = 65536.0
 DEFAULT_DECODE_AWAITING_WEIGHT = 1.0
 DEFAULT_DECODE_WS_WEIGHT = 0.5
 DEFAULT_DECODE_WS_HALF_LIFE_SECS = 180.0
@@ -246,6 +249,10 @@ def build_engine_loads_from_env() -> "EngineLoads":
     )
     return EngineLoads(
         req_token_weight=req_token_weight,
+        placement_queue_weight=_env_nonneg_finite_float(
+            "SGLANG_MINI_LB_DECODE_PLACEMENT_QUEUE_WEIGHT",
+            DEFAULT_DECODE_PLACEMENT_QUEUE_WEIGHT,
+        ),
         awaiting_token_weight=awaiting_token_weight,
         ws_weight=ws_weight,
         ws_half_life_secs=ws_half_life_secs,
@@ -498,6 +505,7 @@ class EngineLoads:
         self,
         *,
         req_token_weight: float = DEFAULT_DECODE_REQ_TOKEN_WEIGHT,
+        placement_queue_weight: float = DEFAULT_DECODE_PLACEMENT_QUEUE_WEIGHT,
         awaiting_token_weight: float = DEFAULT_DECODE_AWAITING_WEIGHT,
         ws_weight: float = DEFAULT_DECODE_WS_WEIGHT,
         ws_half_life_secs: float = DEFAULT_DECODE_WS_HALF_LIFE_SECS,
@@ -519,6 +527,7 @@ class EngineLoads:
         self._next_lease_id: int = 0
         self._unreachable: Set[str] = set()
         self._req_token_weight: float = max(float(req_token_weight), 0.0)
+        self._placement_queue_weight = max(float(placement_queue_weight), 0.0)
         self._awaiting_token_weight: float = max(float(awaiting_token_weight), 0.0)
         self._ws_weight: float = max(float(ws_weight), 0.0)
         self._clock: Callable[[], float] = clock
@@ -705,6 +714,21 @@ class EngineLoads:
             running = metrics.get("num_running_reqs", 0.0)
             return used_tokens + self._req_token_weight * running
         return metrics.get(metric, 0.0)
+
+    def placement_queue_cost(self, url: str) -> float:
+        """Price committed work missing from the resident-KV request count.
+
+        The poll fence can retire a dispatch while it still waits for prefill
+        or KV transfer. Discount both running and inter-poll counts. They can
+        overlap, so this is deliberately a conservative estimate. Never add
+        HTTP-lifetime prompt bytes or use this cost to break existing pins.
+        """
+        active = self._inflight_reqs.get(url, 0.0)
+        if not active:
+            return 0.0
+        running = self._metrics.get(url, {}).get("num_running_reqs", 0.0)
+        pending, _ = self._pending_totals(url)
+        return self._placement_queue_weight * max(0.0, active - running - pending)
 
     def get_effective(self, url: str, metric: str) -> float:
         """Effective load combining live LB leases, /v1/loads, and fenced pending."""
@@ -1076,7 +1100,15 @@ class SessionAffinityPolicy:
         if routing_key is not None and pool.spillover_gate is not None:
             pinned = sessions.lookup(routing_key)
         if pinned is None or pinned not in candidates:
-            return self._select_by_load(pool=pool, candidates=candidates)
+            return self._select_by_load(
+                pool=pool,
+                candidates=candidates,
+                new_pin=(
+                    pinned is None
+                    and routing_key is not None
+                    and pool.spillover_gate is not None
+                ),
+            )
 
         references = self._sample(pool=pool, candidates=candidates)
         rejection = self._gate_rejection(
@@ -1106,14 +1138,23 @@ class SessionAffinityPolicy:
         )
 
     def _select_by_load(
-        self, *, pool: PoolConfig, candidates: List[str]
+        self, *, pool: PoolConfig, candidates: List[str], new_pin: bool
     ) -> PoolDecision:
         samples = self._sample(pool=pool, candidates=candidates)
+        if new_pin and pool.load_metric == METRIC_DECODE_RESIDENT_KV:
+            samples = tuple(
+                EngineSample(url, load + self.loads.placement_queue_cost(url))
+                for url, load in samples
+            )
         choice = self._least_loaded_passing(pool=pool, samples=samples)
         if choice is None:
             raise self._overloaded(pool=pool, samples=samples)
         return self._decision(
-            pool=pool, engine=choice.url, policy=POLICY_NO_AFFINITY, references=samples
+            pool=pool,
+            engine=choice.url,
+            policy=POLICY_NO_AFFINITY,
+            references=samples,
+            sampled_load=choice.load,
         )
 
     def _eligible(
@@ -1227,13 +1268,18 @@ class SessionAffinityPolicy:
         policy: str,
         references: Tuple[EngineSample, ...],
         rejection: Optional[str] = None,
+        sampled_load: Optional[float] = None,
     ) -> PoolDecision:
         return PoolDecision(
             pool=pool.name,
             engine=engine,
             policy=policy,
             load_name=pool.load_metric,
-            load=self.loads.get_effective(engine, pool.load_metric),
+            load=(
+                sampled_load
+                if sampled_load is not None
+                else self.loads.get_effective(engine, pool.load_metric)
+            ),
             sampled_references=references,
             rejection=rejection,
         )
