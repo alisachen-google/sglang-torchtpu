@@ -321,6 +321,7 @@ class StagePushOps:
         self._announced: set = set()
         self._push_while_idle = tpu_envs.SGLANG_PD_OFFLOAD_PUSH_WHILE_IDLE.get()
         self._stage_idle = tpu_envs.SGLANG_PD_OFFLOAD_STAGE_IDLE_DEVICE_SESSIONS.get()
+        self._min_push_tokens = max(0, tpu_envs.SGLANG_PD_OFFLOAD_PUSH_MIN_TOKENS.get())
         # Leaf id -> (leaf, host locks) of the copies ``_copy_chip_prefix`` made
         # of the beginning of its path.
         self._prefix_pins: dict[int, tuple[Any, list[Any]]] = {}
@@ -333,6 +334,7 @@ class StagePushOps:
                 "prefix_copies",
                 # Leaves passed over, each time a stage looked for a push.
                 "skipped_in_use",
+                "skipped_short",
                 "not_resumable",
                 "retried",
                 "stored_tokens",
@@ -572,6 +574,13 @@ class StagePushOps:
             tokens += len(node.key)
         return tokens
 
+    def _too_short(self, tokens: int) -> bool:
+        # Count inspections, including a repeat visit to a candidate.
+        if tokens >= self._min_push_tokens:
+            return False
+        self.stats["skipped_short"] += 1
+        return True
+
     def _about_to_leave(self, cold: List[Tuple[Any, bool]]) -> List[Any]:
         """The leaves to push now, of ``cold`` (coldest first, with whether
         the decode holds each): those host eviction reaches before the lead
@@ -603,7 +612,14 @@ class StagePushOps:
                     # Declined for good at this length: eviction takes it,
                     # and no push makes room of it.
                     continue
-                leaves.append(node)
+                # Even a branch we let go frees its own pages on eviction.
+                # Filter before the shortlist and before any prefix copy.
+                # For a split path the unshared suffix can be much shorter
+                # than the prefix a decoder can offer back.
+                if not self._min_push_tokens or not self._too_short(
+                    whole if whole is not None else path_token_count(ctx.cache, node)
+                ):
+                    leaves.append(node)
             room += tokens
             windows += 1 + (tokens // stride if stride else 0)
         return leaves
@@ -745,7 +761,10 @@ class StagePushOps:
                 return None
             tokens = self._held_whole(node)
             if tokens is not None:
-                return None if self._pushed_len.get(node) == tokens else (node, tokens)
+                # A shallower ancestor would be shorter still.
+                if self._too_short(tokens) or self._pushed_len.get(node) == tokens:
+                    return None
+                return node, tokens
         return None
 
     def _decode_holds(self, node: Any) -> bool:
@@ -771,6 +790,9 @@ class StagePushOps:
                 continue
             tokens = self._held_whole(node)
             if tokens is not None and self._pushed_len.get(node) != tokens:
+                # Keep a deeper qualifying fork, or send the whole leaf.
+                if self._too_short(tokens):
+                    break
                 found = (node, tokens)
         return found
 
@@ -968,6 +990,8 @@ class StagePushOps:
                 continue
             tokens = self._on_device_or_host(node)
             if tokens is None or self._pushed_len.get(node) == tokens:
+                continue
+            if self._too_short(tokens):
                 continue
             found.append((node.last_access_time, tokens, node))
         if not found:

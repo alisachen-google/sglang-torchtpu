@@ -605,6 +605,10 @@ class TpuEnvs:
     # pool, counted from the cold end, free or on the decode already. 0: what
     # the chips hold, at most half of the pool.
     SGLANG_PD_OFFLOAD_PUSH_FREE_TOKENS = EnvInt(0)
+    # Minimum resumable path length to send from a pipeline prefill to the
+    # decode store. Short writes use a full ballot, transfer slot and window.
+    # 0 keeps all lengths eligible. Applies only to sending, never to hits.
+    SGLANG_PD_OFFLOAD_PUSH_MIN_TOKENS = EnvInt(0)
     # Debugging: a pipeline prefill hashes the bytes of every host page it
     # pushes to decode DRAM and of every page it recalls, and counts the
     # recalled pages whose bytes it never pushed.
