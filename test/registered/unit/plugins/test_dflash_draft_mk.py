@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import jax
 import jax.experimental.pallas as pl
 import jax.numpy as jnp
@@ -28,6 +30,7 @@ from sglang_tpu.megakernels.dflash_megakernel.config import (
     pad_rows_to_sublane,
 )
 from sglang_tpu.megakernels.dflash_megakernel.kernel import (
+    _DFlashWeightStream,
     _qk_norm_and_neox_rope,
     _swa_attention,
     dflash_scratch_vmem_bytes,
@@ -47,6 +50,87 @@ from sglang_tpu.megakernels.dflash_megakernel.weights import (
 )
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+
+@pytest.mark.parametrize("dtype", ["bfloat16", "fp8_e4m3"])
+def test_early_refill_export_identifies_the_ring(monkeypatch, dtype):
+    from sglang_tpu.megakernels.dflash_megakernel import torch_ops
+
+    def tag(depth, slots):
+        cfg = DFlashMKConfig.for_muse_spark(
+            b=1, weight_dtype=dtype, stream_depth=depth, ring_slots=slots
+        )
+        # Skip the callable cache while the export function is patched.
+        return torch_ops._draft_callable.__wrapped__(cfg)
+
+    monkeypatch.setattr(torch_ops, "_export_program", lambda _body, **kw: kw["tag"])
+    first = tag(2, 6)
+    assert "_earlyrefill" in first
+    assert first == tag(2, 6)
+    assert len({first, tag(2, 8), tag(3, 8)}) == 3
+
+
+@pytest.mark.parametrize(
+    ("dtype", "depth"),
+    [
+        ("bfloat16", 1),
+        ("bfloat16", 2),
+        ("bfloat16", 3),
+        ("fp8_e4m3", 4),
+        ("fp8_e4m3", 5),
+    ],
+)
+def test_draft_refill_precedes_compute_without_reusing_a_live_slot(dtype, depth):
+    """Trace the full five-layer schedule, including wraparound and the drain."""
+    cfg = DFlashMKConfig.for_muse_spark(b=1, weight_dtype=dtype, stream_depth=depth)
+    tiles = dflash_layer_tiles(cfg)
+    slots = tuple(range(cfg.ring_slots))
+    stream = _DFlashWeightStream(
+        cfg=cfg,
+        weights={},
+        ring=SimpleNamespace(at=slots),
+        sems=None,
+        tiles=tiles,
+        me=0,
+    )
+    pending = {}
+    computing = set()
+    started = []
+
+    class Copy:
+        def __init__(self, index):
+            self.index = index
+            self.slot = stream._slot0(index)
+
+        def start(self):
+            assert self.slot not in pending
+            assert self.slot not in computing
+            pending[self.slot] = self.index
+            started.append(self.index)
+
+        def wait(self):
+            assert pending.pop(self.slot) == self.index
+            computing.add(self.slot)
+
+    # One descriptor per logical tile. The Pallas product test covers the
+    # one- and two-DMA transfers within each reserved tile.
+    stream._copies = lambda index: [Copy(index)]
+    stream.prologue()
+    assert started == list(range(depth))
+    total = len(tiles) * cfg.n_layers
+    for index in range(total):
+        layer, tile = divmod(index, len(tiles))
+        value = stream.wait(layer, tile)
+        first = (index % cfg.tile_slots) * cfg.slots_per_tile
+        assert computing == {first}
+        assert value == (first if cfg.slots_per_tile == 1 else (first, first + 1))
+        # Check before the caller starts consuming the returned weight.
+        stop = min(index + depth + 1, total)
+        assert len(started) == stop
+        assert sorted(pending.values()) == list(range(index + 1, stop))
+        computing.clear()
+    assert not pending
+    assert started == list(range(total))
 
 
 @pytest.mark.parametrize(

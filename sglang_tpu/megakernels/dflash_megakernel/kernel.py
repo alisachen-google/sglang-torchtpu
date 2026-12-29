@@ -198,7 +198,7 @@ class _DFlashWeightStream:
     """Global multi-layer HBM->VMEM weight prefetch ring (fp8 or bf16 tiles).
 
     Tiles across all 5 draft layers share one monotonic global index
-    ``g = layer * T + t``, landing in slot ``g % ring_slots``. Refills cross
+    ``g = layer * T + t``, landing in tile slot ``g % tile_slots``. Refills cross
     both matvec boundaries (overlapping attention & ICI collectives) and layer
     boundaries without requiring ``T % ring_slots == 0``.
     """
@@ -279,22 +279,23 @@ class _DFlashWeightStream:
                 copy.start()
 
     def wait(self, layer: int, t: int):
-        """Wait for tile (layer, t) and return its ring slot ref; for a bf16 tile, the
-        refs of its two slots."""
+        """Wait for this weight, then prefetch into a different tile slot."""
         g = layer * self.t_per_layer + t
         for copy in self._copies(g):
             copy.wait()
+
+        # Validation guarantees 0 < depth < tile_slots. The destination
+        # previously held g + depth - tile_slots, already consumed. Issue
+        # the refill before this tile's dots so the DMA can overlap them.
+        future = g + self.depth
+        if future < self.total_tiles:
+            for copy in self._copies(future):
+                copy.start()
+
         slot = self._slot0(g)
         if self.cfg.slots_per_tile == 1:
             return self.ring.at[slot]
         return (self.ring.at[slot], self.ring.at[slot + 1])
-
-    def refill(self, layer: int, t: int) -> None:
-        """Issue the tile depth slots ahead of (layer, t) if within the 5-layer schedule."""
-        g_next = layer * self.t_per_layer + t + self.depth
-        if g_next < self.total_tiles:
-            for copy in self._copies(g_next):
-                copy.start()
 
 
 def _init_conv_expand(expand_ref: Any) -> None:
@@ -1075,7 +1076,6 @@ def build_dflash_draft_kernel(cfg: DFlashMKConfig, *, axis_name: str = "model"):
                     S["conv_send"][:, pl.ds(tile.n0 // 2, tile.tn // 2)] = _pack_bf16x2(
                         part
                     )
-                    ws.refill(layer, t)
                 pad_c = coll.all_gather_start(ag_kind, S["conv_send"], me)()
                 # Unpack ranks 0..3 -> conv_side0 [R, 1024], ranks 4..7 -> conv_side1 [R, 1024].
                 half_ranks = tp // 2
@@ -1108,7 +1108,6 @@ def build_dflash_draft_kernel(cfg: DFlashMKConfig, *, axis_name: str = "model"):
                         tn_sub=tn_sub,
                         rows=c.rows,
                     )
-                ws.refill(layer, t)
 
         def run_row_parallel_and_finish(
             *,
@@ -1151,7 +1150,6 @@ def build_dflash_draft_kernel(cfg: DFlashMKConfig, *, axis_name: str = "model"):
                     out_cols[tile.n0] = (
                         parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=1)
                     )
-                    ws.refill(layer, t)
 
                 def get_tp1(r0: int, rt_: int, col0: int) -> jax.Array:
                     return out_cols[col0][r0 : r0 + rt_, :]
@@ -1198,7 +1196,6 @@ def build_dflash_draft_kernel(cfg: DFlashMKConfig, *, axis_name: str = "model"):
                             S["few_send"][:, pl.ds(dst_base + n_off, tn_sub)] = lo | (
                                 _bf16_bits(part) << 16
                             )
-                    ws.refill(layer, t)
                 pad_f = coll.gather_few(few_kind, S["few_send"], me)
 
                 def get_few(r0: int, rt_: int, col0: int) -> jax.Array:
@@ -1255,7 +1252,6 @@ def build_dflash_draft_kernel(cfg: DFlashMKConfig, *, axis_name: str = "model"):
                             rows=c.rows,
                         )
                         S["xpack"][:, pl.ds(x_c0 + n_off, tn_sub)] = _bf16_bits(part0)
-                    ws.refill(layer, t)
                 else:
                     for n_off in range(0, tile.tn, tn_sub):
                         part1 = _dot_all_rows_sub(
@@ -1271,7 +1267,6 @@ def build_dflash_draft_kernel(cfg: DFlashMKConfig, *, axis_name: str = "model"):
                         S["xpack"][:, pl.ds(x_c0 + n_off, tn_sub)] = lo_bits | (
                             _bf16_bits(part1) << 16
                         )
-                    ws.refill(layer, t)
                     send_col(pb)
             pad_rs = finish_rs()
             for r0 in range(0, c.rows, rt):
@@ -1384,7 +1379,6 @@ def build_dflash_draft_kernel(cfg: DFlashMKConfig, *, axis_name: str = "model"):
                     )
                     S["k_buf"][...] = kv_part[:, : c.kv_dim]
                     S["v_buf"][...] = kv_part[:, c.kv_dim :]
-                ws.refill(layer, t)
 
             # 2c. QK-RMSNorm + neox RoPE + non-causal SWA paged attention (req 0 chunk 0
             # already prefetched from layer 0 entry or previous layer's SWA exit).
@@ -1460,7 +1454,6 @@ def build_dflash_draft_kernel(cfg: DFlashMKConfig, *, axis_name: str = "model"):
                             tn_sub=tn_sub,
                             rows=c.rows,
                         )
-                    ws.refill(layer, t)
                 else:
                     dst_c0 = tile.group_idx * tile.tn
                     for n_off in range(0, tile.tn, tn_sub):
@@ -1477,7 +1470,6 @@ def build_dflash_draft_kernel(cfg: DFlashMKConfig, *, axis_name: str = "model"):
                         S["act_buf"][:, pl.ds(dst_c0 + n_off, tn_sub)] = (
                             g_part * jax.nn.sigmoid(g_part) * u_part
                         ).astype(jnp.bfloat16)
-                    ws.refill(layer, t)
 
             # Wait for next layer's smalls (or final_norm) before down_proj finish.
             if is_last:

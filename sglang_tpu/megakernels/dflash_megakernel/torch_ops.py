@@ -798,7 +798,8 @@ def _draft_callable(cfg: DFlashMKConfig):
         tag=(
             f"dflash_draft_block_b{cfg.n_req}_bs{cfg.block_size}_r{cfg.rows}_tp{cfg.tp}"
             f"_{cfg.kv_dtype}_cs{int(cfg.conv_slice)}"
-            # The fp8 program keeps its name, so its compile archives still hit.
+            # Keep the early refill distinct from the old persistent programs.
+            f"_earlyrefill{cfg.stream_depth}_slots{cfg.ring_slots}"
             + ("" if cfg.weight_dtype == "fp8_e4m3" else f"_w{cfg.weight_dtype}")
         ),
         key_meta={
