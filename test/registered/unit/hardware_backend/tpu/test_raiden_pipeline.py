@@ -662,6 +662,53 @@ class TestPipelineLifetimes(unittest.TestCase):
         args = pipe.executor.submit.call_args.kwargs
         self.assertEqual([u.data_replica_idx for u in args["dst_units"]], [0, 1])
 
+    def test_idle_receive_still_observes_each_native_poll(self):
+        pipe = transfer(attn_tp_size=2, attn_tp_rank=1)
+        request = receive()
+        request.sources.clear()
+        pipe.receives[7] = request
+        self.assertEqual(pipe.poll(), (set(), set(), set()))
+        pipe.engine.poll_stats_with_details.return_value = _polled(received=["7"])
+        self.assertEqual(pipe.poll(), (set(), {"7"}, set()))
+        self.assertEqual(pipe.engine.poll_stats_with_details.call_count, 2)
+
+    def test_empty_terminal_receive_releases_admission(self):
+        for terminal in ("failed", "done_recv"):
+            with self.subTest(terminal=terminal):
+                pipe = transfer()
+                request = receive()
+                pipe.receives[7] = request
+                pipe._release_all_admission = Mock()
+                pipe.poll()
+                pipe._release_all_admission.assert_not_called()
+                getattr(pipe, terminal).add(7)
+                pipe.poll()
+                pipe._release_all_admission.assert_called_once_with(7, request)
+
+    def test_receive_checks_each_future_before_acceptance(self):
+        for kind in ("closing", "parts", "groups", "twins", "rings"):
+            with self.subTest(kind=kind):
+                pipe = transfer()
+                request = receive()
+                pipe.receives[7] = request
+                future = Mock()
+                future.done.return_value = False
+                if kind == "closing":
+                    request.future = future
+                else:
+                    getattr(request, kind)[0] = dict(future=future, accepted=False)
+                pipe.poll()
+                future.done.assert_called_once_with()
+
+    def test_stage_metadata_alone_can_start_a_transfer(self):
+        pipe = transfer()
+        request = receive()
+        request.stage[0] = dict(group=0)
+        pipe.receives[7] = request
+        pipe._start_stages = Mock()
+        pipe.poll()
+        pipe._start_stages.assert_called_once_with(7, request)
+
     def test_tp_follower_waits_for_its_own_engine(self):
         pipe = transfer(attn_tp_size=2, attn_tp_rank=1)
         pipe.receives[7] = receive()

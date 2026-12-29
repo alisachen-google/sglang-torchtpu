@@ -3021,6 +3021,21 @@ class RaidenPoolTransfer:
                     self.retired.add(room)
 
     def _poll_receive(self, room, request) -> None:
+        # Every receiver drains the engine and visits every registered room.
+        # Until something can advance, time out or release a reservation, this
+        # visit has no work. New native reports are already visible here.
+        if (
+            not request.accepted
+            and not request.parts
+            and request.future is None
+            and not request.stage
+            and not request.groups
+            and not request.twins
+            and not request.rings
+            and room not in self.done_recv
+            and room not in self.failed
+        ):
+            return
         mgr = self.manager
         if request.future is not None and request.future.done():
             self._settle_coordination(room, request)
