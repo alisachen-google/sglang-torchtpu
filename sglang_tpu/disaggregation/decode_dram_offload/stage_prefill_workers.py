@@ -97,6 +97,7 @@ class _Applied:
 
 @dataclass
 class _Push:
+    pages: int
     # This stage could not register or send its share.
     failed_here: bool
 
@@ -108,6 +109,7 @@ class StagePushCore:
         that picked the same branch at the same length; none when it would
         not push (not serving, no host pressure, nothing pushable, no room
         beside the pushes in flight).
+    push_pages(leaf) -> int: length agreed in the push proposal, in pages.
     serializes_pushes: whether even independent pushes must run one at a time.
     has_room(leaf) -> bool: whether its push can begin beside the pushes in
         flight; from the tree and those pushes alone.
@@ -134,6 +136,13 @@ class StagePushCore:
 
     def at_capacity(self) -> bool:
         return len(self._pushes) >= MAX_INFLIGHT
+
+    def write_pages(self) -> int:
+        # A local failure cannot release the reservation before the
+        # collective verdict. Count the length agreed at admission.
+        if not self._pushes:
+            return 0
+        return sum(push.pages for push in self._pushes.values())
 
     def writes_saturated(self) -> bool:
         # Use the same limit as has_room at admission. The
@@ -203,7 +212,10 @@ class StagePushCore:
             seq = self._next_seq
             self._next_seq += 1
             self.stats["started"] += 1
-            self._pushes[seq] = _Push(failed_here=not self._ops.begin(leaf, seq))
+            self._pushes[seq] = _Push(
+                pages=self._ops.push_pages(leaf),
+                failed_here=not self._ops.begin(leaf, seq),
+            )
 
 
 @dataclass
@@ -258,7 +270,7 @@ class StageRecallCore:
         self._ops = ops
         self._tracer = tracer
         self._max_inflight_pages = max_inflight_pages
-        self._busy_pages = min(context_pages, max_inflight_pages)
+        self._context_pages = context_pages
         self._recalls: Dict[int, _Recall] = {}
         self._done = _Recent()
         self.stats = dict.fromkeys(
@@ -318,12 +330,11 @@ class StageRecallCore:
                 if not outcome:
                     votes.any_of.add(f"recall-{room}")
 
-    def settle(self, verdict: Verdict, *, busy: bool) -> None:
-        # A full set of write-backs pins the very leaves that host
-        # eviction would normally take. Large concurrent reads can then
-        # evict the next branches before they have a chance to be stored.
-        # Only under that pressure, serve in offer order and let a blocked
-        # read drain the budget. All stages insert in sorted verdict order.
+    def settle(self, verdict: Verdict, *, write_pages: int, push_full: bool) -> None:
+        # Even one long path can pin space that host eviction needs.
+        # Serve offers in insertion order while writes hold that space.
+        # All stages insert in sorted verdict order.
+        busy = write_pages > 0
         draining = False
         order = list(self._recalls) if busy else sorted(self._recalls)
         for room in order:
@@ -337,7 +348,8 @@ class StageRecallCore:
                         recall,
                         f"recall+{room}" in verdict.any_of,
                         slow,
-                        busy=busy,
+                        write_pages=write_pages,
+                        push_full=push_full,
                         draining=draining,
                     )
                 if (
@@ -392,12 +404,15 @@ class StageRecallCore:
         lacking: bool,
         slow: bool,
         *,
-        busy: bool,
+        write_pages: int,
+        push_full: bool,
         draining: bool,
     ) -> None:
         inflight = self._inflight_pages()
         # The first read always has the entire original host allowance.
-        budget = self._busy_pages if busy and inflight else self._max_inflight_pages
+        budget = self._max_inflight_pages
+        if write_pages and inflight:
+            budget = min(budget, max(0, self._context_pages - write_pages))
         if not lacking:
             decision = "held"
         elif slow:
@@ -422,12 +437,13 @@ class StageRecallCore:
                 decision=decision,
                 inflight_pages=inflight,
                 budget_pages=budget,
-                push_full=busy,
+                push_full=push_full,
+                write_pages=write_pages,
                 draining=draining,
             )
         if decision == "wait":
             if (
-                busy
+                write_pages
                 and not recall.waited
                 and inflight + recall.pages <= self._max_inflight_pages
             ):
@@ -465,7 +481,11 @@ class StagePrefillWorkers:
         # from the preceding verdicts, which all stages applied in order.
         # A local send failure or completion cannot release a slot. Even
         # writes retiring in this verdict still pin their paths here.
-        self.recall.settle(verdict, busy=self.push.writes_saturated())
+        self.recall.settle(
+            verdict,
+            write_pages=self.push.write_pages(),
+            push_full=self.push.writes_saturated(),
+        )
         self.push.settle(verdict)
 
     def busy(self) -> bool:

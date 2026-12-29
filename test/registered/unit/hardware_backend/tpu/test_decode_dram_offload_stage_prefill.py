@@ -71,6 +71,7 @@ class _Ops:
         self.log = []
         # Local facts the test sets.
         self.serializes_pushes = False
+        self.push_sizes = {}
         self.pick_result = None
         self.begin_ok = True
         self.outcomes = {}
@@ -89,6 +90,9 @@ class _Ops:
     def pick(self, limit=1):
         picked = self.pick_result or []
         return ([picked] if isinstance(picked, tuple) else list(picked))[:limit]
+
+    def push_pages(self, leaf):
+        return self.push_sizes.get(leaf, 1)
 
     def has_room(self, leaf):
         return leaf not in self.ring.no_room
@@ -422,11 +426,17 @@ class TestPush(unittest.TestCase):
 
 
 class TestRecallUnderWritePressure(unittest.TestCase):
-    def _overlap(self, writes, pages=(3, 5, 7), *, serial=False):
-        ring = _Ring(stages=8, lag=7, max_inflight_pages=24, context_pages=8)
+    def _overlap(
+        self, writes, pages=(3, 5, 7), *, serial=False, sizes=None, context=18, limit=24
+    ):
+        ring = _Ring(stages=8, lag=7, max_inflight_pages=limit, context_pages=context)
+        if sizes is None:
+            sizes = [7] + [1] * (writes - 1) if writes else []
+        self.assertEqual(len(sizes), writes)
         for ops in ring.ops:
             ops.serializes_pushes = serial
             ops.pick_result = [(f"k{i}", f"leaf{i}") for i in range(writes)]
+            ops.push_sizes = {f"leaf{i}": n for i, n in enumerate(sizes)}
         ring.step(12)
         ring.rooms = list(range(1000, 1000 + len(pages)))
         for ops in ring.ops:
@@ -445,10 +455,11 @@ class TestRecallUnderWritePressure(unittest.TestCase):
         # an empty writer set on downstream stages.
         for serial in (False, True):
             with self.subTest(serial=serial):
-                ring = _Ring(stages=8, lag=8, max_inflight_pages=24, context_pages=8)
+                ring = _Ring(stages=8, lag=8, max_inflight_pages=24, context_pages=18)
                 ring.rooms = [1000, 1001, 1002]
                 for ops in ring.ops:
                     ops.serializes_pushes = serial
+                    ops.push_sizes["leaf0"] = 7
                     ops.offers.update(zip(ring.rooms, (3, 5, 7)))
                     ops.lacking.update(ring.rooms)
                 ring.step(4)
@@ -519,12 +530,56 @@ class TestRecallUnderWritePressure(unittest.TestCase):
         ring = self._overlap(0, serial=True)
         self.assertEqual(self._starts(ring), [1000, 1001, 1002])
 
-    def test_available_write_slot_keeps_parallel_reads(self):
-        for writes in (0, 1, workers.MAX_INFLIGHT - 1):
-            ring = self._overlap(writes)
+    def test_small_writes_leave_room_for_parallel_reads(self):
+        for writes in (0, 1, workers.MAX_INFLIGHT - 1, workers.MAX_INFLIGHT):
+            ring = self._overlap(writes, sizes=[1] * writes, context=19)
             self.assertEqual(self._starts(ring), [1000, 1001, 1002])
             for stage in ring.stages:
                 self.assertEqual(stage.recall.stats["write_waits"], 0)
+
+    def test_partial_writes_charge_their_lengths(self):
+        # Two reads fit exactly alongside 798 pages of writes. Another
+        # page holds the second read even when a writer slot is available.
+        for writes in range(1, workers.MAX_INFLIGHT + 1):
+            for extra in (0, 1, 1554):
+                with self.subTest(writes=writes, extra=extra):
+                    ring = self._overlap(
+                        writes,
+                        pages=(604, 2694),
+                        sizes=[798 + extra - (writes - 1)] + [1] * (writes - 1),
+                        context=4096,
+                        limit=21362,
+                    )
+                    self.assertEqual(
+                        self._starts(ring), [1000] if extra else ring.rooms
+                    )
+                    for stage in ring.stages:
+                        self.assertEqual(
+                            stage.recall.stats["write_waits"], int(extra > 0)
+                        )
+
+    def test_partial_completion_releases_only_its_own_pages(self):
+        ring = self._overlap(3, sizes=[1, 3, 6])
+        for ops in ring.ops:
+            ops.outcomes[1] = True
+        ring.step(20)
+        self.assertEqual(self._starts(ring), [1000, 1001])
+        for ops in ring.ops:
+            ops.outcomes[3] = False
+        ring.step(20)
+        self.assertEqual(self._starts(ring), ring.rooms)
+
+    def test_original_limit_applies_after_subtracting_writes(self):
+        ring = self._overlap(1, pages=(9, 7, 1), context=24, limit=16, sizes=[8])
+        self.assertEqual(self._starts(ring), [1000, 1001])
+
+    def test_oversize_write_allows_one_pull_to_progress(self):
+        ring = self._overlap(1, pages=(11, 12), context=8, sizes=[10])
+        self.assertEqual(self._starts(ring), [1000])
+        for ops in ring.ops:
+            ops.read_outcomes[1000] = True
+        ring.step(20)
+        self.assertEqual(self._starts(ring), ring.rooms)
 
     def test_progress_with_no_write_completions(self):
         ring = self._overlap(workers.MAX_INFLIGHT, pages=(10, 7))
