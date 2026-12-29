@@ -1499,3 +1499,111 @@ def test_refresh_retries_one_waiter_at_a_time():
         assert not loads._waiters
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "elapsed, expected",
+    [
+        (179.999, 0.0),
+        (180.0, 350_000.0),
+        (360.0, 275_000.0),
+        (1800.0, 0.0),
+    ],
+)
+def test_cold_rehome_cost_is_bounded_and_read_only(elapsed, expected):
+    ws = SessionWorkingSetTracker(max_keys=2)
+    ws.record_session("a", D1, 200_000, 0)
+    ws.record_session("b", D1, 10, 1)
+    before = ws.get_session("a", elapsed)
+    assert ws.cold_rehome_cost("a", D1, 300_000, elapsed, 0.5) == pytest.approx(
+        expected
+    )
+    assert ws.cold_rehome_cost("a", D2, 300_000, elapsed, 0.5) == 0
+    assert ws.cold_rehome_cost("a", D1, 0, elapsed, 0.5) == 0
+    assert ws.cold_rehome_cost("missing", D1, 300_000, elapsed, 0.5) == 0
+    assert ws.get_session("a", elapsed) == before
+    assert ws.get_rehome_credit(D1, elapsed) == 0
+    ws.record_session("c", D2, 30, elapsed)
+    assert ws.get_session("a", elapsed) == (None, 0.0)
+    assert ws.get_session("b", elapsed)[0] == D1
+
+
+@pytest.mark.unit
+def test_cold_rehome_cost_respects_shorter_prompts_and_disabled_decay():
+    ws = SessionWorkingSetTracker(credit_half_life_secs=0)
+    ws.record_session("a", D1, 100_000, 0)
+    assert ws.cold_rehome_cost("a", D1, 10_000, 180, 0.5) == 15_000
+    assert ws.cold_rehome_cost("a", D1, 10_000, 180, 0.0) == 10_000
+    ws = SessionWorkingSetTracker(half_life_secs=0)
+    ws.record_session("a", D1, 100_000, 0)
+    assert ws.cold_rehome_cost("a", D1, 100_000, 180, 0.5) == 0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("cold", D1),
+        ("recent", D2),
+        ("expired", D2),
+        ("large_gap", D2),
+        ("tiny", D2),
+        ("unknown", D2),
+        ("guardrail", D2),
+        ("unreachable", D2),
+        ("keep_pin", D2),
+        ("peer_over_guardrail", D1),
+        ("legacy", D2),
+    ],
+)
+def test_only_marginal_cold_migrations_stay_on_their_owner(case, expected):
+    clock = _ManualClock()
+    pool = PoolConfig(
+        name="decode",
+        load_metric=METRIC_KV_WEIGHTED
+        if case == "legacy"
+        else METRIC_DECODE_RESIDENT_KV,
+        num_reference_engines=8,
+        guardrails=(("num_waiting_reqs", 10.0),),
+        spillover_gate=SpilloverGate(
+            multiplier=1.25, min_load=1_000_000, min_delta=500_000
+        ),
+        keep_pin_on_spill=case == "keep_pin",
+    )
+    loads = EngineLoads(req_token_weight=0, ws_weight=0.5, clock=clock)
+    policy = SessionAffinityPolicy(
+        prefill_pool=PREFILL_POOL._replace(guardrails=()),
+        decode_pool=pool,
+        loads=loads,
+        rng=random.Random(0),
+    )
+    field = "num_active_tokens" if case == "legacy" else "num_used_tokens"
+    loads.update(D1, {field: 0.0})
+    loads.update(D2, {field: 2_000_000.0})
+    args = dict(prefill_urls=[P1], decode_urls=[D1, D2], routing_key="s")
+    assert policy.select(**args, est_tokens=200_000)[1].engine == D1
+    clock.advance({"recent": 30, "expired": 1800}.get(case, 180))
+    loads.update(
+        D1,
+        {
+            field: 3_000_000.0 if case == "large_gap" else 1_600_000.0,
+            "num_waiting_reqs": 11 if case == "guardrail" else 0,
+        },
+    )
+    loads.update(
+        D2,
+        {
+            field: 1_000_000.0,
+            "num_waiting_reqs": 11 if case == "peer_over_guardrail" else 0,
+        },
+    )
+    if case == "unreachable":
+        loads.mark_unreachable(D1)
+    tokens = {"tiny": 1000, "unknown": 0}.get(case, 200_000)
+    decision = policy.select(**args, est_tokens=tokens)[1]
+    assert decision.engine == expected
+    if expected == D1:
+        assert decision.policy == POLICY_STICKY
+        assert loads.get_session_footprint("s") == (D1, 200_000.0)
+        assert loads.get_effective(D2, METRIC_DECODE_RESIDENT_KV) == 1_000_000.0

@@ -96,6 +96,13 @@ class SpilloverGate(NamedTuple):
     min_load: float
     min_delta: float = 0.0
 
+    def should_spill(self, pinned: float, peer: float) -> bool:
+        return (
+            pinned >= self.min_load
+            and pinned > self.multiplier * peer
+            and pinned - peer >= self.min_delta
+        )
+
 
 class PoolConfig(NamedTuple):
     """Placement rules for one engine pool."""
@@ -411,6 +418,36 @@ class SessionWorkingSetTracker:
         engine, tokens, last_seen = entry
         return engine, tokens * self._decay_factor(self._decay_rate, now - last_seen)
 
+    def cold_rehome_cost(
+        self,
+        key: str,
+        pinned: str,
+        est_tokens: float,
+        now: float,
+        ws_weight: float,
+    ) -> float:
+        """Estimate extra peer load for a returning prefix without touching LRU state."""
+        entry = self._sessions.get(key)
+        if entry is None or entry[0] != pinned or self._half_life_secs <= 0:
+            return 0.0
+        _, previous, last_seen = entry
+        age = now - last_seen
+        # A recent turn can still hit on Prefill. After a working-set
+        # half-life, the previous decode worker may be the only owner left.
+        if (
+            not self._half_life_secs
+            <= age
+            < _WS_STALE_HALF_LIVES * self._half_life_secs
+        ):
+            return 0.0
+        # Sticky dispatch reserves only incremental growth. A move reserves
+        # the prefix on the destination, adds a fresh footprint and earns
+        # rehome credit. Bound the estimate by both known prompt sizes.
+        prefix = min(previous, max(0.0, float(est_tokens)))
+        retained = min(prefix, previous * self._decay_factor(self._decay_rate, age))
+        credit = prefix if self._credit_half_life_secs > 0 else 0.0
+        return credit + (1.0 + ws_weight) * retained
+
     def record_session(
         self,
         key: str,
@@ -537,6 +574,11 @@ class EngineLoads:
 
     def get_engine_working_set(self, url: str) -> float:
         return self._working_set.get_engine_working_set(url, self._clock())
+
+    def cold_rehome_cost(self, key: str, pinned: str, est_tokens: float) -> float:
+        return self._working_set.cold_rehome_cost(
+            key, pinned, est_tokens, self._clock(), self._ws_weight
+        )
 
     def record_session_footprint(
         self,
@@ -987,6 +1029,7 @@ class SessionAffinityPolicy:
             rehome_times=self._decode_rehome_times,
             urls=decode_urls,
             routing_key=routing_key,
+            est_tokens=est_tokens,
         )
         # Update pins, working-set footprints, migration credits, and re-home
         # cooldowns only after both pools accept the request (so 429s mutate
@@ -1065,6 +1108,7 @@ class SessionAffinityPolicy:
         rehome_times: OrderedDict[str, float],
         urls: List[str],
         routing_key: Optional[str],
+        est_tokens: float = 0.0,
     ) -> PoolDecision:
         candidates = self._eligible(
             pool=pool,
@@ -1085,6 +1129,7 @@ class SessionAffinityPolicy:
             references=references,
             routing_key=routing_key,
             rehome_times=rehome_times,
+            est_tokens=est_tokens,
         )
         if rejection is None:
             return self._decision(
@@ -1162,6 +1207,7 @@ class SessionAffinityPolicy:
         references: Tuple[EngineSample, ...],
         routing_key: Optional[str] = None,
         rehome_times: Optional[OrderedDict[str, float]] = None,
+        est_tokens: float = 0.0,
     ) -> Optional[str]:
         violation = self._guardrail_violation(pool=pool, url=pinned)
         if violation is not None:
@@ -1192,13 +1238,21 @@ class SessionAffinityPolicy:
         if not passing_peers:
             return None
         least_reference_load = min(passing_peers)
+        if not gate.should_spill(pinned_load, least_reference_load):
+            return None
+        # Only price a soft, permanent decode migration. Hard limits,
+        # availability and the session cooldown have already been checked.
         if (
-            pinned_load >= gate.min_load
-            and pinned_load > gate.multiplier * least_reference_load
-            and (pinned_load - least_reference_load) >= gate.min_delta
+            pool is self._decode_pool
+            and self._decode_uses_resident_kv
+            and not pool.keep_pin_on_spill
+            and routing_key is not None
+            and est_tokens > 0
         ):
-            return "primary:load"
-        return None
+            cost = self.loads.cold_rehome_cost(routing_key, pinned, est_tokens)
+            if cost and not gate.should_spill(pinned_load, least_reference_load + cost):
+                return None
+        return "primary:load"
 
     def _least_loaded_passing(
         self, *, pool: PoolConfig, samples: Tuple[EngineSample, ...]
