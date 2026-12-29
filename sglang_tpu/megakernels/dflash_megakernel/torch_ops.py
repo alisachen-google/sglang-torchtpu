@@ -124,6 +124,10 @@ def draft_config(
         b=n_req,
         block_size=block_size,
         tp=tp,
+        # Each rank has the same conv weights and input. Read one eighth of
+        # the BF16 columns and gather the deltas at the precision used by
+        # the group expansion. KV precision is independent of this projection.
+        conv_slice=tp == 8 and weight_dtype == torch.bfloat16,
         kv_dtype=_dtype_name(kv_dtype),
         weight_dtype=_dtype_name(weight_dtype),
     )
