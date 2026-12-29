@@ -298,6 +298,8 @@ class EngineOverloaded(Exception):
     """No sampled engine of a pool passes its guardrails."""
 
     def __init__(self, *, engine: str, metric: str, load: float):
+        self.engine = engine
+        self.metric = metric
         super().__init__(
             f"engine {engine} overloaded on {metric}: load={_format_load(load)}"
         )
@@ -504,6 +506,7 @@ class EngineLoads:
         clock: Callable[[], float] = time.monotonic,
     ):
         self._metrics: Dict[str, Dict[str, float]] = {}
+        self._waiters: Dict[str, Dict[asyncio.Future, None]] = {}
         # Generation-fenced pending dispatches per engine URL:
         # list of (dispatch_seq, req_count, est_tokens).
         self._pending_entries: Dict[str, List[Tuple[int, float, float]]] = {}
@@ -576,6 +579,31 @@ class EngineLoads:
             else:
                 self._pending_entries.pop(url, None)
         self._unreachable.discard(url)
+        # At most one queued request retries per sample. Waking the whole
+        # backlog on one low reading could immediately overload the engine.
+        for waiter in self._waiters.get(url, ()):
+            if not waiter.done():
+                waiter.set_result(None)
+                break
+
+    async def wait_for_update(self, url: str, *, limit: int, deadline: float) -> bool:
+        """Wait for a successful load poll, bounded by queue size and loop time."""
+        loop = asyncio.get_running_loop()
+        remaining = deadline - loop.time()
+        if remaining <= 0 or len(self._waiters.get(url, ())) >= limit:
+            return False
+        waiter = loop.create_future()
+        waiting = self._waiters.setdefault(url, {})
+        waiting[waiter] = None
+        try:
+            await asyncio.wait_for(waiter, remaining)
+            return loop.time() < deadline
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            del waiting[waiter]
+            if not waiting:
+                del self._waiters[url]
 
     def record_dispatch(
         self, url: str, *, req_count: float = 1.0, est_tokens: float = 0.0

@@ -387,7 +387,9 @@ class RouterArgs:
             "x-routing-key header to a prefill engine, spills it to a less loaded "
             "engine when the pinned one is overloaded, sends decode to the least "
             "loaded sampled engine, and answers 429 when every sampled engine is "
-            "over a load guardrail.",
+            "over a load guardrail. A sole prefill over its uncached-token limit "
+            "waits for a fresh load sample within --queue-size and "
+            "--queue-timeout-secs. Set either to zero for immediate 429.",
         )
         pd_group.add_argument(
             f"--{prefix}test-external-dp-routing",
