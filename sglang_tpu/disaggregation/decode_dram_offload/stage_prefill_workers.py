@@ -108,6 +108,7 @@ class StagePushCore:
         that picked the same branch at the same length; none when it would
         not push (not serving, no host pressure, nothing pushable, no room
         beside the pushes in flight).
+    serializes_pushes: whether even independent pushes must run one at a time.
     has_room(leaf) -> bool: whether its push can begin beside the pushes in
         flight; from the tree and those pushes alone.
     still_pushable(leaf) -> bool: from the tree alone; False also for a leaf
@@ -133,6 +134,13 @@ class StagePushCore:
 
     def at_capacity(self) -> bool:
         return len(self._pushes) >= MAX_INFLIGHT
+
+    def writes_saturated(self) -> bool:
+        # Use the same limit as has_room for the recall ballot. The
+        # verifier can serialize writes even with spare transport slots.
+        return self.at_capacity() or (
+            self.has_pushes_in_flight() and self._ops.serializes_pushes
+        )
 
     def has_pushes_in_flight(self) -> bool:
         return bool(self._pushes)
@@ -452,7 +460,7 @@ class StagePrefillWorkers:
         self.recall.votes(votes, rooms)
         # Carry this vote only alongside an evaluation. A stage never
         # changes the read order based on a local transfer completion.
-        if self.push.at_capacity() and any(
+        if self.push.writes_saturated() and any(
             key.startswith("recall=") for key in votes.all_of
         ):
             votes.all_of.add("push_full")

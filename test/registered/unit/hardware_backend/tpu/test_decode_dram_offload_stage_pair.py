@@ -1756,6 +1756,16 @@ class _StagePushOpsFixture:
 class TestStagePushOps(_StagePushOpsFixture, CustomTestCase):
     """What one stage does to its tree for a push, on a real tree."""
 
+    def test_verifier_serializes_otherwise_independent_writes(self):
+        self.ops._max_pinned_tokens = self.HOST_CAPACITY
+        (_, a), (_, b) = self.ops.pick(2)
+        self.assertFalse(self.ops.serializes_pushes)
+        self.assertTrue(self.ops.has_room(b, [a]))
+        with patch.object(self.ops, "_byte_check", MagicMock()):
+            self.assertTrue(self.ops.serializes_pushes)
+            self.assertTrue(self.ops.has_room(a))
+            self.assertFalse(self.ops.has_room(b, [a]))
+
     def test_a_push_that_began_is_not_begun_again_by_a_late_verdict(self):
         """A verdict that comes back after a gap is applied again; the tree
         says that the push of this length began."""

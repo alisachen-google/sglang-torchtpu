@@ -70,6 +70,7 @@ class _Ops:
         self.ring, self.stage = ring, stage
         self.log = []
         # Local facts the test sets.
+        self.serializes_pushes = False
         self.pick_result = None
         self.begin_ok = True
         self.outcomes = {}
@@ -421,9 +422,10 @@ class TestPush(unittest.TestCase):
 
 
 class TestRecallUnderWritePressure(unittest.TestCase):
-    def _overlap(self, writes, pages=(3, 5, 7)):
+    def _overlap(self, writes, pages=(3, 5, 7), *, serial=False):
         ring = _Ring(stages=8, lag=7, max_inflight_pages=24, context_pages=8)
         for ops in ring.ops:
+            ops.serializes_pushes = serial
             ops.pick_result = [(f"k{i}", f"leaf{i}") for i in range(writes)]
         ring.step(12)
         ring.rooms = list(range(1000, 1000 + len(pages)))
@@ -459,8 +461,22 @@ class TestRecallUnderWritePressure(unittest.TestCase):
                     self.assertEqual(stage.recall.stats["write_waits"], 1)
                     self.assertFalse(stage.recall.has_recalls_in_flight())
 
+    def test_verified_push_fills_the_only_available_slot(self):
+        ring = self._overlap(1, serial=True)
+        self.assertEqual(self._starts(ring), [1000, 1001])
+        for ops in ring.ops:
+            ops.outcomes[1] = True
+        ring.step(20)
+        self.assertEqual(self._starts(ring), [1000, 1001, 1002])
+        for stage in ring.stages:
+            self.assertEqual(stage.recall.stats["write_waits"], 1)
+
+    def test_verified_idle_stages_keep_parallel_reads(self):
+        ring = self._overlap(0, serial=True)
+        self.assertEqual(self._starts(ring), [1000, 1001, 1002])
+
     def test_available_write_slot_keeps_parallel_reads(self):
-        for writes in (0, workers.MAX_INFLIGHT - 1):
+        for writes in (0, 1, workers.MAX_INFLIGHT - 1):
             ring = self._overlap(writes)
             self.assertEqual(self._starts(ring), [1000, 1001, 1002])
             for stage in ring.stages:

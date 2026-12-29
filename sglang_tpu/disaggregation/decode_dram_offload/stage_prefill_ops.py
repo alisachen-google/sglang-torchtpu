@@ -1006,6 +1006,11 @@ class StagePushOps:
             lock(part)
         return locks
 
+    @property
+    def serializes_pushes(self) -> bool:
+        """Page verification permits just one concurrent push."""
+        return self._byte_check is not None
+
     def has_room(
         self, candidate: _Candidate, beside: Sequence[_Candidate] = ()
     ) -> bool:
@@ -1024,7 +1029,7 @@ class StagePushOps:
         others += [(other.leaf, other.num_tokens) for other in beside]
         if not others:
             return True
-        if self._byte_check is not None:
+        if self.serializes_pushes:
             # The page check digests every pushed page when a push begins, in
             # the scheduler thread: about 2 s a stage for a 139k-token branch
             # (seen), and a verdict reaches the next stage after that. Two
