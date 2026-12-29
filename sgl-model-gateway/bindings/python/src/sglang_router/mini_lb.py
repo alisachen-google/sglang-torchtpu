@@ -285,6 +285,10 @@ class MiniLoadBalancer:
         self.prefill_dp_size = None
         self.decode_dp_size = None
         if router_args.mini_lb_policy == "session_affinity":
+            self._prefill_queue_limit = router_args.queue_size
+            self._prefill_queue_timeout = min(
+                router_args.queue_timeout_secs, self.timeout
+            )
             prefill_pool, decode_pool = build_pools_from_env()
             self.affinity_policy = SessionAffinityPolicy(
                 prefill_pool=prefill_pool,
@@ -625,6 +629,39 @@ class MiniLoadBalancer:
             prefill, decode = (decision.engine for decision in decisions)
         pidx = self.prefill_urls.index(prefill)
         return prefill, self.prefill_bootstrap_ports[pidx], decode
+
+    async def select_pair_for_request(self, **kwargs):
+        """Bound admission bursts when the only prefill has no spill target.
+
+        Retry selection only after a fresh load sample. A rejected selection
+        has not pinned the request or acquired a decode lease. No bootstrap
+        or generation request is sent until both pools accept the pair.
+        """
+        start = None
+        while True:
+            try:
+                pair = self.select_pair(**kwargs)
+                if start is not None:
+                    logger.info(
+                        "[MiniLB] admitted after prefill queue wait %.3f s",
+                        asyncio.get_running_loop().time() - start,
+                    )
+                return pair
+            except EngineOverloaded as error:
+                if (
+                    self.affinity_policy is None
+                    or error.metric != "num_waiting_uncached_tokens"
+                    or self.prefill_urls != [error.engine]
+                ):
+                    raise
+                if start is None:
+                    start = asyncio.get_running_loop().time()
+                if not await self.affinity_policy.loads.wait_for_update(
+                    error.engine,
+                    limit=self._prefill_queue_limit,
+                    deadline=start + self._prefill_queue_timeout,
+                ):
+                    raise
 
     def acquire_decode_inflight(
         self, decode_server: str, *, req_count: float, est_tokens: float
@@ -1242,7 +1279,7 @@ async def _forward_to_backend(
         for _ in range(batch_size if batch_size is not None else 1)
     ]
     try:
-        prefill_server, bootstrap_port, decode_server = lb.select_pair(
+        prefill_server, bootstrap_port, decode_server = await lb.select_pair_for_request(
             routing_key=routing_key,
             room=bootstrap_rooms[0] if bootstrap_rooms else None,
             est_tokens=est_tokens,
@@ -1255,7 +1292,7 @@ async def _forward_to_backend(
             status_code=HTTPStatus.TOO_MANY_REQUESTS,
         )
 
-    # Acquire immediately after select_pair() (no intervening await) so the
+    # Acquire immediately after successful selection (no yield) so the
     # very next request observes this active decode context across the full
     # prefill + KV transfer + decode lifetime.
     decode_lease = lb.acquire_decode_inflight(

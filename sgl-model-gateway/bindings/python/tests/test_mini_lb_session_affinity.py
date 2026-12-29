@@ -1360,3 +1360,142 @@ def test_forward_to_backend_wires_est_tokens_into_decode_resident_kv(monkeypatch
     assert balancer.affinity_policy.loads.get_engine_working_set(D1) == pytest.approx(
         100_000.0
     )
+
+
+@pytest.mark.unit
+def test_single_prefill_waits_for_recovery_before_one_dispatch(monkeypatch):
+    async def run():
+        balancer = _lb([P1], [D1])
+        monkeypatch.setattr(mini_lb, "lb", balancer)
+        loads = balancer.affinity_policy.loads
+        loads.update(P1, {"num_waiting_uncached_tokens": 4_212_911})
+        requests = []
+        queued = asyncio.Event()
+        wait_for_update = loads.wait_for_update
+
+        async def signal_wait(*args, **kwargs):
+            queued.set()
+            return await wait_for_update(*args, **kwargs)
+
+        monkeypatch.setattr(loads, "wait_for_update", signal_wait)
+
+        async def serve(request, prefill, decode, **kwargs):
+            requests.append((request["bootstrap_room"], prefill, decode))
+            return mini_lb.Response(status_code=200)
+
+        monkeypatch.setattr(balancer, "generate", serve)
+        task = asyncio.create_task(
+            mini_lb._forward_to_backend({"text": "hello"}, "generate", "s")
+        )
+        await asyncio.wait_for(queued.wait(), 1)
+        queued.clear()
+        assert len(loads._waiters[P1]) == 1
+        loads.update(D1, {"num_waiting_reqs": 0})
+        await asyncio.sleep(0)
+        assert not task.done()
+        loads.update(P1, {"num_waiting_uncached_tokens": 2_000_001})
+        await asyncio.wait_for(queued.wait(), 1)
+        assert not task.done() and not requests
+        assert not loads._pending_entries and not loads._leases
+        loads.update(P1, {"num_waiting_uncached_tokens": 2_000_000})
+        response = await asyncio.wait_for(task, 1)
+        assert response.status_code == 200
+        assert len(requests) == 1 and requests[0][1:] == (P1, D1)
+        assert not loads._waiters and not loads._leases
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_prefill_queue_limit_cancellation_and_timeout(monkeypatch):
+    async def run():
+        balancer = _lb([P1], [D1])
+        monkeypatch.setattr(mini_lb, "lb", balancer)
+        balancer._prefill_queue_limit = 1
+        loads = balancer.affinity_policy.loads
+        loads.update(P1, {"num_waiting_uncached_tokens": 5_648_348})
+
+        def request():
+            return mini_lb._forward_to_backend({"text": "hello"}, "generate", "s")
+
+        waiting = asyncio.create_task(request())
+        await asyncio.sleep(0)
+        assert len(loads._waiters[P1]) == 1
+        assert (await asyncio.wait_for(request(), 1)).status_code == 429
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        assert not loads._waiters
+        balancer._prefill_queue_timeout = 0.01
+        response = await asyncio.wait_for(request(), 1)
+        assert response.status_code == 429
+        assert b"num_waiting_uncached_tokens" in response.body
+        assert not loads._waiters and not loads._pending_entries and not loads._leases
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "limit, timeout, urls", [(0, 10, [P1]), (1, 0, [P1]), (1, 10, [P1, P2])]
+)
+def test_prefill_immediate_rejection(limit, timeout, urls):
+    async def run():
+        balancer = _lb(urls, [D1])
+        balancer._prefill_queue_limit = limit
+        balancer._prefill_queue_timeout = timeout
+        loads = balancer.affinity_policy.loads
+        for url in urls:
+            loads.update(url, {"num_waiting_uncached_tokens": 2_000_001})
+        with pytest.raises(EngineOverloaded):
+            await asyncio.wait_for(balancer.select_pair_for_request(), 1)
+        assert not loads._waiters and not loads._pending_entries
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_prefill_wait_rechecks_decode_and_keeps_one_deadline():
+    async def run():
+        balancer = _lb([P1], [D1])
+        loads = balancer.affinity_policy.loads
+        loads.update(P1, {"num_waiting_uncached_tokens": 3_000_000})
+        deadlines = []
+
+        async def refresh(url, *, deadline, limit):
+            deadlines.append(deadline)
+            if len(deadlines) == 2:
+                loads.update(P1, {"num_waiting_uncached_tokens": 0})
+                loads.update(D1, {"num_waiting_reqs": 25})
+            assert len(deadlines) <= 2
+            return True
+
+        loads.wait_for_update = refresh
+        with pytest.raises(EngineOverloaded, match="num_waiting_reqs"):
+            await balancer.select_pair_for_request(routing_key="s")
+        assert len(deadlines) == 2 and deadlines[0] == deadlines[1]
+        assert not loads._pending_entries and not loads._leases
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_refresh_retries_one_waiter_at_a_time():
+    async def run():
+        balancer = _lb([P1], [D1])
+        loads = balancer.affinity_policy.loads
+        loads.update(P1, {"num_waiting_uncached_tokens": 3_000_000})
+        tasks = [
+            asyncio.create_task(balancer.select_pair_for_request(routing_key=key))
+            for key in ("first", "second")
+        ]
+        await asyncio.sleep(0)
+        assert len(loads._waiters[P1]) == 2
+        loads.update(P1, {"num_waiting_uncached_tokens": 0})
+        assert await asyncio.wait_for(tasks[0], 1) == (P1, 8998, D1)
+        assert not tasks[1].done()
+        loads.update(P1, {"num_waiting_uncached_tokens": 0})
+        assert await asyncio.wait_for(tasks[1], 1) == (P1, 8998, D1)
+        assert not loads._waiters
+
+    asyncio.run(run())
