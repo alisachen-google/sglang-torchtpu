@@ -4510,7 +4510,9 @@ class SchedulerDisaggregationDecodeMixin:
             and fence is not None
             and not self.enable_hisparse
             and get_parallel().pp_size == 1
-            and get_disagg().disaggregation_transfer_backend == "raiden"
+            # TPU argument resolution normalizes the legacy Raiden name.
+            and get_disagg().disaggregation_transfer_backend
+            in (TransferBackend.TPU_SYNC.value, "raiden")
             and get_disagg().disaggregation_decode_host_receive_threshold == 1
         )
         if prealloc_after_fence:

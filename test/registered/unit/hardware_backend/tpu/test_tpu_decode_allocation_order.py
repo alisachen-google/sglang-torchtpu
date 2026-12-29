@@ -24,7 +24,7 @@ class TestDecodeAllocationOrder(unittest.TestCase):
         blocked=False,
         tpu=True,
         nv=False,
-        backend="raiden",
+        backend="tpu-sync",
         pp=1,
         hisparse=False,
         paused=False,
@@ -137,6 +137,9 @@ class TestDecodeAllocationOrder(unittest.TestCase):
         self.assertEqual(events.count("alloc"), 1)
         self.assertNotIn("sync", events)
 
+    def test_legacy_backend_matches_resolved_backend(self):
+        self.assertEqual(self.run_steps(backend="raiden"), self.run_steps())
+
     def test_pressure_sync_includes_the_new_forward(self):
         events = self.run_steps(pressure=True)
         self.assertLess(events.index("launch"), events.index("alloc"))
@@ -173,6 +176,7 @@ class TestDecodeAllocationOrder(unittest.TestCase):
             {"tpu": False},
             {"hisparse": True},
             {"backend": "fake"},
+            {"backend": "custom"},
             {"pp": 2},
             {"fenced": False},
         ):
