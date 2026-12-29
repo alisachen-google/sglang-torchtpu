@@ -175,7 +175,6 @@ class TestBf16WeightStream(CustomTestCase):
                         tn_sub=tn_sub,
                         rows=rows,
                     )
-                ws.refill(0, t)
 
         out_b, out_s = pl.pallas_call(
             kernel,
