@@ -120,12 +120,19 @@ def _quota(cache, match, reserve: int) -> int:
     stages. Recalculate for every candidate after the preceding load pins
     its path. Device-resident ancestors are charged by load_back itself.
     """
+    return _headroom(cache, *_demand(match), reserve)
+
+
+def _demand(match) -> tuple[int, int]:
+    return int(match.host_hit_length), sum(match.window_host_hit_lengths.values())
+
+
+def _headroom(cache, need: int, window_need: int, reserve: int) -> int:
+    """Test recorded demand without touching the radix tree or its LRU."""
     allocator = cache.token_to_kv_pool_allocator
     full = getattr(allocator, "full_attn_allocator", allocator)
     window = getattr(allocator, "swa_attn_allocator", None)
     quota = int(full.available_size()) + cache.full_evictable_size() - reserve
-    need = int(match.host_hit_length)
-    window_need = sum(match.window_host_hit_lengths.values())
     if window_need:
         if window is None:
             return 0
@@ -173,6 +180,11 @@ class PPLoadAhead:
         # Requests already loaded ahead or found to need no load, by object, so a
         # retry under the same rid is a new request. Pruned to the waiting queue.
         self._tried: dict[int, Req] = {}
+        # A quota refusal happens before load_back. Retain only the two
+        # token counts, never a cached match or a node ID. The request is
+        # held in _tried until it leaves the queue, so its ID stays unique.
+        self._deferred: dict[int, tuple[int, int]] = {}
+        self.num_recovered = 0
         # This stage's completion events of the copies issued and not yet landed.
         self._events: list = []
         # The cache's receipts, replaced by a cache reset: pins of the old tree
@@ -219,6 +231,7 @@ class PPLoadAhead:
             self._receipts = self._cache.ongoing_load_back
             self._pins = []
             self._tried = {}
+            self._deferred.clear()
             self.num_resets += 1
         self._drop_pins(waiting_queue, blocked=blocked)
         loads = 0
@@ -246,6 +259,9 @@ class PPLoadAhead:
             return
         queued = {id(req) for req in waiting_queue}
         self._tried = {key: req for key, req in self._tried.items() if key in queued}
+        for key in tuple(self._deferred):
+            if key not in queued:
+                del self._deferred[key]
         kept = []
         for pin in self._pins:
             pin.age += 1
@@ -282,15 +298,27 @@ class PPLoadAhead:
         try:
             # The requests the next pass reaches first, in its order.
             for req in islice(waiting_queue, slots):
-                if id(req) in self._tried:
+                key = id(req)
+                pending = self._deferred.get(key)
+                if pending is not None:
+                    # Rematch at most once after enough logical space returns.
+                    # Re-reading the tree on every pass would change recency.
+                    if not _headroom(cache, *pending, self.reserve_tokens):
+                        # Keep scanning the same bounded queue prefix as
+                        # when this request was simply marked as tried.
+                        continue
+                    del self._deferred[key]
+                elif key in self._tried:
                     continue
-                self._tried[id(req)] = req
+                self._tried[key] = req
                 match = _host_match(cache, req)
                 if match is None:
                     continue
                 node_id = match.best_match_node
                 quota = _quota(cache, match, self.reserve_tokens)
                 if not quota:
+                    if pending is None:
+                        self._deferred[key] = _demand(match)
                     self.num_quota_skips += 1
                     self.num_declined += 1
                     # Preserve queue order. Stop at the first host hit that
@@ -302,6 +330,8 @@ class PPLoadAhead:
                 if not cache.load_back(node_id, mem_quota=quota):
                     self.num_declined += 1
                     continue
+                if pending is not None:
+                    self.num_recovered += 1
                 self._pins.append(
                     _Pin(req, node_id, cache.inc_lock_ref(node_id).to_dec_params())
                 )
@@ -333,9 +363,10 @@ class PPLoadAhead:
         delta = tuple(a - b for a, b in zip(stats, self._stats_logged))
         if any(delta):
             logger.info(
-                "PP load-ahead cumulative: quota skips %d, uncovered copy wait %.3f s",
+                "PP load-ahead cumulative: quota skips %d, uncovered copy wait %.3f s, recovered %d",
                 self.num_quota_skips,
                 self._wait_seconds,
+                self.num_recovered,
             )
             logger.info(
                 "PP load-ahead over %.0fs: loads %d / %d tok, load_back declined "
