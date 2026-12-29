@@ -31,6 +31,8 @@ import torch
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from sglang_tpu.kv_head_packing import interleave_kv, scatter_kv_ref
+
 _OP_NAME = "sglang_tpu::kv_fused_rope_write"
 
 
@@ -100,11 +102,9 @@ def _kernel(dst_ref, src_ref, len_ref, k_hbm, v_hbm, cos_hbm, sin_hbm, *rest):
                 [x1 * cos - x2 * sin, x2 * cos + x1 * sin], axis=-1
             )
             # Interleave per head into the fused pool's K/V-adjacent layout.
-            max_span_len, heads, head_dim = k.shape
-            kv = jnp.stack([rotated, v], axis=2).reshape(
-                max_span_len, 2 * heads, head_dim
-            )
+            max_span_len = k.shape[0]
             shape = out_vmem.shape
+            kv = interleave_kv(rotated, v, shape[2], shape[3], xp=jnp)
             heads_pad = shape[2] * shape[3] - kv.shape[1]
             dim_pad = shape[4] - kv.shape[2]
             if heads_pad or dim_pad:
@@ -348,20 +348,8 @@ def fused_rope_write_kv_ref(
     """
     half = cos.shape[-1]
     cos_b, sin_b = cos[:, None, :], sin[:, None, :]
-    num_tokens, heads, head_dim = k.shape[1:]
     for layer, buf in enumerate(kv_bufs):
         keys = k[layer]
         x1, x2 = keys[..., :half], keys[..., half:]
         rotated = torch.cat([x1 * cos_b - x2 * sin_b, x2 * cos_b + x1 * sin_b], dim=-1)
-        kv = torch.stack([rotated, v[layer]], dim=2).reshape(
-            num_tokens, 2 * heads, head_dim
-        )
-        packed, packing, padded_head_dim = buf.shape[2:]
-        kv = torch.nn.functional.pad(
-            kv, (0, padded_head_dim - head_dim, 0, packed * packing - 2 * heads)
-        )
-        buf.flatten(0, 1).index_copy_(
-            0,
-            loc,
-            kv.reshape(num_tokens, packed, packing, padded_head_dim).to(buf.dtype),
-        )
+        scatter_kv_ref(buf, loc, rotated, v[layer])

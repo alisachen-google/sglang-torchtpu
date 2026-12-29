@@ -54,9 +54,35 @@ from __future__ import annotations
 def _draft_pool_cls(backend: str | None):
     if backend is None:
         return None
+    from sglang_tpu.envs import envs
     from sglang_tpu.tpu_platform import _mha_kv_pool_cls
 
-    return _mha_kv_pool_cls(backend)
+    cls = _mha_kv_pool_cls(backend)
+    if envs.SGLANG_RAIDEN_DRAFT_DST_TP.get() == 0:
+        return cls
+
+    from sglang.srt.runtime_context import get_disagg, get_parallel, get_spec
+
+    from sglang_tpu.disaggregation import is_tpu_sync_transfer_backend
+    from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool, TpuPPDraftFP8KVPool
+
+    # The draft projection writes the final PP stage's pages. The generic
+    # Pallas writer supports this layout. The fused draft megakernel does not.
+    if not (
+        cls is TpuFusedMHATokenToKVPool
+        and backend == "pallas_tpu_rpa_v3"
+        and get_disagg().disaggregation_mode == "prefill"
+        and is_tpu_sync_transfer_backend(get_disagg().disaggregation_transfer_backend)
+        and get_parallel().pp_size > 1
+        and get_parallel().attn_tp_size == 1
+        and get_spec().speculative_algorithm == "DFLASH"
+        and not envs.SGLANG_TPU_DFLASH_DRAFT_MEGAKERNEL.get()
+        and not envs.SGLANG_TPU_DFLASH_FUSED_KV_WRITER.get()
+    ):
+        raise ValueError(
+            "Raiden draft destination TP requires a TP1 DFlash pipeline prefill with the standard KV writer"
+        )
+    return TpuPPDraftFP8KVPool
 
 
 def draft_mha_pool_class(original, configurator):
