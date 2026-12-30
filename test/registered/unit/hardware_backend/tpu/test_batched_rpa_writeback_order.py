@@ -127,6 +127,149 @@ class TestBatchedRpaPrefixWritebackOrdering(CustomTestCase):
                         else:
                             self.assertEqual(wb_qs, [])
 
+    def test_grouped_swa_pages_cover_the_window_and_write_once(self):
+        import dataclasses
+
+        import jax.numpy as jnp
+        import numpy as np
+
+        from sglang_tpu.attention.pallas.batched_rpa import configs, schedule
+
+        # Mixed lengths include each nonzero page phase, an aligned row,
+        # a short prefix and a sub-page prefix. Keep the last slots empty.
+        prefix = [2304, 2560, 2816, 3072, 768, 3071]
+        lengths = [3585, 1025, 512, 255, 129, 1]
+        n, pages = 8, 32
+        q = np.zeros(n, dtype=np.int32)
+        q[: len(lengths)] = lengths
+        kv = q.copy()
+        kv[: len(prefix)] += prefix
+        cu = np.cumsum([0, *q], dtype=np.int32)
+        with _tpu7x_cpu_context():
+            cfg = configs.RpaConfigs(
+                model=configs.ModelConfigs(
+                    num_q_heads=16,
+                    num_kv_heads=2,
+                    head_dim=64,
+                    sliding_window=2048,
+                    sm_scale=64**-0.5,
+                    soft_cap=None,
+                    mask_value=-1e30,
+                ),
+                serve=configs.ServingConfigs(
+                    num_seqs=n,
+                    num_page_indices=n * pages,
+                    total_q_tokens=8192,
+                    dtype_q=jnp.dtype(jnp.bfloat16),
+                    dtype_kv=jnp.dtype(jnp.float8_e4m3fn),
+                    dtype_out=jnp.dtype(jnp.bfloat16),
+                    page_size=256,
+                    scale_q=None,
+                    scale_k=1.0,
+                    scale_v=1.0,
+                    kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+                    kv_cache_row0=0,
+                    skip_zero_roll_stitch=True,
+                ),
+                block=configs.BlockSizes(
+                    bq_sz=512,
+                    bq_c_sz=128,
+                    bkv_sz=1024,
+                    batch_size=1,
+                    n_buffer=3,
+                ),
+                mode=configs.RpaCase.MIXED,
+                vmem_limit_bytes=64 * 1024 * 1024,
+            )
+            self.assertTrue(schedule.use_swa_page_phase(cfg))
+            for changes in (
+                dict(kv_cache_row0=None),
+                dict(cp_group_size=2),
+                dict(cache_only=True),
+                dict(skip_kv_write=True),
+                dict(page_size=1),
+            ):
+                with self.subTest(**changes):
+                    other = dataclasses.replace(
+                        cfg, serve=dataclasses.replace(cfg.serve, **changes)
+                    )
+                    self.assertFalse(schedule.use_swa_page_phase(other))
+            for sw in (None, 1536):
+                other = dataclasses.replace(
+                    cfg, model=dataclasses.replace(cfg.model, sliding_window=sw)
+                )
+                self.assertFalse(schedule.use_swa_page_phase(other))
+            for bq, bkv in ((512, 256), (1024, 512)):
+                other = dataclasses.replace(
+                    cfg, block=dataclasses.replace(cfg.block, bq_sz=bq, bkv_sz=bkv)
+                )
+                self.assertFalse(schedule.use_swa_page_phase(other))
+            sched = schedule.generate_rpa_metadata(
+                jnp.asarray(cu),
+                jnp.asarray(kv),
+                jnp.array([len(lengths)] * 3, jnp.int32),
+                cfgs=cfg,
+                interpret=True,
+            )
+            steps = int(np.asarray(sched.actual_steps)[0])
+            self.assertLessEqual(steps, cfg.max_schedule_steps)
+            expected = []
+            final = {}
+            for s, (p, count) in enumerate(zip(prefix, lengths)):
+                origin = p % 1024 if p >= 2048 and p % 256 == 0 else 0
+                for j in range(0, count, 512):
+                    first = max(p + j - 2047, 0)
+                    stop = p + min(count, j + 512)
+                    # Enumerate intersecting KV blocks directly, independent of
+                    # the production divisions for the loop's lower/upper bounds.
+                    for start in range(origin, p + count, 1024):
+                        if first >= start + 1024 or stop <= start:
+                            continue
+                        expected.append((s, j // 512, start))
+                        if start + 1024 > p:
+                            final[(s, start)] = j // 512
+            # Check the encoded SeqAlongLaneDmaNew buffer consumed on device.
+            dma_new = np.asarray(sched.dma_kv_new.data).reshape(
+                -1, 1, cfg.bkv_p_new, sched.dma_kv_new.struct_size
+            )
+            actual = []
+            writes = []
+            for t in range(steps):
+                s = int(sched.s_idx[t, 0])
+                if s < 0:
+                    continue
+                j = int(sched.q_idx[t, 0])
+                start = int(sched.k_idx[t, 0]) * 256
+                actual.append((s, j, start))
+                self.assertEqual(
+                    bool(sched.do_writeback[t, 0]), final.get((s, start)) == j
+                )
+                reads = []
+                for i in range(cfg.bkv_p_cache):
+                    src, _, valid = sched.get_dma_kv_cache(t, 0, i)
+                    if int(valid):
+                        reads.append(int(src))
+                self.assertEqual(
+                    reads,
+                    [
+                        s * pages + x // 256
+                        for x in range(start, min(start + 1024, prefix[s]), 256)
+                    ],
+                )
+                if sched.do_writeback[t, 0]:
+                    for _, _, dest, _, flags in dma_new[t, 0]:
+                        if flags & 2:
+                            writes.append(int(dest))
+            self.assertEqual(actual, expected)
+            self.assertCountEqual(
+                writes,
+                [
+                    s * pages + x
+                    for s, (p, count) in enumerate(zip(prefix, lengths))
+                    for x in range(p // 256, (p + count + 255) // 256)
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
