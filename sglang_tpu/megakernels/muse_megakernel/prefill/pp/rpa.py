@@ -10,8 +10,37 @@ import functools
 import jax
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.attention.pallas.batched_rpa import kernel, schedule
+from sglang_tpu.attention.pallas.batched_rpa import (
+    configs,
+    kernel,
+    schedule,
+    transposed,
+)
 from sglang_tpu.megakernels.muse_megakernel.prefill.sptp import rpa as sprpa
+
+
+def _global_query_blocks(cfgs: configs.RpaConfigs) -> configs.BlockSizes:
+    """Pair two independent query tiles without changing the KV reduction."""
+    block = cfgs.block
+    if (
+        cfgs.model.sliding_window is not None
+        or not cfgs.serve.no_max
+        or not cfgs.use_transposed
+    ):
+        return block
+
+    # A pair spans four lane vectors. Keep every partial-query group and
+    # static triangular mask boundary aligned to the wider compute tile.
+    lanes = pltpu.get_tpu_info().num_lanes
+    width = block.bq_c_sz * 2
+    if (
+        block.bq_c_sz * cfgs.aligned_num_q_heads_per_kv_head != 2 * lanes
+        or block.bq_sz % width
+        or (cfgs.serve.transposed_tri and transposed.TRI_CHUNK % width)
+        or (cfgs.serve.skip_pad_q and transposed.skip_group_tokens(cfgs) % width)
+    ):
+        return block
+    return dataclasses.replace(block, bq_c_sz=width)
 
 
 @functools.partial(
@@ -81,6 +110,7 @@ def rpa_group(
     )
     cfgs = dataclasses.replace(
         cfgs,
+        block=_global_query_blocks(cfgs),
         serve=dataclasses.replace(
             cfgs.serve,
             kv_cache_row0=head0,
