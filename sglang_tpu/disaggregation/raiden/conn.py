@@ -1049,6 +1049,10 @@ class RaidenKVManager(
     def _drain_engine_serialized(self) -> None:
         if self._pipeline is not None:
             sent, received, failed = self._pipeline.poll()
+            # Each PP receiver polls the pipeline. Most polls have no
+            # terminal rooms to publish to the manager or the profiler.
+            if not (sent or received or failed):
+                return
             with self._state_lock:
                 newly_sent = sent - self._completed_send
                 newly_received = received - self._completed_recv

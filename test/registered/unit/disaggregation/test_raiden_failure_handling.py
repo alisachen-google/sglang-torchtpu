@@ -159,6 +159,60 @@ def _populate_send_state(mgr, room):
     mgr._prefill.reshard_finalized.add(room)
 
 
+class TestPipelineReports(unittest.TestCase):
+    def setUp(self):
+        self.mgr = _decode_manager()
+        self.mgr._completed_send = set()
+        self.mgr._pipeline = Mock()
+        self.mgr.dram_offload_channel = Mock()
+        self.mgr._transfer_trace_meta = {"17": (17, 42)}
+        self.mgr._emit_settled_trace_spans = Mock()
+
+    def test_empty_poll_still_drains_reads_and_keeps_pending_trace(self):
+        mgr = self.mgr
+        mgr._pipeline.poll.return_value = (set(), set(), set())
+        mgr._completed_recv.add("12")
+        mgr._failed.add("13")
+        mgr._drain_engine()
+        mgr.dram_offload_channel.drain_host_reads.assert_called_once_with()
+        mgr._pipeline.poll.assert_called_once_with()
+        self.assertEqual(mgr._completed_recv, {"12"})
+        self.assertEqual(mgr._failed, {"13"})
+        self.assertEqual(mgr._transfer_trace_meta, {"17": (17, 42)})
+        mgr._emit_settled_trace_spans.assert_not_called()
+
+    def test_listener_poll_does_not_consume_the_next_transfer(self):
+        mgr = self.mgr
+        mgr._pipeline.poll.side_effect = [
+            (set(), set(), set()),
+            (set(), {"17"}, set()),
+        ]
+        self.assertTrue(mgr._try_drain_engine())
+        mgr.dram_offload_channel.drain_host_reads.assert_not_called()
+        mgr._drain_engine()
+        self.assertEqual(mgr._pipeline.poll.call_count, 2)
+        self.assertEqual(mgr._completed_recv, {"17"})
+        self.assertEqual(mgr._transfer_trace_meta, {})
+        mgr._emit_settled_trace_spans.assert_called_once_with(
+            sent=set(), received={"17"}, trace_meta={"17": (17, 42)}
+        )
+
+    def test_failure_only_report_stays_visible_to_both_tables(self):
+        mgr = self.mgr
+        mgr._pipeline.poll.return_value = (set(), set(), {"17"})
+        mgr._drain_engine()
+        self.assertEqual(mgr._native_failed, {"17"})
+        self.assertEqual(mgr._failed, {"17"})
+        self.assertEqual(mgr._transfer_trace_meta, {})
+
+    def test_send_only_report_reaches_the_producer(self):
+        mgr = _prefill_manager()
+        mgr._pipeline = Mock()
+        mgr._pipeline.poll.return_value = ({"19"}, set(), set())
+        mgr._drain_engine()
+        self.assertEqual(mgr._completed_send, {"19"})
+
+
 class TestPrefillAbortHandling(unittest.TestCase):
     def test_dispatch_rejects_missing_or_invalid_tags(self):
         mgr = _prefill_manager()
