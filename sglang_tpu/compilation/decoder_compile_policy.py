@@ -12,8 +12,6 @@ from typing import Any, ClassVar, Literal
 import msgspec
 import torch
 import tqdm
-from torch.utils._pytree import tree_leaves
-
 from sglang.srt.compilation import torch_compile_bundle
 from sglang.srt.compilation.support_torch_compile import DecoderCompilePolicy
 from sglang.srt.environ import envs
@@ -53,6 +51,8 @@ from sglang.srt.state_capturer.base import BaseDeviceCache
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils.common import round_up
+from torch.utils._pytree import tree_leaves
+
 from sglang_tpu._logging import get_logger
 from sglang_tpu.compilation import aot_fast_runtime_wrapper
 from sglang_tpu.compilation.attention_rank_inputs import (
@@ -253,6 +253,8 @@ def _materialize_out(out: Any, attn_backend: Any, token_to_kv_pool: Any) -> None
             "next_token_global_top_k_logits",
             "next_token_global_top_k_token_ids",
             "next_draft_tokens",
+            "last_hidden_states",
+            "hidden_states",
         ):
             value = getattr(out, field, None)
             if isinstance(value, torch.Tensor):
@@ -1561,6 +1563,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
 
     def _warmup_host_padding(self) -> None:
         from sglang.srt.arg_groups.overrides import resolving_view
+
         from sglang_tpu.compilation.host_padding_warmup import (
             warmup_host_relay,
             warmup_sequence_lengths,

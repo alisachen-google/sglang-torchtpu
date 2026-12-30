@@ -11,17 +11,19 @@ Not supported: LiLiCorr, Domino projector and trained mask embeddings
 
 from __future__ import annotations
 
+import dataclasses
 import gc
 import os
 from collections.abc import Callable
 from typing import cast
 
 import torch
-from torch import nn
-
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.cache_controller import BatchDoneCounter
+from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.models.dflash import (
     DFlash2DraftModel,
     DFlashDraftModel,
@@ -32,11 +34,13 @@ from sglang.srt.models.dspark import (
     gather_and_crop_vocab,
     project_through_lm_head,
 )
-from sglang.srt.runtime_context import get_disagg, get_parallel, get_spec
+from sglang.srt.runtime_context import get_disagg, get_parallel, get_schedule, get_spec
 from sglang.srt.speculative.dflash_utils import (
     DFlashDraftConfig,
     parse_dflash_draft_config,
 )
+from torch import nn
+
 from sglang_tpu._logging import get_logger
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental import pd_decode_draft_prefill
@@ -56,12 +60,18 @@ from sglang_tpu.experimental.speculative.block_draft_worker import (
     TpuBlockDraftWorker,
     target_input_embedding,
 )
+from sglang_tpu.experimental.speculative.draft_worker import TpuDraftWorker
 from sglang_tpu.experimental.speculative.spec_ops import select_block_step
 from sglang_tpu.experimental.speculative.spec_types import (
     TpuSpecVerifyInput,
     VerifyRows,
 )
 from sglang_tpu.experimental.speculative.spec_utils import pad_rows, padded_h2d
+from sglang_tpu.megakernels.dflash2_megakernel import (
+    DFlash2Megakernel,
+    is_dflash2_megakernel_enabled,
+    resolve_simulate_mode,
+)
 
 logger = get_logger(__name__)
 
@@ -280,6 +290,69 @@ class TpuDflashDraftWorker(TpuBlockDraftWorker):
         draft_model.lm_head = unwrap_lora_layer(target_model.lm_head)
         if should_prune_prefill_unused_dflash_weights():
             prune_prefill_unused_dflash_weights(draft_model)
+
+    def alloc_memory_pool(
+        self,
+        memory_pool_config: MemoryPoolConfig | None = None,
+        req_to_token_pool: ReqToTokenPool | None = None,
+        token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator | None = None,
+    ) -> None:
+        if not is_dflash2_megakernel_enabled():
+            super().alloc_memory_pool(
+                memory_pool_config=memory_pool_config,
+                req_to_token_pool=req_to_token_pool,
+                token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            )
+            return
+        assert memory_pool_config is not None and req_to_token_pool is not None
+        if get_disagg().disaggregation_mode == "decode":
+            # In PD decode, Raiden transfers prefill's draft KV into this pool
+            # at the target SWA/full slots; keep the full configured geometry so
+            # Raiden transfers land verbatim before DFlash2Megakernel ingests them.
+            super().alloc_memory_pool(
+                memory_pool_config=memory_pool_config,
+                req_to_token_pool=req_to_token_pool,
+                token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            )
+        else:
+            # The fused DFlash2 megakernel owns a unified per-request FP8 KV ring;
+            # allocate only a minimal placeholder XLA draft pool so runner invariants
+            # (init_attention_backends, retraction_draft_kv_pools) stay intact without
+            # reserving gigabytes of unused XLA draft KV HBM.
+            page_size = max(1, int(get_schedule().page_size))
+            # TPU hybrid-SWA pool sizing enforces an 8-page minimum (2048 tokens at
+            # page_size=256), which costs only ~2.5 MiB for 5-layer FP8 draft KV.
+            min_tokens = max(8 * page_size, 2048)
+            min_config = dataclasses.replace(
+                memory_pool_config,
+                max_total_num_tokens=min_tokens,
+                full_max_total_num_tokens=(
+                    min_tokens
+                    if memory_pool_config.full_max_total_num_tokens is not None
+                    else None
+                ),
+                swa_max_total_num_tokens=(
+                    min_tokens
+                    if memory_pool_config.swa_max_total_num_tokens is not None
+                    else None
+                ),
+                dflash_draft_follows_swa=False,
+            )
+            TpuDraftWorker.alloc_memory_pool(
+                self,
+                memory_pool_config=min_config,
+                req_to_token_pool=req_to_token_pool,
+                token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            )
+        max_reqs = int(req_to_token_pool.req_to_token.shape[0])
+        self.dflash2_megakernel = DFlash2Megakernel.from_models(
+            draft_model=self._dflash_model,
+            target_model=cast(nn.Module, self._target_runner.model),
+            mask_token_id=self.mask_token_id,
+            max_reqs=max_reqs,
+            block_verification=tpu_envs.SGLANG_TPU_SPEC_BLOCK_VERIFICATION.get(),
+            simulate_mode=resolve_simulate_mode(),
+        )
 
     def sample_drafts(
         self,
@@ -559,6 +632,16 @@ def _step_kernel_flags(
     """(draft megakernel, fused KV writer) as set, after rejecting what they do not serve."""
     draft_megakernel = tpu_envs.SGLANG_TPU_DFLASH_DRAFT_MEGAKERNEL.get()
     fused_kv_writer = tpu_envs.SGLANG_TPU_DFLASH_FUSED_KV_WRITER.get()
+    if is_dflash2_megakernel_enabled() and (
+        draft_megakernel
+        or fused_kv_writer
+        or tpu_envs.SGLANG_TPU_DFLASH_FUSED_HEAD_TOPK.get()
+        or tpu_envs.SGLANG_TPU_DFLASH_FP8_DRAFT.get()
+    ):
+        raise ValueError(
+            "Select either the complete DFlash2 megakernel or the separate "
+            "draft step, KV writer, head and weight conversion options."
+        )
     if tpu_envs.SGLANG_TPU_DFLASH_FUSED_HEAD_TOPK.get() != draft_megakernel:
         raise NotImplementedError(
             "SGLANG_TPU_DFLASH_FUSED_HEAD_TOPK is the draft megakernel's candidate "

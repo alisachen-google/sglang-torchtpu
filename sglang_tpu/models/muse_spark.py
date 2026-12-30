@@ -25,8 +25,6 @@ import os
 from typing import Iterable, List, Optional, Tuple
 
 import torch
-from torch import nn
-
 from sglang.srt.configs.muse_spark import MuseSparkConfig, MuseSparkTextConfig
 from sglang.srt.distributed import (
     tensor_model_parallel_all_gather,
@@ -39,7 +37,7 @@ from sglang.srt.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
-from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -57,6 +55,8 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import get_exec, get_parallel, process_model_config
+from torch import nn
+
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.expert_loading import _wait_for
 from sglang_tpu.fp8_moe import _clear_replaced_param, _free_replaced_storage
@@ -413,6 +413,7 @@ class _HostQuantizedFp8MoEMethod(TpuFp8MoEMethod):
 
     def process_weights_after_loading(self, layer: nn.Module) -> None:
         from sglang.srt.layers.moe import get_moe_runner_backend
+
         from sglang_tpu.fp8_moe import prepare_tpu_fp8_moe_weights
 
         prepare_tpu_fp8_moe_weights(
@@ -1057,6 +1058,19 @@ class MuseSparkForConditionalGeneration(nn.Module):
     def get_attention_sliding_window_size(self) -> Optional[int]:
         return self.text_config.sliding_window - 1
 
+    def skip_target_verify_lm_head(self, forward_batch: ForwardBatch) -> bool:
+        """True when the DFlash2 megakernel computes target verify ``lm_head`` itself.
+
+        Returning post-norm ``last_hidden_states`` + captured ``hidden_states`` lets
+        the target verify forward skip its full-vocab GEMM and all-gather.
+        """
+        return (
+            tpu_envs.SGLANG_TPU_DFLASH2_MEGAKERNEL.get()
+            and self.pp_group.world_size == 1
+            and self.capture_aux_hidden_states
+            and forward_batch.forward_mode.is_target_verify()
+        )
+
     @torch.no_grad()
     def forward(
         self,
@@ -1088,6 +1102,12 @@ class MuseSparkForConditionalGeneration(nn.Module):
                     else ()
                 ),
             )
+            if self.skip_target_verify_lm_head(forward_batch):
+                return LogitsProcessorOutput(
+                    next_token_logits=None,
+                    hidden_states=aux_hidden_states,
+                    last_hidden_states=hidden_states,
+                )
             return self.logits_processor(
                 input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
             )
@@ -1110,6 +1130,12 @@ class MuseSparkForConditionalGeneration(nn.Module):
         aux_hidden_states = None
         if self.capture_aux_hidden_states:
             hidden_states, aux_hidden_states = hidden_states
+        if self.skip_target_verify_lm_head(forward_batch):
+            return LogitsProcessorOutput(
+                next_token_logits=None,
+                hidden_states=aux_hidden_states,
+                last_hidden_states=hidden_states,
+            )
         return self.logits_processor(
             input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
         )

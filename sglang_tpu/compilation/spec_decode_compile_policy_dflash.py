@@ -9,7 +9,6 @@ from typing import Any
 import msgspec
 import torch
 import torch.nn.functional as F
-
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.linear import LinearBase
@@ -24,6 +23,7 @@ from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_utils import parse_dflash_draft_config
 from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
 from sglang.srt.speculative.spec_info import SpecInput, SpecPaddingState
+
 from sglang_tpu._logging import get_logger
 from sglang_tpu.compilation.compiled_forward_shim import (
     _REAL_B_KEY,
@@ -169,6 +169,10 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
 
     def _rewrite_draft_layers(self) -> None:
         """Swap draft layers for their TPU decode variants before the forward is traced."""
+        if tpu_envs.SGLANG_TPU_DFLASH2_MEGAKERNEL.get():
+            # The DFlash2 Pallas megakernel packs draft weights directly from the
+            # original BF16 modules; rewriting them would double-quantize.
+            return
         from sglang.srt.environ import envs
         from sglang.srt.runtime_context import get_parallel
 
@@ -213,6 +217,7 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
                 num_bf16,
             )
         from sglang.srt.runtime_context import get_parallel
+
         from sglang_tpu.twoshot_all_reduce import install_twoshot_all_reduce
 
         logger.info(
