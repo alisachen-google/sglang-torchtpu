@@ -36,6 +36,17 @@ class TestMusePPRouteGather(CustomTestCase):
                         )
                         np.testing.assert_array_equal(actual, x[idx])
 
+    def test_dma_address_bounds(self):
+        x = jnp.arange(16 * 128, dtype=jnp.uint32).reshape(16, 128)
+        values = (0, -1, -16, -17, 15, 16, 17, -(2**31), 2**31 - 1)
+        src = jnp.asarray((values * 5)[:40], dtype=jnp.int32)
+        expected = x[src]
+        with pltpu.force_tpu_interpret_mode(
+            pltpu.InterpretParams(detect_races=True, dma_execution_mode="on_wait")
+        ):
+            actual = _gather_dma(x, src, tile=8, unroll=4)
+        np.testing.assert_array_equal(actual, expected)
+
     def test_routing_order(self):
         # Include the scale words and arbitrary bit patterns in the check.
         rng = np.random.default_rng(97)
@@ -46,7 +57,9 @@ class TestMusePPRouteGather(CustomTestCase):
         with pltpu.force_tpu_interpret_mode(
             pltpu.InterpretParams(detect_races=True, dma_execution_mode="on_wait")
         ):
-            actual = gather_packed_rows(jnp.asarray(x), jnp.asarray(sources))
+            actual = _gather_dma(
+                jnp.asarray(x), jnp.asarray(sources), tile=128, unroll=16
+            )
             np.testing.assert_array_equal(actual, x[sources])
 
     def test_reference_for_ineligible_segments(self):
@@ -63,15 +76,30 @@ class TestMusePPRouteGather(CustomTestCase):
                 src = jnp.arange(count, dtype=jnp.int32) % rows
                 np.testing.assert_array_equal(gather_packed_rows(x, src), x[src])
 
+    def test_smaller_prefill_keeps_both_original_gathers(self):
+        for rows in (1024, 2048, 4096):
+            for count in (4096, rows * 8 - 4096):
+                with self.subTest(rows=rows, count=count):
+                    traced = jax.make_jaxpr(gather_packed_rows)(
+                        jax.ShapeDtypeStruct((rows, 1152), jnp.uint32),
+                        jax.ShapeDtypeStruct((count,), jnp.int32),
+                    )
+                    self.assertNotIn(
+                        "pallas_call", [e.primitive.name for e in traced.jaxpr.eqns]
+                    )
+
     def test_dispatch_at_serving_shapes(self):
-        for count in (4096, 12288, 28672, 61440, 65536, 65664):
+        for count in (4096, 12288, 28672, 32768, 32896, 61440, 65536, 65664):
             with self.subTest(count=count):
                 traced = jax.make_jaxpr(gather_packed_rows)(
                     jax.ShapeDtypeStruct((8192, 1152), jnp.uint32),
                     jax.ShapeDtypeStruct((count,), jnp.int32),
                 )
                 calls = [e.primitive.name for e in traced.jaxpr.eqns]
-                self.assertEqual(calls.count("pallas_call"), int(count <= 65536))
+                self.assertEqual(
+                    calls.count("pallas_call"),
+                    int(32768 <= count <= 65536 and count % 256 == 0),
+                )
 
 
 if __name__ == "__main__":

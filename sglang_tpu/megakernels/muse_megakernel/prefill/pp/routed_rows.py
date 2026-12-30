@@ -17,7 +17,10 @@ def gather_packed_rows(packed: jax.Array, indices: jax.Array) -> jax.Array:
     """
     rows, width = packed.shape
     (count,) = indices.shape
-    tile = 128
+    tile = 256
+    # Restrict DMA to the large tail of expert dispatch. In particular,
+    # the first segment and the entire smaller buckets stay on the array
+    # gather. Keep the route table between 128 and 256 KiB in scalar memory.
     if (
         packed.dtype != jnp.uint32
         or indices.dtype != jnp.int32
@@ -25,20 +28,20 @@ def gather_packed_rows(packed: jax.Array, indices: jax.Array) -> jax.Array:
         or not width
         or rows < tile
         or count % tile
-        or count < 3 * tile
-        or indices.nbytes > 256 * 1024
+        or not 128 * 1024 <= indices.nbytes <= 256 * 1024
         or 3 * tile * width * packed.dtype.itemsize > 4 * 1024 * 1024
     ):
         return packed[indices]
-    return _gather_dma(packed, indices, tile=tile, unroll=8)
+    return _gather_dma(packed, indices, tile=tile, unroll=16)
 
 
 def _gather_dma(packed, indices, *, tile, unroll):
     """Stage three tiles so HBM reads can overlap the preceding block write."""
     count = indices.size
-    width = packed.shape[1]
+    rows, width = packed.shape
     slots = 3
     blocks = count // tile
+    assert rows >= tile and indices.dtype == jnp.int32
     assert blocks >= slots and count % tile == tile % unroll == 0
 
     def kernel(ids, x, y, buf, reads, writes):
@@ -48,7 +51,12 @@ def _gather_dma(packed, indices, *, tile, unroll):
             def group(g, _):
                 for offset in range(unroll):
                     row = g * unroll + offset
-                    src = ids[i * tile + row]
+                    # Unlike array indexing a DMA cannot clip out-of-range
+                    # addresses. Normalize negative indices and clamp at the
+                    # address calculation, including during scratch launches.
+                    idx = ids[i * tile + row]
+                    idx = jnp.where(idx < 0, idx + rows, idx)
+                    src = jnp.clip(idx, 0, rows - 1)
                     pltpu.make_async_copy(
                         x.at[pl.ds(src, 1)],
                         buf.at[slot, pl.ds(row, 1)],
