@@ -77,6 +77,7 @@ from sglang_tpu.experimental.speculative.spec_ops import (
     accept_real_draft_step,
     accept_real_draft_top_k_step,
     build_draft_block_inputs,
+    dense_logits,
     select_block_step,
     select_verify_rows,
 )
@@ -855,7 +856,13 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 f"verify_plan carries {maps} maps, expected {self._verify_plan_maps()}"
             )
         state = bucket.state
-        if self._draft_megakernel and self._step_kernels_serve(bucket):
+        # Filtering the target changes how we verify the drafted tokens,
+        # not how we walk the draft lattice. Only the commit is restricted
+        # to greedy and candidate-only verification.
+        if (
+            self._draft_megakernel
+            and state.seq_lens.shape[0] <= self._step_kernel_max_bs
+        ):
             return self._draft_step_rows(bucket, verify_input, maps)
         step = select_block_step(
             verify_input.verify_plan,
@@ -878,14 +885,8 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         if self._block_draft_worker.kv_ring is not None:
             super().warmup_step_rows(padded_bs, width)
 
-    def _step_kernels_serve(self, bucket: BucketState) -> bool:
-        """Whether the draft step and the fused commit run this bucket.
-
-        They are built up to a largest batch bucket, and they draft and accept on
-        the selector's candidates: an all-greedy bucket, or one whose sampled rows
-        all take the candidate accept. A larger bucket, or one sampled over the
-        dense vocabulary, keeps the unfused programs, warmed as before.
-        """
+    def _can_fuse_commit(self, bucket: BucketState) -> bool:
+        """The fused commit accepts greedy rows or a bounded set of candidates."""
         return bucket.state.seq_lens.shape[0] <= self._step_kernel_max_bs and (
             bucket.temperatures is None
             or bucket.top_ks is None
@@ -936,14 +937,25 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             self._parity_steps_left -= 1
             self._log_draft_parity(bucket, verify_input, maps, step, greedy=greedy)
         # No confidence budget yet: every bucket verifies all gamma drafts.
+        candidates = None
+        logits = None
+        if not greedy:
+            if bucket.target_candidates:
+                candidates = (step.candidate_ids, step.candidate_logits)
+            else:
+                # Reconstruct exactly the distribution used to sample each
+                # token. The ordinary verifier applies all requested filters.
+                logits = dense_logits(
+                    step.candidate_ids,
+                    step.candidate_logits,
+                    self.target_worker.model_runner.model_config.vocab_size,
+                )
         self._step_draft_result = DraftResult(
             draft_tokens=step.draft_tokens,
-            draft_logits=None,
+            draft_logits=logits,
             num_verify_drafts=self._all_drafts[padded_bs],
             verify_tokens=step.verify_tokens,
-            draft_candidates=(
-                None if greedy else (step.candidate_ids, step.candidate_logits)
-            ),
+            draft_candidates=candidates,
         )
         return step.rows[0]
 
@@ -1026,7 +1038,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         draft_result: DraftResult,
         logits_output: LogitsProcessorOutput,
     ) -> AcceptResult:
-        if not (self._fused_kv_writer and self._step_kernels_serve(bucket)):
+        if not (self._fused_kv_writer and self._can_fuse_commit(bucket)):
             self._step_kv_fence_tail = None
             return super()._accept(bucket, draft_result, logits_output)
         # One host draw per step, as the unfused accept takes.
@@ -1268,6 +1280,14 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         if draft_result is None:
             # Only the fused commit is on: drafts shaped like the draft forward's.
             draft_result = self._warmup_draft_result(bucket)
+        elif sampled:
+            # Warm the scatter once per shape using the actual step outputs.
+            assert draft_result.draft_candidates is not None
+            warmup_compiled_op(
+                dense_logits,
+                *draft_result.draft_candidates,
+                self.target_worker.model_runner.model_config.vocab_size,
+            )
         if self._fused_kv_writer:
             self._fused_commit(
                 bucket,
