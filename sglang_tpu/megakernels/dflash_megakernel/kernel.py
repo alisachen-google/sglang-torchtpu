@@ -654,7 +654,7 @@ def _swa_attention(
 
     Each request's 4 block tokens x 8 Q heads form a single [32, 128] query
     matrix sharing 1 KV head. Cached SWA context pages stream through a
-    double-buffered 4-page (1024-token) KV ring with cross-request and
+    double-buffered KV ring with cross-request and
     cross-layer prefetching; the request's own 4 block K/V rows attend
     directly from VMEM (is_causal=False, zero HBM KV write).
     """
@@ -663,7 +663,7 @@ def _swa_attention(
     q_blk = cfg.block_size
     ps = cfg.page_size
     cp = cfg.kv_chunk_pages
-    cpt = cp * ps  # 1024 tokens per chunk
+    cpt = cp * ps
     win = cfg.sliding_window
     max_pg = cfg.max_pages_per_req
     sm_scale_log2 = jnp.float32((hd**-0.5) * LOG2E)
@@ -750,7 +750,7 @@ def _swa_attention(
             other_slot = 1 - slot
 
             # Prefetch next chunk of this request, OR request j+1's first chunk when on
-            # the last chunk of request j so req j+1 hides under all 4 pages of compute.
+            # the last chunk of request j to overlap the prefetch with its compute.
             @pl.when(ci_rel + 1 < n_ch)
             def _prefetch_same():
                 start_chunk(kv_hbm, j, ci + 1, other_slot)
@@ -761,7 +761,7 @@ def _swa_attention(
                 def _prefetch_next_req():
                     start_chunk(kv_hbm, j + 1, fc_nxt, other_slot)
 
-            # Wait all 4 pages upfront, then unpack K before Q@K^T and V only after exp2.
+            # Wait for the chunk, then unpack K before Q@K^T and V only after exp2.
             def consume_slot(s: int):
                 wait_chunk(kv_hbm, j, ci, s)
                 m_cur, l_cur, a_cur = m, lsum, acc
