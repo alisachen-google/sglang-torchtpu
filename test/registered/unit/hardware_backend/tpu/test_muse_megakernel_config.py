@@ -3836,6 +3836,28 @@ def test_fp4_qblock_ffn_staged_y_stage_refs_and_strip8_pack_bit_exact(y_quant: i
     np.testing.assert_array_equal(np.asarray(yp_halves), np.asarray(yp_ref))
 
 
+@pytest.mark.parametrize("count", [1, 2, 3, 4])
+def test_p4_routes_repeat_last_live_destination(count: int):
+    """Keep both the gathered token row and the slot for delayed scatter."""
+    import jax
+    import jax.numpy as jnp
+
+    from sglang_tpu.megakernels.muse_megakernel.decode.tp.tiled_moe import _p4_routes
+
+    # Cross a route table row boundary. The next expert starts immediately
+    # after the last live route, and its first row must never fill padding.
+    routes = [15, 17, 4, 30, 11]
+    table = jnp.full((256,), -1, dtype=jnp.int32).at[127:132].set(jnp.array(routes))
+
+    @jax.jit
+    def gather(perm, offset, size):
+        return jnp.stack(_p4_routes(perm.__getitem__, offset, size))
+
+    indices = gather(table, jnp.int32(127), jnp.int32(count))
+    expected = routes[:count] + [routes[count - 1]] * (4 - count)
+    np.testing.assert_array_equal(indices, expected)
+
+
 @pytest.mark.parametrize("vec_route", [False, True])
 @pytest.mark.parametrize("name", ["uniq", "ex_cnt", "ex_off", "perm", "blk_end"])
 def test_make_fast_rget_matches_2d_route_s(vec_route: bool, name: str):
