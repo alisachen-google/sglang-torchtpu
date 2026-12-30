@@ -302,6 +302,7 @@ class TpuSpecWorker(BaseSpecWorker):
     supports_additive_penalties = False
     # Whether the family serves SGLANG_TPU_SPEC_STEPS_BY_RUNNING.
     supports_draft_step_schedule = False
+    _block_verification = False
     # Draft steps by running requests (adaptive_steps); None drafts num_drafts every step.
     _step_schedule: DraftStepSchedule | None = None
     verifier = ChainVerifier()
@@ -343,7 +344,6 @@ class TpuSpecWorker(BaseSpecWorker):
         self._tp_group = get_dp_tp_group()
         self._tp_sync = SpecTpSync(self._tp_group)
         self._rank_check_interval = tpu_envs.SGLANG_TPU_SPEC_RANK_CHECK_INTERVAL.get()
-        self._block_verification = tpu_envs.SGLANG_TPU_SPEC_BLOCK_VERIFICATION.get()
         self._verify_ct = 0
         self._dp_attention = is_dp_attention_enabled()
         if self._dp_attention and envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get():
@@ -1824,6 +1824,7 @@ class TpuSpecWorker(BaseSpecWorker):
             self._device_zeros(padded_bs),
             torch.ones((padded_bs,), dtype=torch.bool, device=self.device),
             self._rng_step,
+            self._block_verification,
         )
         ops = self.verifier.ops
         warmup_compiled_op(ops.accept_sampled_step, *args, *tail)

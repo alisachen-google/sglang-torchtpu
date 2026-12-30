@@ -254,6 +254,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 f"must equal gamma + 1 = {self.num_verify_rows}."
             )
         self._block_draft_worker = draft_worker
+        self._block_verification = tpu_envs.SGLANG_TPU_SPEC_BLOCK_VERIFICATION.get()
         self._draft_runner = draft_worker.model_runner
         self._mask_token_id = draft_worker.mask_token_id
         self._draft_block_width = draft_worker.block_width
