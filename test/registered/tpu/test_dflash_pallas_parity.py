@@ -25,8 +25,8 @@ from benchmark.tpu.recipe.configs.muse_spark.windowed_draft import (
 )
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang.test.tpu import RecipeLauncher, wait_for_health
-from sglang.test.tpu.utils.kv_offload_probe import kv_offload_runner
+from sglang_tpu.testing.evals import RecipeLauncher, wait_for_health
+from sglang_tpu.testing.utils.kv_offload_probe import kv_offload_runner
 
 register_tpu_ci(
     est_time=3600,

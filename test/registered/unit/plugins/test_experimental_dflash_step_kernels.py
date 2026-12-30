@@ -1545,7 +1545,8 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
             model,
             input_ids=reference.draft_inputs.input_ids,
             positions=reference.draft_inputs.positions,
-            post_block_lens=reference.draft_inputs.seq_lens,
+            # This consumer reads through the block and never bumps the length.
+            post_block_lens=torch.tensor([10 + _STEP_WIDTH, 300 + _STEP_WIDTH, 0]),
             window_plan=None,
             kv_bufs=None,
         )
