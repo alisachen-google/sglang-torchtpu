@@ -15,15 +15,23 @@ from sglang_tpu.megakernels.muse_megakernel.prefill.sptp import rpa as sprpa
 
 
 def _pp_serve_config(cfgs, head0, skip_zero_roll_stitch, out_head_norm_eps):
-    # Keep two compute blocks per partial-query group. This lets short
-    # windows use the same grouped path as global attention while bounding
-    # the unused work at the end of each packed sequence.
+    # The extra loop for small tail groups pays off on short packed
+    # batches. Keep the original grouping for the larger programs. These
+    # are compile-time capacities, so a padded slot need not be live.
+    group = cfgs.serve.skip_pad_q_group
+    max_blocks = 2 if cfgs.model.sliding_window is None else 4
+    if (
+        cfgs.serve.skip_pad_q
+        and cfgs.serve.num_seqs > 1
+        and cfgs.serve.total_q_tokens <= max_blocks * cfgs.bq_sz
+    ):
+        group = min(group, 2 * cfgs.bq_c_sz)
     return dataclasses.replace(
         cfgs.serve,
         kv_cache_row0=head0,
         skip_zero_roll_stitch=skip_zero_roll_stitch,
         out_head_norm_eps=out_head_norm_eps,
-        skip_pad_q_group=min(cfgs.serve.skip_pad_q_group, 2 * cfgs.bq_c_sz),
+        skip_pad_q_group=group,
     )
 
 

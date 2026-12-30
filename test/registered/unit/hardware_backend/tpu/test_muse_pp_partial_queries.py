@@ -20,7 +20,7 @@ register_tpu_ci(
 )
 
 
-def _config(window):
+def _config(window, rows=2048, capacity=4):
     with (
         patch.object(pallas_export, "get_pallas_tpu_device_kind", return_value="TPU7x"),
         pallas_export.tpu_info_for_cpu_export(),
@@ -29,8 +29,8 @@ def _config(window):
             num_q_heads=16,
             num_kv_heads=2,
             head_dim=64,
-            total_q_tokens=4096,
-            num_seqs=4,
+            total_q_tokens=rows,
+            num_seqs=capacity,
             num_page_indices=2048,
             dtype_q=jnp.dtype(jnp.bfloat16),
             dtype_kv=jnp.dtype(jnp.float8_e4m3fn),
@@ -76,3 +76,23 @@ def test_finer_groups_are_preserved():
     cfg = _config(None)
     cfg = replace(cfg, serve=replace(cfg.serve, skip_pad_q_group=cfg.bq_c_sz))
     assert rpa._pp_serve_config(cfg, 0, False, None).skip_pad_q_group == cfg.bq_c_sz
+
+
+@pytest.mark.parametrize("window", [None, stage.WINDOW])
+@pytest.mark.parametrize("capacity", [1, 2, 4, 16])
+@pytest.mark.parametrize("rows", [1024, 2048, 4096, 8192])
+def test_group_selection_by_compiled_shape(window, capacity, rows):
+    cfg = _config(window, rows, capacity)
+    active = rows <= 2048 and capacity > 1
+    serve = rpa._pp_serve_config(cfg, 0, True, None)
+    assert serve.skip_pad_q_group == (64 if active else 256)
+    assert replace(serve, skip_pad_q_group=256) == replace(
+        cfg.serve, kv_cache_row0=0, skip_zero_roll_stitch=True
+    )
+
+
+@pytest.mark.parametrize("window", [None, stage.WINDOW])
+def test_disabled_grouping_is_preserved(window):
+    cfg = _config(window)
+    cfg = replace(cfg, serve=replace(cfg.serve, skip_pad_q=False))
+    assert rpa._pp_serve_config(cfg, 0, False, None).skip_pad_q_group == 256
