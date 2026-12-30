@@ -29,6 +29,9 @@ from sglang_tpu.megakernels.muse_megakernel.prefill.pp.kernels import (
     _wsum_pallas,
     _xe_pack_pallas,
 )
+from sglang_tpu.megakernels.muse_megakernel.prefill.pp.routed_rows import (
+    gather_packed_rows,
+)
 from sglang_tpu.moe.pallas import gmm_v2 as G
 from sglang_tpu.moe.pallas.gmm_v2 import TileSizes, gmm_v2
 
@@ -68,7 +71,7 @@ def moe_fp4(ids, tw, xe, pre, post, w13, s13, w2, s2):
         xp = _xe_pack_pallas(xe, pre, *XE_PACK)
         src = order // TOP_K
         m0 = W13_SPLIT_ROWS
-        lhs = (xp[src[:m0]], xp[src[m0:]])
+        lhs = (gather_packed_rows(xp, src[:m0]), gather_packed_rows(xp, src[m0:]))
         # expert-sorted row m -> slot-major row (k, t) of y3 (k = K: scratch rows)
         slot_row = jnp.concatenate(
             [
