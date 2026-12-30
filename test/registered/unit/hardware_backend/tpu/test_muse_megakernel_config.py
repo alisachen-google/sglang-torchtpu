@@ -3528,11 +3528,14 @@ def test_w2_8row_and_stage_f32_pack_bit_exact(y_quant):
     np.testing.assert_array_equal(np.asarray(yp_st), np.asarray(yp_ref))
 
 
-@pytest.mark.parametrize("nrows", [4, 8, 16])
+@pytest.mark.parametrize(
+    "nrows,live", [(4, 1), (4, 2), (4, 3), (4, 4), (8, 8), (16, 16)]
+)
+@pytest.mark.parametrize("unstrided", [False, True])
 @pytest.mark.parametrize("fuse_gu", [False, True])
 @pytest.mark.parametrize("split_gather", [False, True])
 def test_fp4_qblock_w13_packed_fuse_gu_split_gather_bit_exact(
-    nrows: int, fuse_gu: bool, split_gather: bool
+    nrows: int, live: int, unstrided: bool, fuse_gu: bool, split_gather: bool
 ):
     """Fused gate+up and split-block gather match the baseline packed W13 bit-for-bit."""
     from unittest.mock import patch
@@ -3615,6 +3618,9 @@ def test_fp4_qblock_w13_packed_fuse_gu_split_gather_bit_exact(
         jax.lax.bitcast_convert_type(x_hi_bf16, jnp.uint16).astype(jnp.uint32)
         << jnp.uint32(16)
     )
+    # The four-row expert path repeats the last valid gather index.
+    if live < nrows:
+        x_u32 = x_u32[jnp.minimum(jnp.arange(nrows), live - 1)]
     w13_u32 = jnp.array(rng.integers(0, 2**32, size=(He // 8, 2 * Il), dtype=np.uint32))
     raw_bf16 = jnp.array(
         rng.uniform(0.1, 2.0, size=(He // block, 2 * Il)).astype(np.float32)
@@ -3643,7 +3649,7 @@ def test_fp4_qblock_w13_packed_fuse_gu_split_gather_bit_exact(
         got_hs = _fp4_qblock_w13_packed(
             _gather_u32,
             _Ref(w13_u32),
-            _Ref(s13_packed),
+            _Ref(raw_bf16.reshape(2, 8, 2 * Il) if unstrided else s13_packed),
             He,
             Il,
             block,

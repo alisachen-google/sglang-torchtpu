@@ -3182,6 +3182,9 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     Il,
                     c.qblock,
                     4,
+                    # Reuse each four-row LHS for both projections. This
+                    # pipeline already requires a 512-wide local expert.
+                    fuse_gu=True,
                 )
 
             def p4_step(t, st):
