@@ -14,6 +14,7 @@
 
 import dataclasses
 import functools
+import math
 from abc import ABC, abstractmethod
 from typing import Any
 
@@ -196,7 +197,12 @@ class SmemArrayOfStructs(SmemWrapper):
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class RpaSchedule:
-    """Container for metadata arrays with integrated shape/spec logic."""
+    """Container for metadata arrays with integrated shape/spec logic.
+
+    Note: ``k_idx`` stores the 0-based KV block index (``k_tok_start = k_idx * bkv_sz``)
+    by default, or the starting page index (``k_tok_start = k_idx << page_size_log2``)
+    when ``use_swa_page_phase(cfgs)`` is True.
+    """
 
     s_idx: SmemWrapper  # [steps, batch]
     q_idx: SmemWrapper  # [steps, batch]
@@ -503,6 +509,37 @@ class LoopCarry:
     count: jax.Array | int
 
 
+def use_swa_page_phase(cfgs: configs.RpaConfigs) -> bool:
+    """Use page indices for grouped sliding-window prefill with a shared KV pool.
+
+    Based on the sliding-window grid in 05e5a30ec9. Limit the backport to
+    prefill calls that address a group of heads inside a larger cache.
+    The window spans whole KV blocks and each KV block spans whole query
+    blocks. Moving the origin by the cached-prefix remainder then keeps
+    the schedule within its original bound. Ineligible sequences in a
+    mixed batch still use page indices, with a zero shift.
+    """
+    sw = cfgs.model.sliding_window
+    return (
+        cfgs.mode == configs.RpaCase.MIXED
+        and cfgs.serve.kv_cache_row0 is not None
+        and cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE
+        and not cfgs.serve.skip_kv_write
+        and sw is not None
+        and cfgs.bkv_sz > cfgs.serve.page_size
+        and cfgs.bkv_sz % cfgs.serve.page_size == 0
+        and sw % cfgs.bkv_sz == 0
+        and cfgs.bkv_sz % cfgs.bq_sz == 0
+        # A single live query can fit an exact window in one fewer
+        # unshifted block if its position is the last token in a block.
+        # Shared alignment of all query starts rules out that case.
+        and math.gcd(cfgs.bq_sz, cfgs.serve.page_size) > 1
+        and cfgs.serve.cp_group_size is None
+        and not cfgs.serve.cache_only
+        and cfgs.serve.attention_scope == configs.AttentionScope.FULL
+    )
+
+
 def compute_metadata(
     cu_q_lens_ref: jax.Ref,
     kv_lens_ref: jax.Ref,
@@ -528,6 +565,11 @@ def compute_metadata(
     one k block. `cp_rank_ref` / `kv_lens_global_ref` (with `cp_group_size`)
     move the sliding window to global positions.
     """
+    page_phase = use_swa_page_phase(cfgs)
+    if page_phase:
+        assert kv_lens_global_ref is None, (
+            "SWA page-phase shifting assumes non-CP local lengths (kv_lens_global_ref is None)"
+        )
 
     @jax.named_scope("k_loop")
     def k_loop(
@@ -543,13 +585,23 @@ def compute_metadata(
         q_len,
         num_q,
         end_k_idx,
+        k_phase_p,
     ):
         count = carry.count
         step, target_lane = divmod(count, cfgs.batch_size)
 
+        if page_phase:
+            kv_p_start = k_phase_p + k_idx * cfgs.bkv_p
+            kv_len_start = kv_p_start << cfgs.serve.page_size_log2
+            sched_k_idx = kv_p_start
+        else:
+            kv_p_start = k_idx * cfgs.bkv_p
+            kv_len_start = k_idx * cfgs.bkv_sz
+            sched_k_idx = k_idx
+
         schedule.s_idx[step, target_lane] = s_idx
         schedule.q_idx[step, target_lane] = q_idx
-        schedule.k_idx[step, target_lane] = k_idx
+        schedule.k_idx[step, target_lane] = sched_k_idx
 
         is_last_k = jnp.where(k_idx == end_k_idx - 1, 1, 0)
         schedule.is_last_k[step, target_lane] = is_last_k
@@ -557,8 +609,6 @@ def compute_metadata(
         schedule.dma_q[step, target_lane, 0] = q_src
         schedule.dma_q[step, target_lane, 1] = q_sz_task
 
-        kv_len_start = k_idx * cfgs.bkv_sz
-        kv_p_start = k_idx * cfgs.bkv_p
         kv_left = k_len - kv_len_start
         if cfgs.serve.cache_only:
             # Every key comes from the cache; a guard k block past the end of a
@@ -647,7 +697,7 @@ def compute_metadata(
         q_wb = num_q - 1
         if (sliding_window := cfgs.model.sliding_window) is not None:
             max_q_offset = (
-                (k_idx + 1) * cfgs.bkv_sz + sliding_window - 2 - (k_len - q_len)
+                kv_len_start + cfgs.bkv_sz + sliding_window - 2 - (k_len - q_len)
             )
             q_wb = jnp.minimum(q_wb, jnp.maximum(0, max_q_offset) // cfgs.bq_sz)
 
@@ -794,6 +844,8 @@ def compute_metadata(
         num_q,
         num_k,
         q_global_start,
+        k_phase_p,
+        k_shift_tok,
     ):
         q_src = q_start + q_idx * cfgs.bq_sz
         q_sz_task = jnp.clip(q_end - q_src, 0, cfgs.bq_sz)
@@ -825,6 +877,9 @@ def compute_metadata(
             elif cfgs.serve.cache_only:
                 sw_start_idx = k_len + q_idx * cfgs.bq_sz - sliding_window + 1
                 start_k_idx = jnp.maximum(0, sw_start_idx) // cfgs.bkv_sz
+            elif page_phase:
+                sw_start_idx = k_len - q_len + q_idx * cfgs.bq_sz - sliding_window + 1
+                start_k_idx = jnp.maximum(0, sw_start_idx - k_shift_tok) // cfgs.bkv_sz
             else:
                 sw_start_idx = k_len - q_len + q_idx * cfgs.bq_sz - sliding_window + 1
                 start_k_idx = jnp.maximum(0, sw_start_idx) // cfgs.bkv_sz
@@ -838,9 +893,11 @@ def compute_metadata(
             # in range still writes output 0 and LSE -inf.
             end_k_idx = jnp.maximum(num_k, start_k_idx + 1)
         else:
-            end_k_idx_causal = (
-                k_len - q_len + q_idx * cfgs.bq_sz + q_sz_task - 1
-            ) // cfgs.bkv_sz + 1
+            q_max_pos = k_len - q_len + q_idx * cfgs.bq_sz + q_sz_task - 1
+            if page_phase:
+                end_k_idx_causal = (q_max_pos - k_shift_tok) // cfgs.bkv_sz + 1
+            else:
+                end_k_idx_causal = q_max_pos // cfgs.bkv_sz + 1
             end_k_idx = jnp.minimum(num_k, end_k_idx_causal)
             if (
                 cfgs.serve.attention_scope.skips_cached_keys
@@ -862,6 +919,7 @@ def compute_metadata(
             q_len=q_len,
             num_q=num_q,
             end_k_idx=end_k_idx,
+            k_phase_p=k_phase_p,
         )
 
         return jax.lax.fori_loop(start_k_idx, end_k_idx, k_loop_fn, carry)
@@ -874,7 +932,22 @@ def compute_metadata(
         q_len = q_end - q_start
 
         num_q = pl.cdiv(q_len, cfgs.bq_sz)
-        num_k = pl.cdiv(k_len, cfgs.bkv_sz)
+        if page_phase:
+            ctx = k_len - q_len
+            # Per-sequence SWA page-phase origin (see use_swa_page_phase): only
+            # shift when the entire SWA window stays at or above k_shift_tok
+            # (ctx >= sliding_window) and ctx lies on a KV-cache page boundary.
+            # Sequences with shorter or sub-page prefixes fall back to phase 0.
+            can_shift = (ctx >= cfgs.model.sliding_window) & (
+                (ctx & cfgs.serve.page_size_mask) == 0
+            )
+            k_shift_tok = jnp.where(can_shift, ctx % cfgs.bkv_sz, 0)
+            k_phase_p = k_shift_tok >> cfgs.serve.page_size_log2
+            num_k = pl.cdiv(jnp.maximum(k_len - k_shift_tok, 0), cfgs.bkv_sz)
+        else:
+            k_shift_tok = 0
+            k_phase_p = 0
+            num_k = pl.cdiv(k_len, cfgs.bkv_sz)
         # Global position of the sequence's first query.
         q_global_start = None
         if kv_lens_global_ref is not None:
@@ -890,6 +963,8 @@ def compute_metadata(
             num_q=num_q,
             num_k=num_k,
             q_global_start=q_global_start,
+            k_phase_p=k_phase_p,
+            k_shift_tok=k_shift_tok,
         )
 
         return jax.lax.fori_loop(0, num_q, q_loop_fn, carry)
