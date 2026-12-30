@@ -4446,6 +4446,41 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             )
 
 
+def _balanced_decode_joins(waiting, running, slots: int, target: int, limit: int):
+    """Choose ready rows near a target mean prompt length without idling a slot.
+
+    Only direct-device, ordinary users are eligible. Keep the original queue
+    intact for move(). Select using immutable prompt lengths on every rank.
+    A user at its bypass limit may be selected but cannot be passed again.
+    """
+    pending = list(waiting)
+    if any(is_health_check_req(req) for req in pending):
+        return pending
+
+    total = sum(len(req.origin_input_ids) for req in running)
+    chosen = []
+    for i in range(slots):
+        count = len(running) + i
+        want = target * (count + 1) - total
+        best = 0
+        # Start an idle batch with the original head. Resolve equal distances
+        # in scheduler order, including when every candidate is over target.
+        if count:
+            distance = abs(len(pending[0].origin_input_ids) - want)
+            for j in range(1, min(limit + 1, len(pending))):
+                if pending[j - 1].decode_join_bypasses >= limit:
+                    break
+                delta = abs(len(pending[j].origin_input_ids) - want)
+                if delta < distance:
+                    best, distance = j, delta
+        for j in range(best):
+            pending[j].decode_join_bypasses += 1
+        req = pending.pop(best)
+        chosen.append(req)
+        total += len(req.origin_input_ids)
+    return chosen
+
+
 class SchedulerDisaggregationDecodeMixin:
     @torch.no_grad()
     def event_loop_normal_disagg_decode(self: Scheduler):
@@ -4963,7 +4998,24 @@ class SchedulerDisaggregationDecodeMixin:
             or any(not is_health_check_req(req) for req in self.waiting_queue)
         )
 
-        for req in self.waiting_queue:
+        candidates = self.waiting_queue
+        if (
+            budget <= 0
+            and 0 < num_not_used_batch < len(self.waiting_queue)
+            and not (health_check_only or finished_probes or host_restore)
+            and not self.enable_priority_scheduling
+            and (target := envs.SGLANG_DECODE_JOIN_TARGET_TOKENS_PER_REQUEST.get()) > 0
+            and (limit := envs.SGLANG_DECODE_JOIN_MAX_BYPASSES.get()) > 0
+        ):
+            candidates = _balanced_decode_joins(
+                self.waiting_queue,
+                running_batch.reqs,
+                num_not_used_batch,
+                target,
+                limit,
+            )
+
+        for req in candidates:
             if is_health_check_req(req):
                 action = probe_action(
                     req, self.health_monitor.completion_seq, has_traffic=has_traffic

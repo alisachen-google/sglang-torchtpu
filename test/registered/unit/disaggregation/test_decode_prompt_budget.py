@@ -1,5 +1,6 @@
 """Exercise the real ready-queue walk before disaggregated decode."""
 
+from random import Random
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -7,6 +8,7 @@ import pytest
 
 from sglang.srt.disaggregation import decode
 from sglang.srt.environ import envs
+from sglang.srt.managers import schedule_policy
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -34,6 +36,8 @@ def admit(
     row_cost=0,
     bypasses=0,
     priority=False,
+    target=0,
+    policy_key=None,
 ):
     batch = SimpleNamespace(reqs=running, batch_size=lambda: len(running))
     scheduler = SimpleNamespace(
@@ -41,7 +45,11 @@ def admit(
         waiting_queue=waiting,
         running_reqs=[],
         enable_priority_scheduling=priority,
-        policy=SimpleNamespace(calc_priority=lambda queue, batch: queue),
+        policy=SimpleNamespace(
+            calc_priority=lambda queue, batch: (
+                sorted(queue, key=policy_key) if policy_key else queue
+            )
+        ),
         req_to_token_pool=SimpleNamespace(size=cap),
         max_running_requests=cap,
         token_to_kv_pool_allocator=None,
@@ -62,8 +70,9 @@ def admit(
         envs.SGLANG_DECODE_JOIN_MIN_RUNNING.override(floor),
         envs.SGLANG_DECODE_JOIN_ROW_COST_TOKENS.override(row_cost),
         envs.SGLANG_DECODE_JOIN_MAX_BYPASSES.override(bypasses),
+        envs.SGLANG_DECODE_JOIN_TARGET_TOKENS_PER_REQUEST.override(target),
         patch.object(decode, "get_disagg", return_value=config),
-        patch.object(decode, "decode_admission_key", return_value=None),
+        patch.object(decode, "decode_admission_key", return_value=policy_key),
         patch.object(decode, "move"),
         patch.object(decode, "set_time_batch"),
         patch.object(decode, "finish_restore_kv_cache") as restore,
@@ -252,6 +261,16 @@ def test_no_bypass_with_explicit_priority_or_without_budget():
         priority=True,
     )[0]
     assert admit([request(3)], queued, budget=0, floor=1, cap=2, bypasses=2)[0] == [x]
+    assert admit(
+        [request(3)],
+        queued,
+        priority=True,
+        budget=0,
+        floor=1,
+        target=3,
+        bypasses=2,
+        cap=2,
+    )[0] == [x]
     assert x.decode_join_bypasses == y.decode_join_bypasses == 0
 
 
@@ -276,3 +295,146 @@ def test_backfill_only_ready_copies_and_continue_to_retire_probes():
     assert retire.call_args.args[1] is probe
     barrier.init_next_round_input.assert_not_called()
     pending.init_next_round_input.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "active,expected",
+    [
+        (18, 2),  # a long active prompt favors a short join
+        (2, 1),  # short favors long
+        (10, 0),  # exact match
+        (30, 2),  # every choice goes over the target
+        (6, 0),  # equal distance preserves order
+    ],
+)
+def test_join_target_uses_resident_length(active, expected):
+    q = list(map(request, [10, 18, 2]))
+    original = q.copy()
+    joined, _, _ = admit(
+        [request(active)], q, budget=0, floor=1, target=10, bypasses=2, cap=2
+    )
+    assert q == original and joined == [q[expected]]
+    assert [r.decode_join_bypasses for r in q] == [int(i < expected) for i in range(3)]
+    for req in q:
+        assert req.init_next_round_input.call_count == int(req is q[expected])
+
+
+def test_join_target_counts_each_overtake_and_protects_the_head():
+    q = list(map(request, [100, 10, 10, 10]))
+    active = [request(10)]
+    joined, _, _ = admit(active, q, budget=0, floor=1, target=10, bypasses=2, cap=3)
+    assert joined == q[1:3]
+    assert q[0].decode_join_bypasses == 2
+    next_batch, _, _ = admit(
+        active, [q[0], q[3]], budget=0, floor=1, target=10, bypasses=2, cap=2
+    )
+    assert next_batch == [q[0]]
+    assert not q[3].init_next_round_input.called
+
+
+def test_join_target_respects_an_interior_barrier_and_scan_limit():
+    q = list(map(request, [20, 18, 10]))
+    q[1].decode_join_bypasses = 2
+    assert admit([request(10)], q, budget=0, floor=1, target=10, bypasses=2, cap=2)[
+        0
+    ] == [q[1]]
+    q = list(map(request, [20, 18, 10]))
+    assert admit([request(10)], q, budget=0, floor=1, target=10, bypasses=1, cap=2)[
+        0
+    ] == [q[1]]
+
+
+def test_join_target_starts_idle_with_head_then_recomputes():
+    q = list(map(request, [17, 12, 3, 10, 1]))
+    joined, _, _ = admit([], q, budget=0, floor=1, target=10, bypasses=4, cap=3)
+    assert joined == [q[0], q[2], q[3]]
+    assert q[1].decode_join_bypasses == 2
+
+
+def test_join_target_bypasses_disabled_and_prompt_budget_precedence():
+    q = list(map(request, [30, 1]))
+    active = [request(19)]
+    assert admit(active, q, budget=0, floor=1, target=10, cap=2)[0] == q[:1]
+    assert admit(active, q, budget=0, floor=1, bypasses=1, cap=2)[0] == q[:1]
+    assert (
+        admit(active, q, budget=100, floor=1, target=10, bypasses=1, cap=2)[0] == q[:1]
+    )
+    assert admit(active, q, budget=19, floor=1, target=10, bypasses=1, cap=2)[0] == []
+    assert admit(active, q, budget=0, floor=1, target=10, bypasses=1, cap=3)[0] == q
+    assert admit(active, q, budget=0, floor=1, target=10, bypasses=1, cap=1)[0] == []
+    assert not any(r.decode_join_bypasses for r in q)
+
+
+def test_join_target_keeps_health_and_restore_paths():
+    q = list(map(request, [20, 1]))
+    active = [request(19)]
+    probe = request(1, "HEALTH_CHECK_idle")
+    probe.health_check_admission_seq = 0
+    joined, _, retire = admit(
+        active, [*q, probe], budget=0, floor=1, target=10, bypasses=2, cap=2
+    )
+    assert joined == q[:1]
+    assert retire.call_args.args[1] is probe
+    q[1].kv.restore_done_event = object()
+    joined, restore, _ = admit(
+        active, q, budget=0, floor=1, target=10, bypasses=2, cap=2, ready={id(q[1])}
+    )
+    assert joined == q[:1]
+    restore.assert_not_called()
+    assert not any(r.decode_join_bypasses for r in q)
+
+
+def test_join_target_after_lpf_respects_bypasses_across_calls():
+    class Ordered(list):
+        def reorder(self, order):
+            self[:] = order
+
+    early, long, short = request(8), request(20), request(1)
+    for i, req in enumerate((early, long, short)):
+        req.arrival_seq = i
+    queue = Ordered([early, long, short])
+    opts = dict(
+        budget=0,
+        floor=1,
+        cap=2,
+        target=10,
+        bypasses=1,
+        policy_key=schedule_policy.longest_prompt_key,
+    )
+    with patch.object(
+        schedule_policy,
+        "get_schedule",
+        return_value=SimpleNamespace(lpf_yield_tokens_per_arrival=1),
+    ):
+        joined, _, _ = admit([request(12)], queue, **opts)
+        assert queue == [long, early, short] and joined == [early]
+        assert long.decode_join_bypasses == 1
+        queue.remove(early)
+        assert admit([request(19)], queue, **opts)[0] == [long]
+        assert long.decode_join_bypasses == 1
+
+
+def test_join_target_fills_available_slots_and_charges_only_actual_passes():
+    rng = Random(617)
+    for _ in range(100):
+        n = rng.randrange(2, 24)
+        slots = rng.randrange(1, n)
+        limit = rng.randint(1, 6)
+        running = [request(rng.randint(1, 40)) for _ in range(rng.randrange(5))]
+        queue = [request(rng.randint(1, 40), str(i)) for i in range(n)]
+        before = [rng.randint(0, limit) for _ in queue]
+        for req, count in zip(queue, before):
+            req.decode_join_bypasses = count
+        joined = decode._balanced_decode_joins(queue, running, slots, 20, limit)
+        assert len(joined) == slots
+        remaining = queue.copy()
+        if not running:
+            assert joined[0] is queue[0]
+        for req in joined:
+            k = remaining.index(req)
+            assert k <= limit
+            for skipped in remaining[:k]:
+                before[int(skipped.rid)] += 1
+            remaining.pop(k)
+        assert max(before) <= limit
+        assert [r.decode_join_bypasses for r in queue] == before
