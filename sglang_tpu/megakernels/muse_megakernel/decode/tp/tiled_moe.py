@@ -115,6 +115,12 @@ from sglang_tpu.megakernels.muse_megakernel.common.trace import (
 from sglang_tpu.megakernels.muse_megakernel.decode.tp.ctx import KernelCtx
 
 
+def _p4_routes(perm_at, offset, count):
+    """Read one expert's packed (row, slot) indices, repeating its last live row."""
+    last = count - 1
+    return tuple(perm_at(offset + jnp.minimum(i, last)) for i in range(4))
+
+
 def _make_fast_rget(k: KernelCtx):
     """Return a 1D-indexed SMEM ``route_s`` reader avoiding per-lookup ``divmod_nn(i, LANE)``."""
     c = k.c
@@ -3122,9 +3128,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
         return jax.lax.while_loop(lambda st: st[0] < hi, body, (lo, carry, sl0))[1]
 
-    def _scatter_p4(yp, off_j, cnt_j):
-        for r_i in range(4):
-            p = perm_at(off_j + jnp.minimum(r_i, cnt_j - 1))
+    def _scatter_p4(yp, routes):
+        for r_i, p in enumerate(routes):
             r, kk = divmod_nn(p, K) if use_divmod else (p // K, p % K)
             S["ysend"].at[r][pl.ds(kk, 1), :] = yp[r_i : r_i + 1]
 
@@ -3153,20 +3158,14 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 a_23[:, pl.ds(c0, 512)] = z
                 b_01[:, pl.ds(c0, 512)] = z
                 b_23[:, pl.ds(c0, 512)] = z
-            init_off = rget("ex_off", lo)
-            init_cnt = jnp.int32(1)
+            # Both sentinels use the first real destination. Keep the packed
+            # routes from each gather for its scatter one iteration later.
+            init_routes = (perm_at(rget("ex_off", lo)),) * 4
             init_amax = jnp.zeros((4, LANE), f32) if c.y_quant else jnp.int32(0)
             init_sl = _slot_mod(lo)
 
-            def _w13_4(slot_j, off_j, cnt_j):
-                rs_j = [
-                    (
-                        divmod_nn(perm_at(off_j + jnp.minimum(r, cnt_j - 1)), K)[0]
-                        if use_divmod
-                        else perm_at(off_j + jnp.minimum(r, cnt_j - 1)) // K
-                    )
-                    for r in range(4)
-                ]
+            def _w13_4(slot_j, routes):
+                rs_j = [divmod_nn(p, K)[0] if use_divmod else p // K for p in routes]
 
                 def _gather_u32(u0, width, rs_=rs_j):
                     return jnp.concatenate(
@@ -3185,7 +3184,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 )
 
             def p4_step(t, st):
-                pa_off, pa_cnt, pa_amax, pb_off, pb_cnt, pb_amax, sl0 = st
+                pa_routes, pa_amax, pb_routes, pb_amax, sl0 = st
                 i = lo + 2 * t
                 sl1 = _slot_inc(sl0, 1)
                 with _scope("ex_wait"):
@@ -3196,12 +3195,14 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 with _scope("ex_p4"):
                     # 1. Overlap prev_A.pack+scatter with A.w13.
                     yp_pa = _pack_y_staged_f32(a_01, a_23, He, pa_amax, c)
-                    _scatter_p4(yp_pa, pa_off, pa_cnt)
-                    hs_a = _w13_4(sl0, off_a, cnt_a)
+                    _scatter_p4(yp_pa, pa_routes)
+                    routes_a = _p4_routes(perm_at, off_a, cnt_a)
+                    hs_a = _w13_4(sl0, routes_a)
                     # 2. Overlap prev_B.pack+scatter with B.w13 (single BB).
                     yp_pb = _pack_y_staged_f32(b_01, b_23, He, pb_amax, c)
-                    _scatter_p4(yp_pb, pb_off, pb_cnt)
-                    hs_b = _w13_4(sl1, off_b, cnt_b)
+                    _scatter_p4(yp_pb, pb_routes)
+                    routes_b = _p4_routes(perm_at, off_b, cnt_b)
+                    hs_b = _w13_4(sl1, routes_b)
                     # 3. Sequential A.w2 -> immediate sl0 retirement.
                     amax_a = _fp4_qblock_w2_stage_f32(
                         hs_a,
@@ -3231,26 +3232,24 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 next_amax_a = amax_a if c.y_quant else jnp.int32(0)
                 next_amax_b = amax_b if c.y_quant else jnp.int32(0)
                 return (
-                    off_a,
-                    cnt_a,
+                    routes_a,
                     next_amax_a,
-                    off_b,
-                    cnt_b,
+                    routes_b,
                     next_amax_b,
                     _slot_inc(sl0, 2),
                 )
 
-            la_off, la_cnt, la_amax, lb_off, lb_cnt, lb_amax, _ = jax.lax.fori_loop(
+            la_routes, la_amax, lb_routes, lb_amax, _ = jax.lax.fori_loop(
                 0,
                 n_p4,
                 p4_step,
-                (init_off, init_cnt, init_amax, init_off, init_cnt, init_amax, init_sl),
+                (init_routes, init_amax, init_routes, init_amax, init_sl),
             )
             with _scope("ex_p4"):
                 yp_la = _pack_y_staged_f32(a_01, a_23, He, la_amax, c)
-                _scatter_p4(yp_la, la_off, la_cnt)
+                _scatter_p4(yp_la, la_routes)
                 yp_lb = _pack_y_staged_f32(b_01, b_23, He, lb_amax, c)
-                _scatter_p4(yp_lb, lb_off, lb_cnt)
+                _scatter_p4(yp_lb, lb_routes)
 
         pl.when(n_p4 > 0)(_body)
 
