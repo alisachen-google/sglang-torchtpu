@@ -562,10 +562,9 @@ def _fp4_qblock_w2_stage_f32(
 ) -> jax.Array | None:
     """Stream 4-row QBLOCK W2 (``He == 4096``, ``len(hs) == 2``) as exact f32 into two ``[8, 1024]`` VMEM refs.
 
-    Computes ``tn=1024`` quarter tiles and pairs ``(y0, y1)`` and ``(y2, y3)`` into full
-    8-sublane TPU VMEM tiles so each write emits native unmasked ``(8, 128)`` stores
-    (16 stores instead of 32 half-empty 4-row stores) and halves per-lane ``amax`` VPU
-    work while staying bit-identical to ``_fp4_qblock_w2_tiles``.
+    Compute two quarter tiles per dot, keeping the two K blocks and their
+    scale rows separate. Stack the halves of each result into one full
+    8-sublane VMEM tile for the existing stores and per-lane ``amax`` reduction.
 
     Args:
         hs: Two ``[4, block]`` bf16 intermediate activation strips (``Il == 2 * block``).
@@ -583,16 +582,18 @@ def _fp4_qblock_w2_stage_f32(
     """
     q_w = He // 4
 
-    def _w2_tile(n0: int) -> jax.Array:
-        s0, s1 = _qblock_scale_pair(s2, n0, q_w)
-        return qblock_dot(
-            hs[0], w2, s2, 0, block, n0, q_w, block, scale_override=s0
-        ) + qblock_dot(hs[1], w2, s2, block, block, n0, q_w, block, scale_override=s1)
+    def _w2_pair(n0: int) -> jax.Array:
+        width = 2 * q_w
+        s0, s1 = _qblock_scale_pair(s2, n0, width)
+        y = qblock_dot(
+            hs[0], w2, s2, 0, block, n0, width, block, scale_override=s0
+        ) + qblock_dot(hs[1], w2, s2, block, block, n0, width, block, scale_override=s1)
+        return jnp.concatenate((y[:, :q_w], y[:, q_w:]), axis=0)
 
-    y01 = jnp.concatenate([_w2_tile(0), _w2_tile(q_w)], axis=0)
+    y01 = _w2_pair(0)
     b01_ref[:, :] = y01
     amax8 = _lane_amax_tree(y01) if compute_amax else None
-    y23 = jnp.concatenate([_w2_tile(2 * q_w), _w2_tile(3 * q_w)], axis=0)
+    y23 = _w2_pair(2 * q_w)
     b23_ref[:, :] = y23
     if not compute_amax:
         return None
