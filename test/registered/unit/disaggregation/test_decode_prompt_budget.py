@@ -16,20 +16,32 @@ def request(tokens, rid="user"):
     return SimpleNamespace(
         rid=rid,
         origin_input_ids=range(tokens),
+        decode_join_bypasses=0,
         kv=SimpleNamespace(restore_done_event=None, kv_committed_len=None),
         init_next_round_input=Mock(),
     )
 
 
 def admit(
-    running, waiting, *, budget, floor, cap=4, ready=None, probe_only=False, row_cost=0
+    running,
+    waiting,
+    *,
+    budget,
+    floor,
+    cap=4,
+    ready=None,
+    probe_only=False,
+    row_cost=0,
+    bypasses=0,
+    priority=False,
 ):
     batch = SimpleNamespace(reqs=running, batch_size=lambda: len(running))
     scheduler = SimpleNamespace(
         grammar_manager=SimpleNamespace(has_waiting_grammars=lambda: False),
         waiting_queue=waiting,
         running_reqs=[],
-        enable_priority_scheduling=False,
+        enable_priority_scheduling=priority,
+        policy=SimpleNamespace(calc_priority=lambda queue, batch: queue),
         req_to_token_pool=SimpleNamespace(size=cap),
         max_running_requests=cap,
         token_to_kv_pool_allocator=None,
@@ -49,6 +61,7 @@ def admit(
         envs.SGLANG_DECODE_JOIN_PROMPT_TOKENS.override(budget),
         envs.SGLANG_DECODE_JOIN_MIN_RUNNING.override(floor),
         envs.SGLANG_DECODE_JOIN_ROW_COST_TOKENS.override(row_cost),
+        envs.SGLANG_DECODE_JOIN_MAX_BYPASSES.override(bypasses),
         patch.object(decode, "get_disagg", return_value=config),
         patch.object(decode, "decode_admission_key", return_value=None),
         patch.object(decode, "move"),
@@ -172,3 +185,94 @@ def test_fixed_cost_excludes_completed_probe_and_pending_restores():
     )
     assert joined == [ready]
     restore.assert_called_once_with(ready, None)
+
+
+def test_progress_after_bounded_bypasses():
+    long = request(100)
+    inside = [request(8)]
+    params = dict(budget=12, floor=1, bypasses=2)
+    # Polling without an admission does not use a credit.
+    for _ in range(3):
+        assert not admit(inside, [long, request(5)], **params)[0]
+        assert long.decode_join_bypasses == 0
+    for count in range(1, 3):
+        short = request(4)
+        assert admit(inside, [long, short], **params)[0] == [short]
+        assert long.decode_join_bypasses == count
+    assert not admit(inside, [long, request(1)], **params)[0]
+    long.init_next_round_input.assert_not_called()
+    # A freed floor slot must still admit a prompt larger than the limit.
+    assert admit([], [long, request(1)], **params)[0] == [long]
+
+
+def test_charge_only_later_admissions_and_respect_each_allowance():
+    a, b, c, d, e = [request(n) for n in (1, 40, 2, 41, 3)]
+    joined = admit(
+        [request(1)],
+        [a, b, c, d, e, request(4)],
+        budget=30,
+        floor=1,
+        cap=8,
+        bypasses=2,
+        row_cost=1,
+    )[0]
+    assert [r.rid for r in joined] == ["user"] * 3
+    assert all(x is y for x, y in zip(joined, [a, c, e], strict=True))
+    assert b.decode_join_bypasses == 2
+    assert d.decode_join_bypasses == 1
+    # A later exhausted blocker closes the pass even if the first has credit.
+    assert not admit([a], [d, b, e], budget=20, floor=1, bypasses=2)[0]
+    assert d.decode_join_bypasses == 1
+
+
+def test_limit_applies_to_distance_and_respects_row_cost():
+    x, y, z = request(8), request(9), request(1)
+    opts = dict(budget=11, floor=1, row_cost=2)
+    residents = [request(6)]
+    assert not admit(residents, [x, y, z], bypasses=1, **opts)[0]
+    assert not admit(residents, [x, y, z], bypasses=-1, **opts)[0]
+    assert not admit(residents, [x, y, request(2)], bypasses=2, **opts)[0]
+    assert admit(residents, [x, y, z], bypasses=2, **opts)[0] == [z]
+    assert x.decode_join_bypasses == y.decode_join_bypasses == 1
+
+
+def test_no_bypass_with_explicit_priority_or_without_budget():
+    class Ordered(list):
+        def reorder(self, order):
+            self[:] = order
+
+    x, y = request(12), request(2)
+    queued = Ordered([x, y])
+    assert not admit(
+        [request(3)],
+        queued,
+        budget=10,
+        floor=1,
+        bypasses=2,
+        priority=True,
+    )[0]
+    assert admit([request(3)], queued, budget=0, floor=1, cap=2, bypasses=2)[0] == [x]
+    assert x.decode_join_bypasses == y.decode_join_bypasses == 0
+
+
+def test_backfill_only_ready_copies_and_continue_to_retire_probes():
+    pending, barrier, fit = request(99), request(20), request(2)
+    for req in (pending, barrier, fit):
+        req.kv.restore_done_event = object()
+    probe = request(1, "HEALTH_CHECK_idle")
+    probe.health_check_admission_seq = 0
+    joined, restore, retire = admit(
+        [request(8)],
+        [pending, barrier, fit, request(1), probe],
+        budget=10,
+        floor=1,
+        bypasses=1,
+        ready={id(barrier), id(fit)},
+    )
+    assert joined == [fit]
+    restore.assert_called_once_with(fit, None)
+    assert pending.decode_join_bypasses == 0
+    assert barrier.decode_join_bypasses == 1
+    assert retire.call_args.args[1] is probe
+    barrier.init_next_round_input.assert_not_called()
+    pending.init_next_round_input.assert_not_called()
