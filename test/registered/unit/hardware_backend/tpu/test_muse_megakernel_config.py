@@ -3377,7 +3377,8 @@ def test_load_qblock_scale_pair_disjoint_2row_bit_exact(layout, g_pair, nrows):
 
 
 @pytest.mark.parametrize("y_quant", [0, 1])
-def test_w2_8row_and_stage_f32_pack_bit_exact(y_quant):
+@pytest.mark.parametrize("layout", ["bf16", "bf16_tiled", "u32_packed"])
+def test_w2_8row_and_stage_f32_pack_bit_exact(y_quant, layout):
     """8-row stacked W2 + pack and f32-staged W2 + pack match _fp4_qblock_w2_tiles bit-for-bit."""
     from unittest.mock import patch
 
@@ -3489,6 +3490,12 @@ def test_w2_8row_and_stage_f32_pack_bit_exact(y_quant):
     s2_bf16 = jnp.array(
         rng.uniform(0.1, 2.0, size=(1, 8, He)).astype(np.float32)
     ).astype(jnp.bfloat16)
+    scale = s2_bf16
+    if layout == "bf16":
+        scale = s2_bf16[0, :2]
+    elif layout == "u32_packed":
+        bits = s2_bf16[0, :2].view(jnp.uint16).astype(jnp.uint32)
+        scale = bits[:1] | (bits[1:] << jnp.uint32(16))
     cfg = SimpleNamespace(y_quant=y_quant, expert_hidden=He)
 
     with (
@@ -3511,7 +3518,7 @@ def test_w2_8row_and_stage_f32_pack_bit_exact(y_quant):
         amax_st = _fp4_qblock_w2_stage_f32(
             hs,
             _Ref(w2_u32),
-            _Ref(s2_bf16),
+            _Ref(scale),
             b01,
             b23,
             He,
@@ -3521,6 +3528,14 @@ def test_w2_8row_and_stage_f32_pack_bit_exact(y_quant):
         )
         yp_st = _pack_y_staged_f32(b01, b23, He, amax_st, cfg)
 
+    # Check every unquantized lane before packing can mask a rounding error.
+    for buf, halves in ((b01, tiles_ref[:2]), (b23, tiles_ref[2:])):
+        np.testing.assert_array_equal(
+            np.asarray(buf.arr).view(np.uint32),
+            np.concatenate([np.asarray(tile) for tile in halves], axis=0).view(
+                np.uint32
+            ),
+        )
     if y_quant:
         np.testing.assert_array_equal(np.asarray(amax_8r), np.asarray(amax_ref))
         np.testing.assert_array_equal(np.asarray(amax_st), np.asarray(amax_ref))
