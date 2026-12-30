@@ -53,6 +53,7 @@ from sglang_tpu.megakernels.muse_megakernel.decode.spep.config import (
 )
 from sglang_tpu.megakernels.muse_megakernel.decode.spep.layer import _ring
 from sglang_tpu.megakernels.muse_megakernel.decode.tp.attn import (
+    _global_p_schedule,
     _global_q_tmp_ref,
     _request_global_shallow_body,
     _swa_ring_stride,
@@ -1994,6 +1995,35 @@ class TestMuseMegakernelWaves2To4Bs8To16:
         err_bf16 = float(jnp.max(jnp.abs(jnp.sum(lp_bf16, axis=1) - ref)))
         assert err_f32 <= err_bf16
         assert err_f32 < 1e-4
+
+
+@pytest.mark.parametrize("q", [4, 8])
+@pytest.mark.parametrize("slots", [3, 4, 6])
+@pytest.mark.parametrize("unroll", [4, 12])
+def test_global_p_schedule(q, slots, unroll):
+    """Simulate QK writes and PV reads through prologue, main and tail."""
+    plan = _global_p_schedule(q, unroll, slots)
+    assert len(plan) == unroll + 2
+    assert plan[:2] == plan[-2:] == ((0, 0), (0, 1))
+    assert all(0 <= s < slots and s != 1 and 0 <= b < 4 for s, b in plan)
+    if q == 8 and unroll == 12 and slots >= 4:
+        assert len(set(plan[2:])) == unroll
+    else:
+        assert plan == tuple((0, t % 4) for t in range(unroll + 2))
+
+    live = {(0, 0): 0, (0, 1): 1}
+    offset = 0
+    for length in (unroll, unroll, 4):
+        seq = _global_p_schedule(q, length, slots)
+        for t in range(length):
+            assert seq[t + 2] not in live
+            live[seq[t + 2]] = offset + t + 2
+            if t < length - 2:
+                assert live.pop(seq[t]) == offset + t
+        for t in (length - 2, length - 1):
+            assert live.pop(seq[t]) == offset + t
+        offset += length
+        assert live == {(0, 0): offset, (0, 1): offset + 1}
 
 
 if __name__ == "__main__":
