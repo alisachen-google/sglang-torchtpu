@@ -726,6 +726,18 @@ def _pos_while_step(n_end, step: int, body_fn, init_acc):
     return ac_out
 
 
+def _global_completed_group(t: int, steps: int, width: int) -> range:
+    """Return offsets ready to refill after PV(t) in a static unrolled step.
+
+    Flush a short final group as well. Offsets stay relative to the original
+    step because both the page table and the tail predicate use that origin.
+    """
+    end = t + 1
+    if end % width and end < steps:
+        return range(0)
+    return range(t - t % width, end)
+
+
 def _global_main_steps(dispatch, step_core, n_main_end, unroll: int, n_ref_total, acc):
     """Select the layer's KV buffer once for a full run of unmasked chunks.
 
@@ -6828,8 +6840,8 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
                 for pi in range(geo.cp):
                     start_page(ref, pages[pi], geo, sl_r, pi)
 
-    def _issue_u6_refill_predicated(ref, n_pv0, pv_slots, rem):
-        """Issue up to 6 predicated KV refill chunks after ``_step_core`` reads KV.
+    def _issue_refill_group(ref, n_pv0, pv_slots, rem, offsets):
+        """Issue refills for a group of slots whose PV reads have completed.
 
         Hoists unconditional ``pf_ref`` SMEM loads outside ``@pl.when`` using a
         2-chunk lookahead window (``pages_cur`` / ``pages_nxt``) so Mosaic emits
@@ -6839,15 +6851,17 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
         registers bounded to ``2 * geo.cp`` and avoiding mid-step VMEM alias
         barriers on ``S["kv_chunk"]``.
         """
+        if not offsets:
+            return
         v_base_pg = (
             jax.lax.shift_left(n_pv0 + D, cp_shift) if direct_refill_ok else None
         )
-        pages_cur = _load_refill_pages(n_pv0, 0, v_base_pg=v_base_pg)
-        for ck in range(6):
+        pages_cur = _load_refill_pages(n_pv0, offsets.start, v_base_pg=v_base_pg)
+        for ck in offsets:
             sl_r = pv_slots[ck]
             pages_nxt = (
                 _load_refill_pages(n_pv0, ck + 1, v_base_pg=v_base_pg)
-                if ck + 1 < 6
+                if ck + 1 < offsets.stop
                 else None
             )
             pages = pages_cur
@@ -6940,8 +6954,21 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
                 pv_r, pv_c = _bank_rc(bmap6[t])
                 acc_pk = _pv_chunk(pv_slots[t], pv_c, acc_pk, p_row=pv_r)
             if inline_ref is not None:
-                _issue_u6_refill_predicated(inline_ref, n_pv0, pv_slots, refill_rem)
+                _issue_refill_group(
+                    inline_ref, n_pv0, pv_slots, refill_rem, range(u_eff)
+                )
             return acc_pk
+
+        def _refill_after_pv(t):
+            if inline_ref is None:
+                return
+            if single_kv_ref is None and q == 8 and refill_rem is not None:
+                # Issue once per pass over the P slots. This lets adjacent PV
+                # reads run together while limiting the delay before reusing KV.
+                offsets = _global_completed_group(t, u_eff, _GLOBAL_SHALLOW_P_SLOTS)
+                _issue_refill_group(inline_ref, n_pv0, pv_slots, refill_rem, offsets)
+            else:
+                _issue_inline_maybe_pred(inline_ref, n_pv0, pv_slots[t], t, refill_rem)
 
         n_pre = u_eff - 2
         for t in range(n_pre):
@@ -6956,8 +6983,7 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
                 masked=False,
             )
             acc_pk = _pv_chunk(pv_slots[t], _pcol(t), acc_pk)
-            if inline_ref is not None:
-                _issue_inline_maybe_pred(inline_ref, n_pv0, pv_slots[t], t, refill_rem)
+            _refill_after_pv(t)
 
         for t in (n_pre, n_pre + 1):
             ls0_acc, ls1_acc = _qk_chunk_reg(
@@ -6978,8 +7004,7 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
         )
         for t in (n_pre, n_pre + 1):
             acc_pk = _pv_chunk(pv_slots[t], _pcol(t), acc_pk)
-            if inline_ref is not None:
-                _issue_inline_maybe_pred(inline_ref, n_pv0, pv_slots[t], t, refill_rem)
+            _refill_after_pv(t)
 
         return acc_pk
 

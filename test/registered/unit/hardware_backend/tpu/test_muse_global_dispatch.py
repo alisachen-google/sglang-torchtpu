@@ -9,6 +9,7 @@ import numpy as np
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.megakernels.muse_megakernel.decode.tp.attn import (
+    _global_completed_group,
     _global_main_steps,
     _global_refill_bounds_flags,
     _global_refill_page_entries,
@@ -19,6 +20,28 @@ register_tpu_ci(est_time=3, suite="stage-a-test-tpu-unit", chips=1)
 
 
 class TestGlobalMainSteps(CustomTestCase):
+    def test_refill_groups_follow_last_use(self):
+        for steps in (1, 4, 6, 11, 12):
+            for width in (1, 2, 4, 6):
+                groups = [
+                    _global_completed_group(i, steps, width) for i in range(steps)
+                ]
+                self.assertEqual([i for g in groups for i in g], list(range(steps)))
+                for t, group in enumerate(groups):
+                    if group:
+                        self.assertEqual(group.stop, t + 1)
+                        self.assertLessEqual(len(group), width)
+                        self.assertTrue(len(group) == width or t + 1 == steps)
+                # Across ring wrap, suppressed copies must stay suppressed even
+                # in later groups with nonzero starting offsets.
+                for rem in range(-1, steps + 2):
+                    for start in (0, 28, 31):
+                        seen = [(start + i) % 32 for g in groups for i in g if i < rem]
+                        expected = [
+                            (start + i) % 32 for i in range(max(0, min(steps, rem)))
+                        ]
+                        self.assertEqual(seen, expected)
+
     def test_dispatch_and_refill_order(self):
         for unroll in (6, 12):
 
