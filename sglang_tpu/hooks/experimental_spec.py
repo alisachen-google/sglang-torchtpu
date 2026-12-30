@@ -24,17 +24,16 @@ from __future__ import annotations
 
 import collections
 import os
-
 from collections.abc import Callable
 from dataclasses import replace
 
 import torch
-
 from sglang.srt.managers.overlap_utils import FutureMap
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.runtime_context import get_disagg, get_spec
 from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
+
 from sglang_tpu._logging import get_logger
 from sglang_tpu.experimental import (
     experimental_spec_enabled,
@@ -241,7 +240,10 @@ def build_disagg_block_input(
     # the PD transfer of the draft pool, or comes from the shipped hidden rows.
     if not uses_host_batch(batch):
         return original(batch, last_tokens_tensor, future_map)
-    from sglang_tpu.experimental import pd_decode_draft_prefill
+    from sglang_tpu.experimental import (
+        get_pd_dflash2_mk_seeder,
+        pd_decode_draft_prefill,
+    )
     from sglang_tpu.experimental.speculative.block_info import (
         HostPaddedBlockDraftInput,
     )
@@ -252,10 +254,16 @@ def build_disagg_block_input(
     if pd_decode_draft_prefill():
         # The prefill shipped target hidden rows; project them into the draft KV here.
         get_pd_draft_prefiller()(batch)
+    mk_seeder = get_pd_dflash2_mk_seeder()
+    kv_fence_tail = (
+        mk_seeder(batch, last_tokens_tensor) if mk_seeder is not None else None
+    )
     draft_input = HostPaddedBlockDraftInput(
         bonus_tokens=last_tokens_tensor,
         new_seq_lens=batch.seq_lens.to(torch.int64),
     )
+    if kv_fence_tail is not None:
+        draft_input.kv_fence_tail = kv_fence_tail
     return _relay_disagg_seed(batch, draft_input, future_map)
 
 
@@ -288,6 +296,7 @@ def _relay_disagg_seed(
 def _pd_checkpoint_slots_cpu(batch: ScheduleBatch) -> torch.Tensor | None:
     """CPU mamba slot IDs to reset for a PD prebuilt batch, or None."""
     from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
+
     from sglang_tpu.mamba_pool import TpuMambaPool
 
     pool = batch.req_to_token_pool
@@ -483,6 +492,7 @@ def spec_need_hidden_states(original):
 
 def kimi_spec_defaults(original, server_args):
     from sglang.srt.arg_groups.overrides import resolving_view
+
     from sglang_tpu.experimental import experimental_spec_enabled
 
     cfg = resolving_view(server_args)
@@ -498,6 +508,7 @@ def budget_pd_hidden_pool(result, kvc):
     """Count the PD hidden pool in the KV budget of the server that builds it."""
     from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
     from sglang.srt.runtime_context import get_parallel
+
     from sglang_tpu.experimental import pd_decode_draft_prefill
     from sglang_tpu.experimental.speculative.pd_draft_prefill import (
         pd_hidden_bytes_per_token,
@@ -533,6 +544,7 @@ def reject_overlong_pd_draft_prompt(original, queue, req) -> bool:
     from http import HTTPStatus
 
     from sglang.srt.disaggregation.utils import prepare_abort
+
     from sglang_tpu.experimental.speculative.pd_draft_prefill import (
         pd_draft_prompt_cap,
     )

@@ -7,12 +7,10 @@ import dataclasses
 import math
 from abc import abstractmethod
 from collections.abc import Callable
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import msgspec
 import torch
-from torch import nn
-
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.layers.utils.common import PPMissingLayer
 from sglang.srt.lora.layers import unwrap_lora_layer
@@ -25,6 +23,8 @@ from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.models.dflash import DFlashDraftModel
 from sglang.srt.runtime_context import get_disagg, get_parallel, get_schedule, get_spec
+from torch import nn
+
 from sglang_tpu.dflash_draft_kv_write import dflash_write_draft_kv
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.compilation.block_compile_policy import (
@@ -44,6 +44,9 @@ from sglang_tpu.experimental.speculative.spec_types import (
     VerifyRows,
 )
 from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool
+
+if TYPE_CHECKING:
+    from sglang_tpu.megakernels.dflash2_megakernel import DFlash2Megakernel
 
 # (step_logits [pbs, V], step_idx) -> sampled [pbs] tokens.
 DraftSampler = Callable[[torch.Tensor, int], torch.Tensor]
@@ -124,6 +127,8 @@ class TpuBlockDraftWorker(TpuDraftWorker):
     # Set by alloc_memory_pool when the draft KV lives in a per-request ring.
     kv_ring: DraftKvRing | None = None
     kv_ring_floors: DraftKvRingFloors | None = None
+    # Set by alloc_memory_pool when SGLANG_TPU_DFLASH2_MEGAKERNEL is enabled.
+    dflash2_megakernel: DFlash2Megakernel | None = None
     # Whether the worker seeds per-request draft state after extend and commit.
     seeds_draft_state = False
     # SGLANG_TPU_DFLASH_DRAFT_MEGAKERNEL / SGLANG_TPU_DFLASH_FUSED_KV_WRITER, set by a
@@ -309,6 +314,8 @@ class TpuBlockDraftWorker(TpuDraftWorker):
         return window
 
     def precompile_draft(self) -> None:
+        if self.dflash2_megakernel is not None:
+            return
         # Before any draft program compiles: the kernels' packed weights join the
         # draft model's graph inputs.
         self._install_step_kernels()
