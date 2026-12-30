@@ -59,3 +59,38 @@ python3 -m benchmark.tpu.recipe.configs.muse_spark.windowed_draft
 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     python3 -m benchmark.tpu.launch_server --config recipe/configs/muse_spark/agentx_c22.py
 ```
+
+### Plan a decode KV pool change from a measured run
+
+On a TPU decode worker with separate, ratio-sized FULL and sliding-window
+pools, the window can have spare capacity while long FULL prefixes are
+evicted between turns. The following command compares proposed ratios
+without changing the launch. Supply aligned capacities from one rank and
+per-token bytes summed across all layers on that rank. Include draft KV
+when it shares a pool's lifetime.
+
+```bash
+python3 -m benchmark.tpu.plan_decode_window \
+  --full-tokens 6614784 --window-tokens 411648 \
+  --page-size 256 --full-bytes 4096 --window-bytes 14336 \
+  --min-window-tokens "$((2 * 59136))" 1/32 1/48 1/64 1/80
+```
+
+Here 59,136 was the largest sampled window occupancy, excluding free
+and evictable pages. The example sets aside twice that much for bursts.
+Choose the floor for your admission limit, transfer slots, window length
+and draft settings. Recheck the peak when these change. Sampled occupancy
+can miss short bursts.
+
+The tool spends only the bytes in the observed pools, rounds FULL down
+to pages and SWA down to groups of eight pages, and proposes the candidate
+with the most FULL capacity above the window floor. A null
+`decode_overlay` means none qualifies. Exclude configurations with fixed
+pool caps, unified memory, separate per-request window rings or extra
+per-stage allocations from this calculation.
+
+For an A/B test, merge the non-null overlay into the decode worker's
+`MUSE_PD_ARGS_JSON`. Keep prefill, weights and KV precision fixed. Check
+the allocator's reported sizes, live SWA demand, admission stalls,
+retractions, transfer volume and repeated outputs before a serving run.
+The estimate alone cannot establish a speedup.
