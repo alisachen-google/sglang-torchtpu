@@ -21,6 +21,7 @@ from sglang_tpu.hooks.all_gather_via_all_reduce import (
 from sglang_tpu.hooks.attn_residual import register_attn_residual_ops
 from sglang_tpu.hooks.attn_tp import device_supports_input_scattered
 from sglang_tpu.hooks.cpu_pinning import bind_rank_cpu_set, pin_scheduler_main_thread
+from sglang_tpu.hooks.decode_prealloc import hook_specs as decode_prealloc_hooks
 from sglang_tpu.hooks.dflash_mla import (
     dflash_mla_head_dims,
     select_dflash_mla_attention,
@@ -602,6 +603,8 @@ HOOKS.extend(expert_location_hooks())
 
 HOOKS.extend(qwen3_5_hooks())
 HOOKS.extend(gpt_oss_bf16_ep_hooks())
+
+HOOKS.extend(decode_prealloc_hooks())
 
 HOOKS.extend(prefill_hol_bypass_hooks())
 
