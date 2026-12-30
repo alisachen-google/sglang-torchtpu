@@ -10,8 +10,29 @@ import functools
 import jax
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.attention.pallas.batched_rpa import kernel, schedule
+from sglang_tpu.attention.pallas.batched_rpa import configs, kernel, schedule
 from sglang_tpu.megakernels.muse_megakernel.prefill.sptp import rpa as sprpa
+
+
+def _global_query_blocks(cfgs: configs.RpaConfigs) -> configs.BlockSizes:
+    """Use one vector of query lanes for the global transposed score tile.
+
+    Keep the outer query and KV blocks intact. Narrow only the independent
+    query axis of the two dots, leaving the reduction order and KV indexing
+    alone. Each vector must contain an integral number of full head groups.
+    """
+    block = cfgs.block
+    if (
+        cfgs.model.sliding_window is not None
+        or not cfgs.serve.no_max
+        or not cfgs.use_transposed
+    ):
+        return block
+    lanes = pltpu.get_tpu_info().num_lanes
+    queries, rem = divmod(lanes, cfgs.aligned_num_q_heads_per_kv_head)
+    if rem or not queries or queries >= block.bq_c_sz or block.bq_c_sz % queries:
+        return block
+    return dataclasses.replace(block, bq_c_sz=queries)
 
 
 @functools.partial(
@@ -81,6 +102,7 @@ def rpa_group(
     )
     cfgs = dataclasses.replace(
         cfgs,
+        block=_global_query_blocks(cfgs),
         serve=dataclasses.replace(
             cfgs.serve,
             kv_cache_row0=head0,
