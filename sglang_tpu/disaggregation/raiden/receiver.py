@@ -1771,7 +1771,18 @@ class RaidenKVReceiver(CommonKVReceiver):
         then hand its pages back while that transfer runs."""
         if self.conclude_state is not None:
             return self.conclude_state
-        self.kv_mgr._drain_engine()
+        # A pipeline pull can only be posted after send_metadata installs
+        # its destination. Polling a waiter for pages would scan the whole
+        # engine for unrelated rooms. Keep the ordinary failure and timeout
+        # checks, and drain every registered receiver independently.
+        awaiting_pages = (
+            self.init_time is None
+            and not self._started
+            and self.kv_mgr._pipeline is not None
+            and self.kv_mgr._pipeline.awaiting_decode_pages(self.bootstrap_room)
+        )
+        if not awaiting_pages:
+            self.kv_mgr._drain_engine()
         if self.kv_mgr.is_failed(self.bootstrap_room):
             return self._conclude_failed()
         status = self.kv_mgr.check_status(self.bootstrap_room)
@@ -1787,6 +1798,10 @@ class RaidenKVReceiver(CommonKVReceiver):
         reason = self._check_handshake_timeout(status)
         if reason is not None:
             return self._conclude_failed(reason=reason)
+        if awaiting_pages:
+            # Registration may have raced this check. Never admit a pull
+            # from a pass which skipped the engine drain.
+            return self.kv_mgr.check_status(self.bootstrap_room)
         if self.kv_mgr.maybe_start_pull(self.bootstrap_room) and not self._started:
             # The manager turned the room Transferring inside the admission.
             self._started = True

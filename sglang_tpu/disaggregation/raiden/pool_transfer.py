@@ -2296,6 +2296,18 @@ class RaidenPoolTransfer:
             self._reply_stage(room)
         self._reply(room)
 
+    def awaiting_decode_pages(self, room: int) -> bool:
+        """Can this handshake wait without delaying native work or cleanup?"""
+        with self.lock:
+            # A cleared room can still own an unfinished transfer. Keep
+            # polling until the last of these orphaned transfers settles.
+            return (
+                not self.cleared
+                and room not in self.receives
+                and room not in self.done_recv
+                and room not in self.failed
+            )
+
     def maybe_start_pull(self, room):
         mgr = self.manager
         with self.lock, mgr._state_lock:
