@@ -110,6 +110,7 @@ class KVFreeFence:
         self._in_flight: Deque[Tuple[int, float, object]] = deque()
         # Latest seq a device sync has covered.
         self._device_done = 0
+        self._prealloc_launch_seq: Optional[int] = None
         self._forward_write_target = False
         self._free_write_horizon: Optional[float] = None
         self._after: Deque[_AfterInFlight] = deque()
@@ -230,6 +231,22 @@ class KVFreeFence:
             self._release(oldest - 1)
         self._maybe_log_stats()
 
+    @contextmanager
+    def decode_preallocation(self) -> Iterator[None]:
+        """Cover the launch that returned just before deferred preallocation.
+
+        On an idle step there is no pending result. On a busy step run_batch
+        has returned, but on_forward_launched comes after allocation. Only a
+        device sync inside this scope can release pages for that sequence.
+        """
+        previous = self._prealloc_launch_seq
+        if self._in_flight and self._in_flight[-1][2] is None:
+            self._prealloc_launch_seq = self._formed
+        try:
+            yield
+        finally:
+            self._prealloc_launch_seq = previous
+
     def wait_for_in_flight(self) -> None:
         """Block until every in-flight forward finishes, then release the
         pages freed during them."""
@@ -242,7 +259,11 @@ class KVFreeFence:
         # launches the later stages make from those messages (the ICI wave's
         # permute #k needs every stage's k-th launch). Keep those sends ahead.
         launched = self._formed
-        if self._in_flight and self._in_flight[-1][2] is None:
+        if (
+            self._in_flight
+            and self._in_flight[-1][2] is None
+            and launched != self._prealloc_launch_seq
+        ):
             launched -= 1
         if not self._sync_start_logged:
             self._sync_start_logged = True
@@ -250,8 +271,8 @@ class KVFreeFence:
                 "KV free fence: device sync over %d in-flight forwards",
                 sum(
                     1
-                    for seq, _, result in self._in_flight
-                    if seq > self._device_done and result is not None
+                    for seq, _, _ in self._in_flight
+                    if self._device_done < seq <= launched
                 ),
             )
         start = time.perf_counter()

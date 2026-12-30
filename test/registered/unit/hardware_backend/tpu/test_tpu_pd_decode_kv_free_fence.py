@@ -113,6 +113,25 @@ class TestPreallocUnderFence(CustomTestCase):
         self.assertEqual(self.log, ["device"])
         self.assertLessEqual(_pages(after_wait), _pages(busy))
 
+    def test_prealloc_before_launch_registration_reuses_only_synchronized_pages(self):
+        busy = self.allocator.alloc(2 * PAGE)
+        self.fence.on_batch_formed()
+        self.allocator.free(busy)
+        with self.fence.decode_preallocation():
+            free_first = self._prealloc(2)
+            self.assertFalse(_pages(free_first) & _pages(busy))
+            self.assertEqual(self.log, [])
+            reuse = self._prealloc(2)
+            self.assertEqual(self.log, ["device"])
+            self.assertEqual(_pages(reuse), _pages(busy))
+
+        # The normal overlap loop still registers and processes its result.
+        result = SimpleNamespace(copy_done=None)
+        self.fence.on_forward_launched(result)
+        self.fence.on_forward_done(result)
+        self.assertEqual(self.log, ["device"])
+        self.assertEqual(self.allocator.available_size(), 0)
+
 
 _COPIES_DRAFT_TAIL = SimpleNamespace(copy_draft_tail=True)
 

@@ -335,6 +335,8 @@ class TpuEnvs:
     # once warmup froze compilation with fail_on_recompile. Picks the same
     # precompiled graph; saves ~0.1-0.3 ms of host time per forward.
     SGLANG_TPU_DECODE_SKIP_GUARD_EVAL = EnvBool(False)
+    # Single-stage overlap decode can reserve future transfer pages after launch.
+    SGLANG_TPU_DECODE_DEFER_PREALLOC = EnvBool(False)
     # Compiled (dynamo + AOTAutograd) inference graphs whose input mutations
     # are plain data mutations (KV / recurrent state) use a lean AOTAutograd
     # runtime wrapper that copies all updated inputs back with one

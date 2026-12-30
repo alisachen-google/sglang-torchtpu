@@ -77,6 +77,8 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         # Serving-time recompile monitor.
         "SGLANG_TPU_CHECK_RECOMPILATION",
         "SGLANG_TPU_CHECK_RECOMPILATION_SITES",
+        # Decode transfer allocation changes host scheduling only.
+        "SGLANG_TPU_DECODE_DEFER_PREALLOC",
         # Host-side Dynamo guard evaluation stance after warmup; same executables.
         "SGLANG_TPU_DECODE_SKIP_GUARD_EVAL",
         # Host-side DFlash2 draft parity probe cadence; same compiled programs.
