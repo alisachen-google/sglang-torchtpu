@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+from parameterized import parameterized
 
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -801,9 +802,11 @@ class TestExperimentalSpecHooks(CustomTestCase):
         )
         torch.testing.assert_close(draft_ids[:5], torch.tensor([11, 12, 7, 21, 22]))
 
-    def test_chain_draft_rows_hand_rpa_the_pre_row_length(self):
+    @parameterized.expand([(4,), (8,)])
+    def test_draft_rows_hand_rpa_the_pre_row_length(self, width):
         """TARGET_VERIFY RPA adds the row width itself; a post-row length let draft
         steps attend stale draft KV and cut chain acceptance by ~13%."""
+        from sglang_tpu.attention_pallas_rpa_base import BaseTpuPallasRpaAttnBackend
         from sglang_tpu.experimental.speculative.spec_ops import (
             build_chain_block_inputs,
             build_draft_block_inputs,
@@ -812,7 +815,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
 
         seq_lens = torch.tensor([10, 20, 0])
         live = torch.tensor([True, True, False])
-        positions = seq_lens[:, None] + torch.arange(4)
+        positions = seq_lens[:, None] + torch.arange(width)
         rows = VerifyRows(
             positions=positions,
             cache_locs=positions,
@@ -826,13 +829,21 @@ class TestExperimentalSpecHooks(CustomTestCase):
         self.assertEqual(step.seq_lens.tolist(), [12, 22, 0])
         self.assertEqual(step.positions.tolist(), [12, 22, 2])
         extend = build_chain_block_inputs(
-            torch.zeros((3, 4), dtype=torch.int64), rows, seq_lens, live, 0
+            torch.zeros((3, width), dtype=torch.int64), rows, seq_lens, live, 0
         )
         self.assertEqual(extend.seq_lens.tolist(), [10, 20, 0])
         block = build_draft_block_inputs(
-            torch.tensor([1, 2, 3]), rows, seq_lens, live, 0, 4
+            torch.tensor([1, 2, 3]), rows, seq_lens, live, 0, width
         )
-        self.assertEqual(block.seq_lens.tolist(), [14, 24, 0])
+        # Exercise the backend's width bump independently of the draft builder.
+        # The padding row stays inactive in the draft metadata.
+        actual = BaseTpuPallasRpaAttnBackend._target_verify_kv_lens(
+            SimpleNamespace(_next_verify_kv_lens=None), block, width
+        )
+        self.assertEqual(actual[live].tolist(), [10 + width, 20 + width])
+        torch.testing.assert_close(block.seq_lens, seq_lens)
+        torch.testing.assert_close(block.extend_prefix_lens, seq_lens.int())
+        self.assertEqual(block.extend_seq_lens.tolist(), [width, width, 0])
 
     def test_mtp_takes_the_chain_paths_only_when_enabled(self):
         from sglang_tpu.experimental import is_experimental_spec_worker

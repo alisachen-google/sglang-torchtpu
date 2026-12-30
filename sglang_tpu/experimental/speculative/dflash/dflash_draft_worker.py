@@ -398,7 +398,9 @@ class TpuDflashDraftWorker(TpuBlockDraftWorker):
                 model,
                 input_ids=inputs.input_ids,
                 positions=inputs.positions,
-                post_block_lens=inputs.seq_lens,
+                # This path bypasses RPA and needs the end position, including
+                # every live draft token. Both terms are zero for padding.
+                post_block_lens=inputs.extend_prefix_lens + inputs.extend_seq_lens,
                 window_plan=window_plan,
                 kv_bufs=kv_pool.kv_buffer,
             )
