@@ -484,6 +484,34 @@ def _decode_add(
     return upstream(queue, req, *args, **kwargs)
 
 
+def _queued_full_ids(
+    entries: weakref.ReferenceType, tree: weakref.ReferenceType
+) -> set[int]:
+    """Snapshot only receivers still in preallocation, including after aborts."""
+    pending = entries()
+    if not pending:
+        return set()
+    ids = {
+        node_id
+        for receiver in pending.items()
+        for node_id in getattr(receiver, "_pd_waiting_full_ids", ())
+    }
+    if ids and tpu_envs.SGLANG_PD_OFFLOAD_TRACE.get():
+        cache = tree()
+        if cache is not None and _serves_from_chips(cache):
+            landing = _extension(cache).landing
+            if landing is not None and landing.tracer is not None:
+                leaves = cache.tree_core.evictable_device_leaves
+                landing.tracer.emit(
+                    "decode_prefix_order",
+                    waiting=len(pending),
+                    nodes=len(ids),
+                    candidates=sum(node.id in ids for node in leaves),
+                    leaves=len(leaves),
+                )
+    return ids
+
+
 def _create_receiver_and_enqueue(
     upstream: Callable, queue: DecodePreallocQueue, req: Any, *args, **kwargs
 ):
@@ -526,7 +554,28 @@ def _create_receiver_and_enqueue(
         cache_salt=req.cache_salt,
         limit=end,
     )
-    matched = touch(key)
+    from sglang.srt.managers.scheduler_components.request_list import IndexedReqList
+    from sglang.srt.mem_cache.evict_policy import LRUStrategy
+    from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+
+    core = cache.tree_core
+    if (
+        isinstance(queue.queue, IndexedReqList)
+        and not core.session_orders_device
+        and type(core.eviction_strategy) is LRUStrategy
+    ):
+        covered = []
+        matched = touch(key, covered=covered)
+        if covered:
+            # A receiver is a queue entry, not the request reused on rebootstrap.
+            # IDs are advisory. No node, page, or queue is kept alive by the hint.
+            result._pd_waiting_full_ids = tuple(covered)
+            full = core.components_by_type[ComponentType.FULL]
+            full.device_eviction_hints = functools.partial(
+                _queued_full_ids, weakref.ref(queue.queue), weakref.ref(cache)
+            )
+    else:
+        matched = touch(key)
     if tpu_envs.SGLANG_PD_OFFLOAD_TRACE.get():
         landing = _extension(cache).landing
         if landing is not None and landing.tracer is not None:

@@ -530,6 +530,169 @@ class TestWaitingPromptRecency(CustomTestCase):
         self.assertEqual(cache.tree_core.match_full_device_prefix(key)[0], 9)
 
 
+class TestQueuedFullEviction(CustomTestCase):
+    """Exercise the ownership list and real CPU FULL tree together."""
+
+    def setUp(self):
+        super().setUp()
+        from sglang.srt.managers.scheduler_components.request_list import (
+            IndexedReqList,
+            ListKind,
+            move,
+        )
+
+        self.move = move
+        self.cache, self.allocator = decode_cache(serves_from_chips=True)
+        self.full = self.cache.tree_core.components_by_type[ComponentType.FULL]
+        self.wait = IndexedReqList(ListKind.PD_PREALLOC, req_of=lambda entry: entry.req)
+        self.next = IndexedReqList(ListKind.PD_RETRACTED)
+        self.a = list(range(100, 116))
+        self.b = list(range(200, 216))
+        self.tail = list(range(300, 308))
+        self.move([SimpleNamespace(req=SimpleNamespace(owner_list=None))], self.wait)
+
+    def put(self, ids):
+        insert_tokens(self.cache, self.allocator, ids)
+
+    def queue(self, ids, *, rebootstrap=False):
+        from sglang_tpu import pd_decode_swa_hicache as swa
+
+        req = SimpleNamespace(
+            origin_input_ids=array("q", ids + self.tail),
+            output_ids=array("q"),
+            extra_key=None,
+            cache_salt=None,
+            skip_radix_cache_insert=False,
+            owner_list=None,
+            bootstrap_room=55,
+        )
+        q = SimpleNamespace(
+            queue=self.wait,
+            tree_cache=self.cache,
+            _window_tails=lambda n: {"window": len(self.tail)},
+        )
+
+        def submit(queue, request):
+            receiver = SimpleNamespace(req=request, is_rebootstrap=rebootstrap)
+            self.move([receiver], queue.queue)
+            return receiver
+
+        with patch.object(swa, "uses_full_only_host_cache", return_value=True):
+            return dram_offload_hooks._create_receiver_and_enqueue(submit, q, req)
+
+    def evict(self, n):
+        with hooked_eviction():
+            self.assertEqual(
+                self.cache.evict(EvictParams(num_tokens=n)).num_tokens_evicted, n
+            )
+        self.assertIsNone(self.full._device_walk_key)
+        self.assertTrue(host_is_untouched(self.cache))
+
+    def test_queue_moves_the_victim_but_all_pages_stay_reclaimable(self):
+        self.put(self.a)
+        waiting = self.queue(self.a)
+        self.put(self.b)
+        self.assertTrue(waiting._pd_waiting_full_ids)
+        self.assertEqual(self.cache.evictable_size(), 32)
+        self.evict(16)
+        self.assertEqual(device_hit(self.cache, self.b), 0)
+        self.assertEqual(device_hit(self.cache, self.a), 16)
+        self.evict(16)
+        self.assertEqual(self.allocator.available_size(), 64)
+        # Stale ids left on an older receiver cannot match a replacement node.
+        self.put(self.a)
+        self.put(self.b)
+        self.evict(16)
+        self.assertEqual(device_hit(self.cache, self.a), 0)
+
+    def test_trace_reports_whether_pending_data_is_evictable(self):
+        tracer = MagicMock()
+        self.cache.cache_controller.decode_dram_extension = (
+            dram_offload_hooks.DecodeDramOffloadExtension(
+                landing=SimpleNamespace(tracer=tracer),
+                source=None,
+                serves_from_chips=True,
+            )
+        )
+        self.put(self.a)
+        self.queue(self.a)
+        self.put(self.b)
+        with tpu_envs.SGLANG_PD_OFFLOAD_TRACE.override(True):
+            self.evict(16)
+        tracer.emit.assert_called_once_with(
+            "decode_prefix_order", waiting=2, nodes=1, candidates=1, leaves=2
+        )
+
+    def test_last_receiver_leaving_ends_deferral_before_the_next_walk(self):
+        self.put(self.a)
+        first = self.queue(self.a)
+        second = self.queue(self.a)
+        self.move([first.req], self.next)
+        self.assertEqual(
+            self.full.device_eviction_hints(), set(second._pd_waiting_full_ids)
+        )
+        self.move([second.req], self.next)
+        self.put(self.b)
+        self.evict(16)
+        self.assertEqual(device_hit(self.cache, self.a), 0)
+        self.assertEqual(device_hit(self.cache, self.b), 16)
+
+    def test_partial_last_node_does_not_promote_unmatched_suffix(self):
+        self.put(self.a)
+        self.put(self.a + self.b)
+        entry = self.queue(self.a + self.b[:4])
+        head, tail = tree_nodes(self.cache)
+        self.assertEqual(entry._pd_waiting_full_ids, (head.id,))
+        self.assertNotIn(tail.id, self.full.device_eviction_hints())
+        self.put(self.b)
+        self.evict(32)
+        self.assertEqual(device_hit(self.cache, self.a + self.b), 16)
+        self.assertEqual(device_hit(self.cache, self.b), 0)
+        self.evict(16)
+
+    def test_no_deferral_for_miss_partial_only_or_rebootstrap(self):
+        self.put(self.a)
+        for e in (
+            self.queue(self.b),
+            self.queue(self.a[:8]),
+            self.queue(self.a, rebootstrap=True),
+        ):
+            self.assertFalse(hasattr(e, "_pd_waiting_full_ids"))
+        self.assertIsNone(self.full.device_eviction_hints)
+
+    def test_live_lock_wins_even_if_only_other_leaf_is_waiting(self):
+        self.put(self.a)
+        self.queue(self.a)
+        self.put(self.b)
+        other = self.cache.tree_core.match_full_device_prefix(
+            RadixKey(array("q", self.b))
+        )[1]
+        lock = self.cache.lock(other)
+        try:
+            self.evict(16)
+            self.assertEqual(device_hit(self.cache, self.a), 0)
+            self.assertEqual(device_hit(self.cache, self.b), 16)
+        finally:
+            self.cache.unlock(lock)
+
+    def test_queue_snapshot_has_no_ownership_and_respects_explicit_policy(self):
+        import gc
+        import weakref
+
+        from sglang.srt.mem_cache.evict_policy import FIFOStrategy
+
+        self.put(self.a)
+        with patch.object(self.cache.tree_core, "eviction_strategy", FIFOStrategy()):
+            self.queue(self.a)
+            self.assertIsNone(self.full.device_eviction_hints)
+        self.queue(self.a)
+        ref = weakref.ref(self.wait)
+        del self.wait
+        gc.collect()
+        self.assertIsNone(ref())
+        self.assertEqual(self.full.device_eviction_hints(), set())
+
+
 class TestKeptPrefixIsDroppedNotWrittenBack(CustomTestCase):
     def test_eviction_frees_the_pages_and_leaves_the_host_pool_alone(self):
         cache, allocator = decode_cache(serves_from_chips=True)

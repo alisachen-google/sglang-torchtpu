@@ -1320,15 +1320,26 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 break
         return matched_len, node.id, pinned_len
 
-    def touch_full_device_prefix(self, key: RadixKey) -> int:
+    def touch_full_device_prefix(
+        self, key: RadixKey, *, covered: Optional[list[NodeId]] = None
+    ) -> int:
         """Refresh only resident FULL nodes, returning the matched token count.
 
         Keep the existing node boundaries even on a partial match. This is
         a recency hint only. A consumer still needs to match and lock at use.
         """
-        matched, node_id, _ = self.match_full_device_prefix(key)
+        matched, node_id, span = self.match_full_device_prefix(key)
         if matched:
-            self._refresh_full_recency(self.node_by_id(node_id))
+            node = self.node_by_id(node_id)
+            self._refresh_full_recency(node)
+            if covered is not None:
+                # A partial last node may include an unrelated suffix. Only
+                # report whole nodes. Their ids never confer a right to reuse.
+                if span > matched:
+                    node = node.parent
+                while node is not self.root_node:
+                    covered.append(node.id)
+                    node = node.parent
         return matched
 
     @staticmethod
