@@ -646,6 +646,156 @@ class TestExperimentalEagle3(CustomTestCase):
             block_correct.float().mean().item(), token_correct.float().mean().item()
         )
 
+    def test_dense_block_verification_matches_the_same_support(self):
+        """All vocabulary columns in token order give identical RNG lanes."""
+        bs, vocab = 32, 8
+        gen = torch.Generator().manual_seed(31)
+        ids = torch.arange(vocab)
+        for n in (1, 3, 7):
+            # Candidate verification expects descending target logits. Sort
+            # once, using rank as the token id in both vocabularies.
+            logits = (
+                torch.randn(bs * (n + 1), vocab, generator=gen)
+                .sort(descending=True)
+                .values
+            )
+            q = torch.randn(bs, n, vocab, generator=gen)
+            tokens = torch.randint(vocab, (bs, n), generator=gen)
+            limits = torch.arange(bs, dtype=torch.int32) % (n + 1)
+            temps = torch.linspace(0.7, 1.3, bs)
+            top_ks = torch.full((bs,), vocab, dtype=torch.int32)
+            top_ks[::5] = 1
+            step = torch.tensor([29])
+            args = (tokens, limits, q, temps, top_ks)
+            with patch.object(spec_ops, "TARGET_CANDIDATES", vocab):
+                expected = accept_drafts_candidates(
+                    logits,
+                    ids.expand(bs * (n + 1), vocab).int(),
+                    tokens,
+                    limits,
+                    ids.expand(bs, n, vocab),
+                    q,
+                    temps,
+                    top_ks,
+                    step,
+                    block_verification=True,
+                )
+            actual = accept_drafts_sampled(logits, *args, step, block_verification=True)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            self.assertTrue((actual[0] <= limits).all())
+            default = accept_drafts_sampled(logits, *args, step)
+            disabled = accept_drafts_sampled(
+                logits, *args, step, block_verification=False
+            )
+            torch.testing.assert_close(default, disabled, rtol=0, atol=0)
+            with patch.object(spec_ops, "tpu_filter_probs", _cpu_joint_filter):
+                filtered = accept_drafts_sampled_filtered(
+                    logits,
+                    *args,
+                    torch.ones(bs),
+                    torch.zeros(bs),
+                    step,
+                    block_verification=True,
+                )
+            torch.testing.assert_close(filtered, expected, rtol=0, atol=0)
+
+    def test_dense_block_verification_preserves_filtered_joint(self):
+        """Check two emitted tokens with proposal mass outside the nucleus."""
+        rows, n = 100000, 3
+        p = torch.tensor([0.05, 0.60, 0.25, 0.10])
+        q = torch.tensor([0.50, 0.05, 0.15, 0.30])
+        gen = torch.Generator().manual_seed(0)
+
+        def step(seed, block):
+            drafts = torch.multinomial(
+                q, rows * n, replacement=True, generator=gen
+            ).view(rows, n)
+            with patch.object(spec_ops, "tpu_filter_probs", _cpu_joint_filter):
+                correct, bonus = accept_drafts_sampled_filtered(
+                    p.log().expand(rows * (n + 1), -1),
+                    drafts,
+                    torch.full((rows,), n, dtype=torch.int32),
+                    q.log().expand(rows, n, -1),
+                    torch.ones(rows),
+                    torch.full((rows,), len(p), dtype=torch.int32),
+                    torch.full((rows,), 0.94),
+                    torch.zeros(rows),
+                    torch.tensor([seed]),
+                    block_verification=block,
+                )
+            emitted = torch.where(
+                torch.arange(n)[None] < correct[:, None], drafts, bonus[:, None]
+            )
+            return correct, emitted
+
+        baseline, _ = step(1, False)
+        count, a = step(2, True)
+        _, b = step(3, True)
+        second = torch.where(count >= 1, a[:, 1], b[:, 0])
+        joint = torch.bincount(a[:, 0] * len(p) + second, minlength=len(p) ** 2)
+        target = p.clone()
+        target[0] = 0
+        target /= target.sum()
+        torch.testing.assert_close(
+            joint.view(len(p), -1).float() / rows,
+            torch.outer(target, target),
+            atol=0.004,
+            rtol=0,
+        )
+        self.assertEqual(joint.view(len(p), -1)[0].sum().item(), 0)
+        self.assertEqual(joint.view(len(p), -1)[:, 0].sum().item(), 0)
+        self.assertGreater(count.float().mean().item(), baseline.float().mean().item())
+
+    def test_dense_block_verification_warmup_and_serving(self):
+        worker = object.__new__(TpuBlockSpecWorker)
+        worker.device = "cpu"
+        worker._rng_step = torch.zeros(1, dtype=torch.int64)
+        worker._block_verification = True
+        self.assertFalse(_chain_worker()._block_verification)
+        tokens = torch.tensor([[2, 3, 1], [4, 2, 0]])
+        draft_logits = torch.zeros(2, 3, 5)
+        with patch.object(base_spec_worker, "warmup_compiled_op") as warm:
+            worker._warmup_sampled_accept(2, tokens, draft_logits)
+        self.assertEqual(len(warm.call_args_list), 2)
+        for call in warm.call_args_list:
+            self.assertIs(call.args[-1], True)
+
+        bucket = worker._padding_bucket(2, sampled=True)._replace(
+            live_mask=torch.tensor([True, False]),
+            target_candidates=False,
+            top_ks=torch.full((2,), 5, dtype=torch.int32),
+            top_ps=torch.tensor([0.95, 1.0]),
+            min_ps=torch.zeros(2),
+        )
+        draft = DraftResult(
+            draft_tokens=tokens,
+            num_verify_drafts=torch.tensor([3, 0], dtype=torch.int32),
+            draft_logits=draft_logits,
+        )
+        for filtered in (False, True):
+            with (
+                patch.object(
+                    spec_ops, "_block_verify", wraps=spec_ops._block_verify
+                ) as check,
+                patch.object(spec_ops, "tpu_filter_probs", _cpu_joint_filter),
+            ):
+                accept, next_step = worker.verifier.accept(
+                    logits_output=SimpleNamespace(
+                        has_next_token_global_top_k=False,
+                        next_token_logits=torch.zeros(8, 5),
+                    ),
+                    draft_result=draft,
+                    bucket=bucket._replace(need_top_p=filtered),
+                    num_verify_rows=4,
+                    rng_step=worker._rng_step,
+                    threshold_single=1.0,
+                    threshold_acc=1.0,
+                    block_verification=True,
+                )
+            check.assert_called_once()
+            self.assertEqual(accept.accept_lens.tolist(), [4, 0])
+            self.assertEqual(next_step.item(), 1)
+
     def test_hash_uniforms_match_the_uint32_reference(self):
         """The int32-lane hash keeps MurmurHash3's uint32 bits (masked int64 reference)."""
         mask = 0xFFFFFFFF

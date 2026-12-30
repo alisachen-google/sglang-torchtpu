@@ -423,11 +423,12 @@ def accept_drafts_sampled(
     temperatures: torch.Tensor,
     top_ks: torch.Tensor,
     rng_step: torch.Tensor,
+    block_verification: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Lossless acceptance of a draft chain (Leviathan et al. 2023).
 
-    Draft j is accepted with prob min(1, p_j(d_j) / q_j(d_j)); at the first
-    rejection k the bonus is drawn from norm(max(p_k - q_k, 0)), else from p_k.
+    By default, draft j is accepted with prob min(1, p_j(d_j) / q_j(d_j)).
+    Block verification selects an accepted prefix jointly and scales the residual.
     Rows with top_k <= 1 take the greedy rule. draft_logits [bs, N, V] are the
     logits q was sampled from (before temperature); temperatures and top_ks are [pbs].
     Returns num_correct_drafts and bonus_tokens, [pbs] each.
@@ -445,6 +446,7 @@ def accept_drafts_sampled(
         num_verify_drafts,
         top_ks,
         rng_step,
+        block_verification,
     )
 
 
@@ -458,6 +460,7 @@ def accept_drafts_sampled_filtered(
     top_ps: torch.Tensor,
     min_ps: torch.Tensor,
     rng_step: torch.Tensor,
+    block_verification: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """accept_drafts_sampled against the target filtered like the target sampler.
 
@@ -479,6 +482,7 @@ def accept_drafts_sampled_filtered(
         num_verify_drafts,
         top_ks,
         rng_step,
+        block_verification,
     )
 
 
@@ -490,6 +494,7 @@ def _accept_drafts_rejection_sampling(
     num_verify_drafts: torch.Tensor,
     top_ks: torch.Tensor,
     rng_step: torch.Tensor,
+    block_verification: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Rejection-sampling acceptance over p [bs, N + 1, V] and q [bs, N, V]; greedy rows where top_k <= 1.
 
@@ -509,14 +514,21 @@ def _accept_drafts_rejection_sampling(
     p_draft = torch.where(vocab_onehot, p[:, :n], 0).sum(-1)
     q_draft = torch.where(vocab_onehot, q, 0).sum(-1)
     u = hash_uniforms(rng_step, _STREAM_ACCEPT, tuple(p_draft.shape))
-    # u < p / q without dividing by q. The uniforms are half-open, [0, 1), so the
-    # strict test accepts with probability p / q and never at p = 0.
-    sample_ok = (u * q_draft < p_draft) & verify_mask
-    sample_num_correct = _leading_true(sample_ok)
+    scale = None
+    if block_verification:
+        sample_num_correct, scale = _block_verify(
+            p, q, p_draft, q_draft, u, num_verify_drafts
+        )
+        sample_num_correct = sample_num_correct.to(greedy_num_correct.dtype)
+    else:
+        # Half-open uniforms: accept with probability p / q and never at p = 0.
+        sample_ok = (u * q_draft < p_draft) & verify_mask
+        sample_num_correct = _leading_true(sample_ok)
 
     p_at = pick(p, sample_num_correct)
     q_at = pick(q, sample_num_correct.clamp_max(n - 1))
-    residual = (p_at - q_at).clamp_min(0)
+    correction = scale[:, None] * p_at if scale is not None else p_at
+    residual = (correction - q_at).clamp_min(0)
     # All-zero residual only arises from rounding when p == q; p is exact there.
     residual = torch.where(residual.sum(-1, keepdim=True) > 0, residual, p_at)
     rejected = (sample_num_correct < num_verify_drafts)[:, None]
@@ -578,8 +590,12 @@ def accept_drafts_candidates(
     q_draft = torch.where(draft_ids == drafts, q, 0).sum(-1)
     u = hash_uniforms(rng_step, _STREAM_ACCEPT, tuple(p_draft.shape))
     if block_verification:
-        sample_num_correct, residual_scale = _block_verify_candidates(
-            p, q, top_ids, draft_ids, p_draft, q_draft, u, num_verify_drafts
+        # q of slot i on row i's target candidates; q elsewhere meets p = 0.
+        q_on_rows = torch.where(
+            top_ids[:, :n, :, None] == draft_ids[:, :, None, :], q[:, :, None, :], 0
+        ).sum(-1)
+        sample_num_correct, residual_scale = _block_verify(
+            p, q_on_rows, p_draft, q_draft, u, num_verify_drafts
         )
     else:
         # Strict on the half-open uniforms, as in the full-vocabulary rule.
@@ -612,17 +628,19 @@ def accept_drafts_candidates(
     )
 
 
-def _block_verify_candidates(
+def _block_verify(
     p: torch.Tensor,
-    q: torch.Tensor,
-    top_ids: torch.Tensor,
-    draft_ids: torch.Tensor,
+    q_on_rows: torch.Tensor,
     p_draft: torch.Tensor,
     q_draft: torch.Tensor,
     u: torch.Tensor,
     num_verify_drafts: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Block verification (Sun et al. 2024, Algorithm 2) on the candidate supports.
+    """Block verification (Sun et al. 2024, Algorithm 2) on the target support.
+
+    p [bs, n + 1, V] and q_on_rows [bs, n, V] share the same columns, either
+    target candidates per row or the full vocabulary. q stays unnormalized on
+    the target support: missing proposal mass has zero target probability.
 
     r_i = min(1, r_(i-1) p(d_i) / q(d_i)); prefix i < nv is accepted with prob
     h_i = m_i / (m_i + 1 - r_i), m_i = sum (r_i p_i - q_i)+ over row i, prefix nv
@@ -638,13 +656,9 @@ def _block_verify_candidates(
         prefix = torch.clamp_max(prefix * ratio[:, slot], 1.0)
         probs.append(prefix)
     r = torch.stack(probs, dim=1)
-    # q of slot i on row i's target candidates; q elsewhere meets p = 0.
-    q_on_rows = torch.where(
-        top_ids[:, :n, :, None] == draft_ids[:, :, None, :], q[:, :, None, :], 0
-    ).sum(-1)
     # Prefix i (column i - 1) scales row i and slot i; prefix n has no next row.
     mass = (r[:, : n - 1, None] * p[:, 1:n] - q_on_rows[:, 1:n]).clamp_min(0).sum(-1)
-    mass = torch.cat([mass, torch.zeros_like(mass[:, :1])], dim=1)
+    mass = torch.cat([mass, torch.zeros_like(r[:, :1])], dim=1)
     lengths = torch.arange(1, n + 1, dtype=torch.int32, device=p.device)[None, :]
     h = mass / (mass + 1 - r).clamp_min(torch.finfo(torch.float32).tiny)
     exact = (lengths == nv[:, None]) | (r <= 0) | (r >= 1)
@@ -900,6 +914,7 @@ def accept_sampled_step(
     seq_lens: torch.Tensor,
     live_mask: torch.Tensor,
     rng_step: torch.Tensor,
+    block_verification: bool = False,
 ) -> tuple[AcceptResult, torch.Tensor]:
     """accept_drafts_sampled and _finalize in one program; also the next rng_step."""
     num_correct, bonus = accept_drafts_sampled(
@@ -910,6 +925,7 @@ def accept_sampled_step(
         temperatures,
         top_ks,
         rng_step,
+        block_verification,
     )
     accept = _finalize(draft_tokens, num_correct, bonus, seq_lens, live_mask)
     return accept, rng_step + 1
@@ -928,6 +944,7 @@ def accept_sampled_filtered_step(
     seq_lens: torch.Tensor,
     live_mask: torch.Tensor,
     rng_step: torch.Tensor,
+    block_verification: bool = False,
 ) -> tuple[AcceptResult, torch.Tensor]:
     """accept_drafts_sampled_filtered and _finalize in one program; the owner warms it."""
     num_correct, bonus = accept_drafts_sampled_filtered(
@@ -940,6 +957,7 @@ def accept_sampled_filtered_step(
         top_ps,
         min_ps,
         rng_step,
+        block_verification,
     )
     accept = _finalize(draft_tokens, num_correct, bonus, seq_lens, live_mask)
     return accept, rng_step + 1
