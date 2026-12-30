@@ -60,6 +60,10 @@ class FullComponent(TreeComponent):
         )
         # Kept across one eviction walk; without session refs no priority changes mid-walk.
         self._host_eviction_heap: Optional[list] = None
+        # Optional snapshot of pending consumers. Never a lock. Even when
+        # every candidate is pending, the same walk can still meet its quota.
+        self.device_eviction_hints: Optional[Callable[[], set[NodeId]]] = None
+        self._device_walk_key = None
 
     def _ensure_eviction_strategy(self) -> None:
         if self.session_ref_eviction_strategy is None:
@@ -218,9 +222,23 @@ class FullComponent(TreeComponent):
         self._ensure_eviction_strategy()
         self._evict_device_request_cnt = request_cnt
         self._evict_device_last_node = None
+        # Freeze the ordering for the entire walk, including parents that
+        # become leaves as their children are evicted.
+        key = self._device_eviction_key
+        if (
+            self.device_eviction_hints is not None
+            and not self.tree_core.session_orders_device
+            and (pending := self.device_eviction_hints())
+        ):
+            priority = self.tree_core.eviction_strategy.get_priority
+
+            def pending_last(node):
+                return node.id in pending, priority(node)
+
+            key = pending_last
+        self._device_walk_key = key
         self._evict_device_heap = [
-            (self._device_eviction_key(n), n)
-            for n in self.tree_core.evictable_device_leaves
+            (key(n), n) for n in self.tree_core.evictable_device_leaves
         ]
         heapq.heapify(self._evict_device_heap)
 
@@ -240,7 +258,7 @@ class FullComponent(TreeComponent):
         ):
             heapq.heappush(
                 self._evict_device_heap,
-                (self._device_eviction_key(lv.parent), lv.parent),
+                (self._device_walk_key(lv.parent), lv.parent),
             )
         self._evict_device_last_node = None
         while tracker[ct] < self._evict_device_request_cnt and self._evict_device_heap:
@@ -252,6 +270,7 @@ class FullComponent(TreeComponent):
         return None
 
     def _evict_device_end(self) -> None:
+        self._device_walk_key = None
         self._evict_device_heap = []
         self._evict_device_last_node = None
         self._host_eviction_heap = None
