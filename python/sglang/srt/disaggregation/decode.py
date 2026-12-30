@@ -4938,6 +4938,7 @@ class SchedulerDisaggregationDecodeMixin:
         # Prompt lengths are stable across ranks even when the previous
         # step's outputs are still in flight. Charge shared prefixes per
         # stream: each query attends to its own context.
+        bypassed = None
         budget = envs.SGLANG_DECODE_JOIN_PROMPT_TOKENS.get()
         if budget > 0 and num_not_used_batch > 0 and not health_check_only:
             # Projections and MoE also scale with the number of streams.
@@ -4949,6 +4950,9 @@ class SchedulerDisaggregationDecodeMixin:
                 if not is_health_check_req(r)
             )
             floor = max(1, envs.SGLANG_DECODE_JOIN_MIN_RUNNING.get())
+            limit = envs.SGLANG_DECODE_JOIN_MAX_BYPASSES.get()
+            if limit > 0 and not self.enable_priority_scheduling:
+                bypassed = []
         else:
             remaining = None
 
@@ -4986,14 +4990,25 @@ class SchedulerDisaggregationDecodeMixin:
                 if remaining is not None and not is_health_check_req(req):
                     tokens = row_cost + len(req.origin_input_ids)
                     # Always fill to the floor, even for a prompt larger
-                    # than the budget. Close this pass at the first ready
-                    # request that would exceed it. Keep walking for probe
-                    # retirement, without letting shorter users pass it.
+                    # than the budget. Only consider a bypass once the
+                    # floor is full, in the same ready order on all ranks.
                     if (
                         tokens > remaining
                         and curr_batch_size + len(can_run_list) >= floor
                     ):
-                        num_not_used_batch = len(can_run_list)
+                        selected = len(can_run_list)
+                        if bypassed is None or len(bypassed) >= limit:
+                            num_not_used_batch = selected
+                        else:
+                            # Each further admission passes this user and
+                            # every earlier blocker. Restrict the whole pass
+                            # to the smallest remaining allowance. A closed
+                            # pass still walks the queue to retire probes.
+                            allowance = max(0, limit - req.decode_join_bypasses)
+                            num_not_used_batch = min(
+                                num_not_used_batch, selected + allowance
+                            )
+                            bypassed.append((req, selected))
                         continue
                     remaining -= tokens
                 can_run_list.append(req)
@@ -5016,6 +5031,12 @@ class SchedulerDisaggregationDecodeMixin:
 
         if len(can_run_list) == 0:
             return None
+        if bypassed:
+            # Charge actual later admissions only, never idle polling or
+            # earlier admissions. In the presence of user traffic probes
+            # are retired or deferred before the budget walk.
+            for blocked, selected in bypassed:
+                blocked.decode_join_bypasses += len(can_run_list) - selected
         # They run from here on; one the checksum or the prebuilt result ends
         # leaves again before the merge.
         move(can_run_list, self.running_reqs)

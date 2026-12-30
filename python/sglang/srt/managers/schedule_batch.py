@@ -882,6 +882,10 @@ class Req(ReqDllmMixin):
         # request is first queued; used by longest prompt first to bound overtaking.
         self.arrival_seq: Optional[int] = None
 
+        # Admissions that have passed this ready request under a soft
+        # decode prompt budget. Keep the bound across retraction/requeue.
+        self.decode_join_bypasses = 0
+
     def get_mm_token_counts(self) -> Tuple[int, int, int]:
         """Return per-modality prompt counts, scanning media at most once."""
         if not self.mm_token_counts_ready and self.multimodal_inputs is not None:

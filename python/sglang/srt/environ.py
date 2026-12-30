@@ -940,6 +940,10 @@ class Envs:
     # Fixed per-stream compute cost in prompt-token equivalents. Applied
     # only to the soft admission budget, independent of KV reservations.
     SGLANG_DECODE_JOIN_ROW_COST_TOKENS = EnvInt(0)
+    # With a positive prompt budget, limit both the number of ready rows
+    # a fitting user can pass and the total times each user can be passed.
+    # Zero preserves strict ready order. Explicit priorities take precedence.
+    SGLANG_DECODE_JOIN_MAX_BYPASSES = EnvInt(0)
 
     # ===================================================================
     # Distributed and model-parallel runtime
