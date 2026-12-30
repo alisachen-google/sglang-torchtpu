@@ -4507,25 +4507,7 @@ def test_unfold_u10_u12_stream_col_bit_exact(rc: int, col0: int):
     np.testing.assert_array_equal(np.asarray(got), raw_u32[:, col0 : col0 + 1024])
 
 
-@pytest.mark.parametrize(
-    "q,n_req,want_shallow",
-    [
-        (4, 16, True),
-        (4, 17, True),
-        (4, 20, True),
-        (4, 22, True),
-        (4, 32, True),
-        (4, 33, False),
-        (8, 16, True),
-        (8, 32, False),
-    ],
-)
-def test_use_global_shallow_r80_to_r128_gates(q: int, n_req: int, want_shallow: bool):
-    """_use_global_shallow enables Depth-2 BF16-Q/BF16-P global attention up to bs=32 (R<=128)."""
-    from sglang_tpu.megakernels.muse_megakernel.decode.tp.attn import (
-        _use_global_shallow,
-    )
-
+def _shallow_inputs(q: int, n_req: int):
     with (
         tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
         tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
@@ -4547,7 +4529,56 @@ def test_use_global_shallow_r80_to_r128_gates(q: int, n_req: int, want_shallow: 
             cp=cfg.chunk_pages,
             kr=cfg.kv_ring,
         )
-        assert _use_global_shallow(k_stub, geo_global) is want_shallow
+        return k_stub, geo_global
+
+
+@pytest.mark.parametrize(
+    "q,n_req,want_shallow",
+    [
+        (4, 16, True),
+        (4, 17, True),
+        (4, 20, True),
+        (4, 22, True),
+        (4, 32, True),
+        (4, 33, False),
+        (8, 16, True),
+        (8, 32, False),
+    ],
+)
+def test_use_global_shallow_r80_to_r128_gates(q: int, n_req: int, want_shallow: bool):
+    assert _use_global_shallow(*_shallow_inputs(q, n_req)) is want_shallow
+
+
+@pytest.mark.parametrize("q,n_req", [(4, 6), (8, 3)])
+def test_shallow_full_24_row_steps_require_opt_in(q: int, n_req: int):
+    k, geo = _shallow_inputs(q, n_req)
+    assert k.R == q * n_req == 24
+    assert not k.c.bf16_collectives
+    assert not _use_global_shallow(k, geo)
+    for mode in (0, 1):
+        with tpu_envs.SGLANG_TPU_MUSE_MK_DEV_GLOBAL_SHALLOW.override(mode):
+            assert not _use_global_shallow(k, geo)
+    with tpu_envs.SGLANG_TPU_MUSE_MK_DEV_GLOBAL_SHALLOW.override(2):
+        assert _use_global_shallow(k, geo)
+        geo.is_global = False
+        assert not _use_global_shallow(k, geo)
+        geo.is_global = True
+        geo.kr = 16
+        assert not _use_global_shallow(k, geo)
+        geo.kr = 32
+        k.S["w2"].shape = (2, 64, 4096)
+        assert not _use_global_shallow(k, geo)
+
+
+@pytest.mark.parametrize("q,n_req", [(4, 4), (4, 5), (8, 2), (4, 8), (8, 4)])
+def test_shallow_opt_in_preserves_other_shapes(q: int, n_req: int):
+    k, geo = _shallow_inputs(q, n_req)
+    expected = k.R == 32
+    assert _use_global_shallow(k, geo) is expected
+    with tpu_envs.SGLANG_TPU_MUSE_MK_DEV_GLOBAL_SHALLOW.override(2):
+        assert _use_global_shallow(k, geo) is expected
+    with tpu_envs.SGLANG_TPU_MUSE_MK_DEV_GLOBAL_SHALLOW.override(0):
+        assert not _use_global_shallow(k, geo)
 
 
 if __name__ == "__main__":
