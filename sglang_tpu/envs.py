@@ -933,6 +933,8 @@ class TpuEnvs:
     # program (muse_megakernel/prefill/pp/). Needs fp8 SEQ_ALONG_LANE pools,
     # pallas_tpu_rpa_batched and tpu_compile_tokens in multiples of 1024.
     SGLANG_TPU_MUSE_PP_PREFILL = EnvBool(False)
+    # Use smaller FP4 expert row tiles at low mean routed occupancy.
+    SGLANG_TPU_MUSE_PP_SMALL_EXPERT_TILES = EnvBool(False)
     # Prefill program: the expert-input and post-expert-projection all-gathers in e4m3, one
     # scale per block: half their ICI bytes, ~2^-4 relative error per element.
     SGLANG_TPU_MUSE_MK_PREFILL_FP8_GATHER = EnvBool(False)

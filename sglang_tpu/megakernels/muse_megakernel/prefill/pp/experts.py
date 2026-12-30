@@ -20,6 +20,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.megakernels.muse_megakernel.prefill.pp import gmm as PG
 from sglang_tpu.megakernels.muse_megakernel.prefill.pp.kernels import (
     BF16,
@@ -49,6 +50,21 @@ WSUM_CP = (16, 256, 8)
 WSUM_RBLK = 256
 
 
+def _fp4_tiles(
+    n_tokens: int, *, compact: bool
+) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
+    """Select both projections at trace time without reading routing results.
+
+    Each token routes to TOP_K experts. With at most 64 rows per expert on
+    average, reducing the row tile bounds both padded matmul work and W2
+    scratch traffic. Keep the wider tile for denser chunks to limit weight
+    reloads. Hot experts can always span multiple tiles.
+    """
+    if compact and n_tokens * TOP_K <= 64 * N_EXPERTS:
+        return (128, *FP4_W13_TILES[1:3], 32), (128, *FP4_W2_TILES[1:3], 32)
+    return FP4_W13_TILES, FP4_W2_TILES
+
+
 def _sort(ids):
     n = ids.shape[0]
     flat = ids.reshape(n * TOP_K)
@@ -63,6 +79,9 @@ def moe_fp4(ids, tw, xe, pre, post, w13, s13, w2, s2):
     bf16 [E, K / 256, N]."""
     n = ids.shape[0]
     he = xe.shape[1]
+    w13_tiles, w2_tiles = _fp4_tiles(
+        n, compact=tpu_envs.SGLANG_TPU_MUSE_PP_SMALL_EXPERT_TILES.get()
+    )
     with jax.named_scope("pp_moe_sort"):
         order, counts = _sort(ids)
         xp = _xe_pack_pallas(xe, pre, *XE_PACK)
@@ -73,7 +92,7 @@ def moe_fp4(ids, tw, xe, pre, post, w13, s13, w2, s2):
         slot_row = jnp.concatenate(
             [
                 (order % TOP_K) * n + order // TOP_K,
-                jnp.zeros((FP4_W2_TILES[0],), jnp.int32),
+                jnp.zeros((w2_tiles[0],), jnp.int32),
             ]
         )
     with jax.named_scope("pp_gmm_w13"):
@@ -94,13 +113,11 @@ def moe_fp4(ids, tw, xe, pre, post, w13, s13, w2, s2):
                 lhs_scale_per_row=True,
                 fuse_act="silu",
                 lhs_packed_rows=True,
-                tile_info=PG.PPTiles(*FP4_W13_TILES, out_off=off, out_m=m),
+                tile_info=PG.PPTiles(*w13_tiles, out_off=off, out_m=m),
                 out_prev=h,
             )
     with jax.named_scope("pp_gmm_w2"):
-        y = _w2_rp(
-            h, counts, w2, s2, TileSizes(*FP4_W2_TILES), slot_row, (TOP_K + 1) * n
-        )
+        y = _w2_rp(h, counts, w2, s2, TileSizes(*w2_tiles), slot_row, (TOP_K + 1) * n)
     with jax.named_scope("pp_wsum"):
         rsub, rblk, unroll = WSUM_CP
         return _wsum_pallas(
