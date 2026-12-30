@@ -16,6 +16,7 @@ from sglang.srt.compilation.compiled_op import compiled_op
 from sglang.srt.models.dflash import CandidateSelector, DFlash2DraftModel
 from sglang_tpu.experimental.speculative.spec_ops import (
     STREAM_DRAFT,
+    dense_logits,
     hash_uniforms,
     pick,
     verify_tokens_of,
@@ -157,19 +158,6 @@ def lattice_path_rows(
         slot_ids = candidate_ids[:, slot]
         index = (slot_ids == draft_tokens[:, slot, None]).to(torch.int32).argmax(dim=-1)
     return torch.stack(rows, dim=1)
-
-
-def dense_logits(
-    candidate_ids: torch.Tensor, rows: torch.Tensor, vocab_size: int
-) -> torch.Tensor:
-    """rows [pbs, gamma, K] scattered to [pbs, gamma, V], -inf off the candidates."""
-    # softmax(dense / T) is then the selector's q.
-    return torch.full(
-        (*rows.shape[:2], vocab_size),
-        float("-inf"),
-        dtype=rows.dtype,
-        device=rows.device,
-    ).scatter(-1, candidate_ids, rows)
 
 
 @compiled_op()

@@ -88,6 +88,20 @@ def hash_uniforms(
 
 
 @compiled_op()
+def dense_logits(
+    candidate_ids: torch.Tensor, rows: torch.Tensor, vocab_size: int
+) -> torch.Tensor:
+    """rows [pbs, gamma, K] scattered to [pbs, gamma, V], -inf off the candidates."""
+    # softmax(dense / T) is then the selector's q.
+    return torch.full(
+        (*rows.shape[:2], vocab_size),
+        float("-inf"),
+        dtype=rows.dtype,
+        device=rows.device,
+    ).scatter(-1, candidate_ids, rows)
+
+
+@compiled_op()
 def gather_future_bucket_state(
     output_tokens_buf: torch.Tensor,
     new_seq_lens_buf: torch.Tensor,
