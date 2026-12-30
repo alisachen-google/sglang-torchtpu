@@ -944,6 +944,10 @@ class Envs:
     # a fitting user can pass and the total times each user can be passed.
     # Zero preserves strict ready order. Explicit priorities take precedence.
     SGLANG_DECODE_JOIN_MAX_BYPASSES = EnvInt(0)
+    # Allow the first ready user to exceed the prompt budget after this
+    # many otherwise empty admission passes with a free row. Zero keeps
+    # the budget in force above the minimum running count indefinitely.
+    SGLANG_DECODE_JOIN_MAX_IDLE_PASSES = EnvInt(0)
 
     # ===================================================================
     # Distributed and model-parallel runtime

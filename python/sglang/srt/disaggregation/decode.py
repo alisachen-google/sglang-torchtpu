@@ -4939,6 +4939,7 @@ class SchedulerDisaggregationDecodeMixin:
         # step's outputs are still in flight. Charge shared prefixes per
         # stream: each query attends to its own context.
         bypassed = None
+        idle_head = None
         budget = envs.SGLANG_DECODE_JOIN_PROMPT_TOKENS.get()
         if budget > 0 and num_not_used_batch > 0 and not health_check_only:
             # Projections and MoE also scale with the number of streams.
@@ -4950,6 +4951,7 @@ class SchedulerDisaggregationDecodeMixin:
                 if not is_health_check_req(r)
             )
             floor = max(1, envs.SGLANG_DECODE_JOIN_MIN_RUNNING.get())
+            idle_limit = envs.SGLANG_DECODE_JOIN_MAX_IDLE_PASSES.get()
             limit = envs.SGLANG_DECODE_JOIN_MAX_BYPASSES.get()
             if limit > 0 and not self.enable_priority_scheduling:
                 bypassed = []
@@ -4992,10 +4994,21 @@ class SchedulerDisaggregationDecodeMixin:
                     # Always fill to the floor, even for a prompt larger
                     # than the budget. Only consider a bypass once the
                     # floor is full, in the same ready order on all ranks.
-                    if (
+                    blocked_by_budget = (
                         tokens > remaining
                         and curr_batch_size + len(can_run_list) >= floor
+                    )
+                    if (
+                        blocked_by_budget
+                        and idle_limit > 0
+                        and not can_run_list
+                        and idle_head is None
                     ):
+                        # Only the first ready user may earn or spend a
+                        # pass. A later fit makes this a productive pass.
+                        idle_head = req
+                        blocked_by_budget = req.decode_join_idle_passes < idle_limit
+                    if blocked_by_budget:
                         selected = len(can_run_list)
                         if bypassed is None or len(bypassed) >= limit:
                             num_not_used_batch = selected
@@ -5011,6 +5024,8 @@ class SchedulerDisaggregationDecodeMixin:
                             bypassed.append((req, selected))
                         continue
                     remaining -= tokens
+                    if idle_limit > 0:
+                        req.decode_join_idle_passes = 0
                 can_run_list.append(req)
                 if req.kv.restore_done_event is not None:
                     finish_restore_kv_cache(req, self.tree_cache)
@@ -5030,6 +5045,8 @@ class SchedulerDisaggregationDecodeMixin:
                     req.extend_end = req.kv.kv_committed_len
 
         if len(can_run_list) == 0:
+            if idle_head is not None:
+                idle_head.decode_join_idle_passes += 1
             return None
         if bypassed:
             # Charge actual later admissions only, never idle polling or

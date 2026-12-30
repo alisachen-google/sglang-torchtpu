@@ -17,6 +17,7 @@ def request(tokens, rid="user"):
         rid=rid,
         origin_input_ids=range(tokens),
         decode_join_bypasses=0,
+        decode_join_idle_passes=0,
         kv=SimpleNamespace(restore_done_event=None, kv_committed_len=None),
         init_next_round_input=Mock(),
     )
@@ -33,6 +34,7 @@ def admit(
     probe_only=False,
     row_cost=0,
     bypasses=0,
+    idle_passes=0,
     priority=False,
 ):
     batch = SimpleNamespace(reqs=running, batch_size=lambda: len(running))
@@ -62,6 +64,7 @@ def admit(
         envs.SGLANG_DECODE_JOIN_MIN_RUNNING.override(floor),
         envs.SGLANG_DECODE_JOIN_ROW_COST_TOKENS.override(row_cost),
         envs.SGLANG_DECODE_JOIN_MAX_BYPASSES.override(bypasses),
+        envs.SGLANG_DECODE_JOIN_MAX_IDLE_PASSES.override(idle_passes),
         patch.object(decode, "get_disagg", return_value=config),
         patch.object(decode, "decode_admission_key", return_value=None),
         patch.object(decode, "move"),
@@ -236,11 +239,12 @@ def test_limit_applies_to_distance_and_respects_row_cost():
     assert x.decode_join_bypasses == y.decode_join_bypasses == 1
 
 
-def test_no_bypass_with_explicit_priority_or_without_budget():
-    class Ordered(list):
-        def reorder(self, order):
-            self[:] = order
+class Ordered(list):
+    def reorder(self, order):
+        self[:] = order
 
+
+def test_no_bypass_with_explicit_priority_or_without_budget():
     x, y = request(12), request(2)
     queued = Ordered([x, y])
     assert not admit(
@@ -276,3 +280,89 @@ def test_backfill_only_ready_copies_and_continue_to_retire_probes():
     assert retire.call_args.args[1] is probe
     barrier.init_next_round_input.assert_not_called()
     pending.init_next_round_input.assert_not_called()
+
+
+@pytest.mark.parametrize("bypasses", [0, 3])
+def test_empty_join_passes_eventually_let_one_ready_head_pass(bypasses):
+    first, second = request(100), request(99)
+    busy = [request(7)]
+    cfg = {"budget": 10, "floor": 1, "idle_passes": 2, "bypasses": bypasses}
+    for count in (1, 2):
+        assert not admit(busy, [first, second], **cfg)[0]
+        assert first.decode_join_idle_passes == count
+        assert second.decode_join_idle_passes == 0
+        assert first.decode_join_bypasses == 0
+        first.init_next_round_input.assert_not_called()
+    assert admit(busy, [first, second], **cfg)[0] == [first]
+    assert first.decode_join_idle_passes == second.decode_join_idle_passes == 0
+    # The same request returning to the queue has to wait again.
+    assert not admit(busy, [first], **cfg)[0]
+
+
+def test_successful_backfill_does_not_charge_an_empty_pass():
+    head, later = request(11), request(3)
+    cfg = {"budget": 10, "floor": 1, "idle_passes": 1, "bypasses": 2}
+    busy = [request(7)]
+    assert admit(busy, [head, later], **cfg)[0] == [later]
+    assert head.decode_join_idle_passes == 0
+    assert head.decode_join_bypasses == 1
+    assert not admit(busy, [head], **cfg)[0]
+    # Limit met. The original head takes precedence over a new fit.
+    assert admit(busy, [head, request(1)], **cfg)[0] == [head]
+    assert head.decode_join_bypasses == 1
+
+
+def test_empty_pass_requires_capacity_readiness_and_user_admission():
+    head, busy = request(30), [request(20)]
+    cfg = {"budget": 10, "floor": 1, "idle_passes": 1}
+    assert not admit(busy, [head], cap=1, **cfg)[0]
+    assert not admit(busy, [head], probe_only=True, **cfg)[0]
+    head.kv.restore_done_event = object()
+    assert not admit(busy, [head], ready=set(), **cfg)[0]
+    assert head.decode_join_idle_passes == 0
+    assert not admit(busy, [head], ready={id(head)}, **cfg)[0]
+    assert head.decode_join_idle_passes == 1
+    joined, restore, _ = admit(busy, [head], ready=set(), **cfg)
+    assert not joined
+    restore.assert_not_called()
+    assert head.decode_join_idle_passes == 1
+    joined, restore, _ = admit(busy, [head], ready={id(head)}, **cfg)
+    assert joined == [head]
+    restore.assert_called_once_with(head, None)
+
+
+def test_partial_admission_does_not_accelerate_the_next_request():
+    first, second = request(3), request(8)
+    cfg = {"budget": 10, "floor": 1, "idle_passes": 1, "priority": True}
+    assert admit([request(7)], Ordered([first, second]), **cfg)[0] == [first]
+    assert second.decode_join_idle_passes == 0
+    assert not admit([first], Ordered([second, request(1)]), **cfg)[0]
+    assert admit([first], Ordered([second, request(1)]), **cfg)[0] == [second]
+
+
+@pytest.mark.parametrize("idle_passes", [-1, 0])
+def test_default_and_negative_values_keep_budget(idle_passes):
+    head = request(30)
+    for _ in range(4):
+        assert not admit(
+            [request(6)], [head], budget=10, floor=1, idle_passes=idle_passes
+        )[0]
+    assert head.decode_join_idle_passes == 0
+
+
+def test_disabled_budget_keeps_normal_admissions_with_idle_limit():
+    ready = [request(n) for n in (100, 200, 300)]
+    assert admit([], ready, cap=2, budget=0, floor=1, idle_passes=1)[0] == ready[:2]
+
+
+def test_idle_relief_respects_row_cost_floor_and_probe_retirement():
+    head = request(2)
+    probe = request(1, "HEALTH_CHECK_idle")
+    probe.health_check_admission_seq = 0
+    cfg = {"budget": 10, "floor": 1, "idle_passes": 1, "row_cost": 1}
+    joined, _, retire = admit([request(7)], [head, probe], **cfg)
+    assert not joined
+    assert retire.call_args.args[1] is probe
+    assert head.decode_join_idle_passes == 1
+    assert admit([], [head], **cfg)[0] == [head]
+    assert head.decode_join_idle_passes == 0

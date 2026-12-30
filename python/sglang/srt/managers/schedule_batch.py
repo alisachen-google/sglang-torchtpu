@@ -885,6 +885,9 @@ class Req(ReqDllmMixin):
         # Admissions that have passed this ready request under a soft
         # decode prompt budget. Keep the bound across retraction/requeue.
         self.decode_join_bypasses = 0
+        # Empty join passes for which this request was the first ready
+        # user blocked by the soft budget. Reset on admission.
+        self.decode_join_idle_passes = 0
 
     def get_mm_token_counts(self) -> Tuple[int, int, int]:
         """Return per-modality prompt counts, scanning media at most once."""
