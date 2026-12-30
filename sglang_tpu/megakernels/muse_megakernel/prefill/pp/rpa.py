@@ -14,6 +14,19 @@ from sglang_tpu.attention.pallas.batched_rpa import kernel, schedule
 from sglang_tpu.megakernels.muse_megakernel.prefill.sptp import rpa as sprpa
 
 
+def _pp_serve_config(cfgs, head0, skip_zero_roll_stitch, out_head_norm_eps):
+    # Keep two compute blocks per partial-query group. This lets short
+    # windows use the same grouped path as global attention while bounding
+    # the unused work at the end of each packed sequence.
+    return dataclasses.replace(
+        cfgs.serve,
+        kv_cache_row0=head0,
+        skip_zero_roll_stitch=skip_zero_roll_stitch,
+        out_head_norm_eps=out_head_norm_eps,
+        skip_pad_q_group=min(cfgs.serve.skip_pad_q_group, 2 * cfgs.bq_c_sz),
+    )
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -81,12 +94,7 @@ def rpa_group(
     )
     cfgs = dataclasses.replace(
         cfgs,
-        serve=dataclasses.replace(
-            cfgs.serve,
-            kv_cache_row0=head0,
-            skip_zero_roll_stitch=skip_zero_roll_stitch,
-            out_head_norm_eps=out_head_norm_eps,
-        ),
+        serve=_pp_serve_config(cfgs, head0, skip_zero_roll_stitch, out_head_norm_eps),
     )
     distribution = sprpa.extend_distribution(distribution)
     kv = jax.ShapeDtypeStruct((t, hkv, head_dim), kv_cache.dtype)
