@@ -25,7 +25,9 @@ def _pp_serve_config(cfgs, head0, skip_zero_roll_stitch, out_head_norm_eps):
         and cfgs.serve.num_seqs > 1
         and cfgs.serve.total_q_tokens <= max_blocks * cfgs.bq_sz
     ):
-        group = min(group, 2 * cfgs.bq_c_sz)
+        # One compute block per trip bounds the unused part of the last
+        # group to less than a block, including the last live packed slot.
+        group = min(group, cfgs.bq_c_sz)
     return dataclasses.replace(
         cfgs.serve,
         kv_cache_row0=head0,
