@@ -1010,7 +1010,8 @@ def _global_tn_page_step(
 def _use_global_shallow(k: KernelCtx, geo) -> bool:
     """Whether global layers use the shallow Depth-2 BF16-Q/BF16-P single-loop pipeline.
 
-    Supports ``4 <= c.n_req <= 32`` (covering ``q=4`` up to ``bs=32, R=128`` and
+    By default supports ``4 <= c.n_req <= 32`` (covering ``q=4`` up to
+    ``bs=32, R=128`` and
     ``q=8`` up to ``bs=16, R=128``; ``q=8, bs=32`` is excluded by ``c.kv_ring_fp8``).
     Requires ``geo.kr == 32`` (32 chunks on serving TPU7x) so steady-state
     KV refills maintain an 18-chunk prefetch distance over HBM3e, and ``S["w2"]``
@@ -1018,9 +1019,28 @@ def _use_global_shallow(k: KernelCtx, geo) -> bool:
     (``[128, 4096]`` bf16), per-row anchor/denominator scratch, and chunk-0 F32 prologue
     scores with zero extra VMEM.
     """
-    if tpu_envs.SGLANG_TPU_MUSE_MK_DEV_GLOBAL_SHALLOW.get() == 0:
+    mode = tpu_envs.SGLANG_TPU_MUSE_MK_DEV_GLOBAL_SHALLOW.get()
+    if mode == 0:
         return False
     c = k.c
+    # On untiled steps the residual exchange is INT8. Attention reads
+    # normalized queries from qn_s and uses the same w2 scratch layout.
+    # Keep the existing exchange and restrict the experiment to full TP8
+    # verification steps (three 8-row requests or six 4-row requests).
+    full_base_step = (
+        mode == 2
+        and k.R == 24
+        and k.q in (4, 8)
+        and k.q * c.n_req == k.R
+        and c.tp == 8
+        and c.row_tile == 0
+        and c.qblock == 256
+    )
+    tiled_batch = (
+        c.bf16_collectives
+        and (k.q == 8 or (k.q == 4 and k.R >= 32))
+        and 4 <= c.n_req <= 32
+    )
     cpt_g = geo.cp * k.ps
     return bool(
         geo.is_global is True
@@ -1034,9 +1054,7 @@ def _use_global_shallow(k: KernelCtx, geo) -> bool:
         and k.hd == 64
         and k.hkv == 2
         and k.g == 8
-        and (k.q == 8 or (k.q == 4 and k.R >= 32))
-        and 4 <= c.n_req <= 32
-        and c.bf16_collectives
+        and (tiled_batch or full_base_step)
         and c.kv_ring_fp8
         and cpt_g == 1024
         and (geo.cp & (geo.cp - 1)) == 0
