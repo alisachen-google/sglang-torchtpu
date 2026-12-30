@@ -225,7 +225,7 @@ def _fp4_qblock_w13_packed(
             ``[He // 2 + u0, He // 2 + u0 + width)``).
         w13, s13: Packed NVFP4 gate/up weights ``[He // 8, 2 * Il]`` and QBLOCK scale slab.
         He, Il, block, nrows: Static hidden width, local intermediate width, qblock size, rows.
-        fuse_gu: When True (used for ``nrows == 8``), fuse gate and up into a single
+        fuse_gu: When True, fuse gate and up into a single
             ``2 * Il`` (1024-col) MXU dot per K-block to halve LHS preps.
         split_gather: When True (used for ``nrows >= 8``), gather ``block`` (256) u32 words
             at a time so the first MXU dot fires after half the gather loads and peak live
