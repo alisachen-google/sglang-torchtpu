@@ -82,6 +82,42 @@ N_STEP_ARGS = 7
 N_DENSE_WEIGHTS = 7  # rope, smalls, wqkvg, wo, wpool, wrouter, wunpool
 
 
+# The fused kernel has a one-block prologue. Use the standalone gate when
+# fewer than eight projection blocks would amortize that cost.
+_OPROJ_TM = 512
+_FUSE_GATE_MIN_BLOCKS = 8
+
+
+def _project_attention(os_, gate, wo, i, sm, stream, router):
+    """Quantize the gated RPA outputs and apply the attention output projection."""
+    if stream.shape[0] >= _FUSE_GATE_MIN_BLOCKS * _OPROJ_TM:
+        # Stage each block directly into the next dot's VMEM buffer.
+        a8, scale = None, None
+        og = (os_, gate)
+    else:
+        with jax.named_scope("pp_ogate"):
+            a8, scale = _ogate_pallas(os_, gate)
+        og = None
+    with jax.named_scope("pp_oproj"):
+        return _dot_res_ws_pallas(
+            a8,
+            scale,
+            wo,
+            i,
+            _row(sm, S_WO),
+            stream,
+            _row(sm, S_ATTN_A),
+            _row(sm, S_ATTN_B),
+            _row(sm, S_PRE_FFN),
+            wr=router,
+            tm=_OPROJ_TM,
+            tn=1024,
+            pin=False,
+            sv=True,
+            og=og,
+        )
+
+
 def build_stage(
     layers: Sequence[int],
     kinds: Sequence[str],
@@ -168,25 +204,9 @@ def build_stage(
                         out_head_norm_eps=RMS_EPS,
                     )
                     os_.append(og)
-            with jax.named_scope("pp_ogate"):
-                a8, as_ = _ogate_pallas(os_, gate)
-            with jax.named_scope("pp_oproj"):
-                stream, f8, fs, logits = _dot_res_ws_pallas(
-                    a8,
-                    as_,
-                    wo,
-                    i,
-                    _row(sm, S_WO),
-                    stream,
-                    _row(sm, S_ATTN_A),
-                    _row(sm, S_ATTN_B),
-                    _row(sm, S_PRE_FFN),
-                    wr=wrouter[i],
-                    tm=512,
-                    tn=1024,
-                    pin=False,
-                    sv=True,
-                )
+            stream, f8, fs, logits = _project_attention(
+                os_, gate, wo, i, sm, stream, wrouter[i]
+            )
             with jax.named_scope("pp_router_pool"):
                 xe, ids, tw = _dense_pallas(
                     f8,
