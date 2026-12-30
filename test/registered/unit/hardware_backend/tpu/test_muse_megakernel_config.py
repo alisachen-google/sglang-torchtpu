@@ -651,9 +651,7 @@ class TestMuseMegakernelV2SwaPrefetch(CustomTestCase):
                     cfg = _swa_config(q, n_req, page_size, kv_sal)
                     self.assertEqual(_swa_slots(cfg), slots)
 
-    def test_swa_2req_and_4req_enable_at_batch4(self):
-        # SWA batched 2-req/4-req kernels should activate at n_req == 4 for q in (4, 8)
-        # under served SAL fp8 dot=2 512-token SWA chunks, and stay off for n_req < 4.
+    def test_swa_pair_and_quad_minimum_batches(self):
         with (
             tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
             tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
@@ -661,9 +659,13 @@ class TestMuseMegakernelV2SwaPrefetch(CustomTestCase):
         ):
             for q, n_req, want_2req, want_4req in (
                 (4, 1, False, False),
+                (4, 2, False, False),
+                (4, 3, False, False),
                 (4, 4, True, True),
                 (4, 8, True, True),
                 (8, 1, False, False),
+                (8, 2, True, False),
+                (8, 3, True, False),
                 (8, 4, True, False),
                 (8, 8, True, False),
             ):
@@ -685,6 +687,83 @@ class TestMuseMegakernelV2SwaPrefetch(CustomTestCase):
                     )
                     self.assertEqual(_use_swa_2req(ctx, geo), want_2req)
                     self.assertEqual(_use_swa_4req(ctx, geo), want_4req)
+                    if q == 8 and n_req in (2, 3):
+                        ctx.c = msgspec.structs.replace(cfg, allow_kv_ring_fp8=False)
+                        self.assertFalse(_use_swa_2req(ctx, geo))
+                        ctx.c = cfg
+                        geo.is_global = True
+                        self.assertFalse(_use_swa_2req(ctx, geo))
+                        geo.is_global = False
+                        ctx.S["w2"].shape = (1, 64, 2048)
+                        self.assertFalse(_use_swa_2req(ctx, geo))
+
+
+@pytest.mark.parametrize("capacity", [2, 3])
+def test_swa_short_batch_issues_and_consumes_only_live_windows(capacity: int):
+    import jax
+    import jax.numpy as jnp
+    from sglang_tpu.megakernels.muse_megakernel.common.scratch import scratch_plan
+    from sglang_tpu.megakernels.muse_megakernel.decode.tp import attn
+
+    with (
+        tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
+        tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
+        tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.override(512),
+    ):
+        cfg = _q4_config(q=8, n_req=capacity)
+        buffers = dict(scratch_plan(cfg))
+    geo = SimpleNamespace(
+        is_global=False, cp=cfg.swa_chunk_pages, kr=2 * cfg.swa_kv_group
+    )
+    events = []
+
+    def record(op, *args):
+        jax.debug.callback(
+            lambda *v: events.append((op, *map(int, v))), *args, ordered=True
+        )
+
+    def single(k, geo, layer, i, n, *, skip_prefetch):
+        assert skip_prefetch
+        record("tail", i)
+
+    @jax.jit
+    def run(live):
+        ctx = SimpleNamespace(
+            c=cfg,
+            R=cfg.rows,
+            hd=cfg.head_dim,
+            hkv=cfg.kv_heads,
+            q=cfg.rows_per_req,
+            g=cfg.g,
+            ps=cfg.page_size,
+            S=buffers,
+            n_live=live * cfg.rows_per_req,
+            per_geom=lambda _, fn: fn(geo),
+        )
+        attn.kv_prologue_step(ctx, False, 0)
+        attn.run_attention_requests(ctx, geo, 0, live)
+
+    with (
+        patch.object(
+            attn,
+            "_swa_issue_requests",
+            lambda k, g, layer, lo, hi: record("issue", lo, hi),
+        ),
+        patch.object(
+            attn, "_request_swa_pair_body", lambda k, g, layer, i, n: record("pair", i)
+        ),
+        patch.object(attn, "_request_swa_attention_body", single),
+    ):
+        for live in range(capacity + 1):
+            events.clear()
+            run(jnp.int32(live))
+            jax.effects_barrier()
+            expected = [("issue", 0, live)]
+            if live >= 2:
+                expected.append(("pair", 0))
+            if live % 2:
+                expected.append(("tail", live - 1))
+            assert events == expected
 
 
 class TestMuseMegakernelPairPipelines(CustomTestCase):
