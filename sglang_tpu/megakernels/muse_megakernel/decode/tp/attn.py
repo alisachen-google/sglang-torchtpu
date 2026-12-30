@@ -681,6 +681,24 @@ _GLOBAL_U6_UNROLL = 6  # chunks per dispatched G15 main-loop iteration
 _GLOBAL_U6_BMAP6 = (0, 1, 2, 3, 4, 5, 0, 1)  # 6-bank exact 2-chunk-lag P-slot map
 
 
+def _global_p_schedule(q: int, unroll: int, slots: int) -> tuple[tuple[int, int], ...]:
+    """Return static (W2 slot, probability bank) pairs for a two-chunk lead.
+
+    Preserve banks 0 and 1 in slot 0 at both loop boundaries. Slot 1 contains
+    live normalization state. The score prologue has finished reading slot 2
+    before the first steady step. Reuse idle W2 slots only when all the
+    writes in an eight-token step fit without wrapping inside the step.
+    """
+    banks = _GLOBAL_SHALLOW_P_SLOTS
+    spread = q == 8 and unroll % banks == 0 and unroll <= (slots - 1) * banks
+    period = unroll if spread else banks
+    plan = []
+    for t in range(unroll + 2):
+        block, bank = divmod(t % period, banks)
+        plan.append((block + 1 if block else 0, bank))
+    return tuple(plan)
+
+
 def _pos_while_count(n_iters, body_fn):
     """Positive-trip ``while_loop`` invoking ``body_fn(idx)`` for ``idx = 0..n_iters - 1``.
 
@@ -6532,6 +6550,9 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
     w2_ls = S["w2"].at[1].bitcast(jnp.float32)
     w2_pro = S["w2"].at[2].bitcast(jnp.float32)
 
+    def probability_buffer(slot):
+        return w2_pb if slot == 0 else S["w2"].at[slot].bitcast(jnp.bfloat16)
+
     use_fp8_q = bool(c.attn_fp8_qk)
     q_tmp = _global_q_tmp_ref(k, fp8=use_fp8_q)
     if use_fp8_q:
@@ -6624,7 +6645,9 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
         ls1_acc,
         masked=False,
         p_row=0,
+        p_slot=0,
     ):
+        pb = probability_buffer(p_slot)
         for s_idx in range(s_lo, s_hi):
             l0 = s_idx * strip
             k_sub = sal_k_joint(slot, l0, strip)
@@ -6643,14 +6666,14 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
                 if isinstance(p_col, int)
                 else pl.multiple_of(p_col + l0, LANE)
             )
-            w2_pb[pl.ds(p_row, qg), pl.ds(c0, strip)] = p0
-            w2_pb[pl.ds(p_row + qg, qg), pl.ds(c0, strip)] = p1
+            pb[pl.ds(p_row, qg), pl.ds(c0, strip)] = p0
+            pb[pl.ds(p_row + qg, qg), pl.ds(c0, strip)] = p1
             ls0_acc = lp0 if ls0_acc is None else (ls0_acc + lp0)
             ls1_acc = lp1 if ls1_acc is None else (ls1_acc + lp1)
         return ls0_acc, ls1_acc
 
     def _qk_chunk_reg(
-        slot, ci, p_col, neg0, neg1, ls0_acc, ls1_acc, masked=False, p_row=0
+        slot, ci, p_col, neg0, neg1, ls0_acc, ls1_acc, masked=False, p_row=0, p_slot=0
     ):
         return _qk_strips(
             slot,
@@ -6664,6 +6687,7 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
             ls1_acc,
             masked=masked,
             p_row=p_row,
+            p_slot=p_slot,
         )
 
     def _qk_chunk_w2(slot, ci, p_col, masked=False):
@@ -6675,19 +6699,19 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
             w2_ls[pl.ds(0, qg), pl.ds(LANE, LANE)] + ls1
         )
 
-    def _pv_slice(slot, p_col, l0, nl, acc_pk, p_row=0):
+    def _pv_slice(slot, p_col, l0, nl, acc_pk, p_row=0, p_slot=0):
         c0 = (
             (p_col + l0) if isinstance(p_col, int) else pl.multiple_of(p_col + l0, LANE)
         )
-        pb = w2_pb[pl.ds(p_row, M), pl.ds(c0, nl)]
+        pb = probability_buffer(p_slot)[pl.ds(p_row, M), pl.ds(c0, nl)]
         vk = sal_v_joint(slot, l0, nl)
         dpv = jax.lax.dot_general(
             pb, vk, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
         )
         return acc_pk + pack_heads(dpv)
 
-    def _pv_chunk(slot, p_col, acc_pk, p_row=0):
-        return _pv_slice(slot, p_col, 0, cpt_g, acc_pk, p_row=p_row)
+    def _pv_chunk(slot, p_col, acc_pk, p_row=0, p_slot=0):
+        return _pv_slice(slot, p_col, 0, cpt_g, acc_pk, p_row=p_row, p_slot=p_slot)
 
     def _run_prologue_chunk0(masked_pro: bool):
         sl0 = _kv_slot(0)
@@ -6850,9 +6874,6 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
         def _bank_rc(b: int):
             return (b >> 2) * M, (b & 3) * cpt_g
 
-        def _pcol(off):
-            return (off & p_slot_mask) * cpt_g
-
         # Hoist all wait_chunk barriers to the top of the unrolled step so
         # Mosaic schedules the full QK/PV body as one uninterrupted VLIW window
         # without mid-loop dma.done.wait pipeline drains.
@@ -6916,32 +6937,40 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
                 _issue_u6_refill_predicated(inline_ref, n_pv0, pv_slots, refill_rem)
             return acc_pk
 
+        # Only the compile-time addresses change. Keep the QK, denominator
+        # and PV reduction orders, as well as the DMA schedule, identical.
+        plan = _global_p_schedule(q, u_eff, S["w2"].shape[0])
         n_pre = u_eff - 2
         for t in range(n_pre):
+            qk_slot, qk_bank = plan[2 + t]
             ls0_acc, ls1_acc = _qk_chunk_reg(
                 wait_slots[t],
                 n_pv0 + 2 + t,
-                _pcol(2 + t),
+                qk_bank * cpt_g,
                 neg0,
                 neg1,
                 ls0_acc,
                 ls1_acc,
                 masked=False,
+                p_slot=qk_slot,
             )
-            acc_pk = _pv_chunk(pv_slots[t], _pcol(t), acc_pk)
+            pv_slot, pv_bank = plan[t]
+            acc_pk = _pv_chunk(pv_slots[t], pv_bank * cpt_g, acc_pk, p_slot=pv_slot)
             if inline_ref is not None:
                 _issue_inline_maybe_pred(inline_ref, n_pv0, pv_slots[t], t, refill_rem)
 
         for t in (n_pre, n_pre + 1):
+            qk_slot, qk_bank = plan[2 + t]
             ls0_acc, ls1_acc = _qk_chunk_reg(
                 wait_slots[t],
                 n_pv0 + 2 + t,
-                _pcol(2 + t),
+                qk_bank * cpt_g,
                 neg0,
                 neg1,
                 ls0_acc,
                 ls1_acc,
                 masked=False,
+                p_slot=qk_slot,
             )
         w2_ls[pl.ds(0, qg), pl.ds(0, LANE)] = (
             w2_ls[pl.ds(0, qg), pl.ds(0, LANE)] + ls0_acc
@@ -6950,7 +6979,8 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
             w2_ls[pl.ds(0, qg), pl.ds(LANE, LANE)] + ls1_acc
         )
         for t in (n_pre, n_pre + 1):
-            acc_pk = _pv_chunk(pv_slots[t], _pcol(t), acc_pk)
+            pv_slot, pv_bank = plan[t]
+            acc_pk = _pv_chunk(pv_slots[t], pv_bank * cpt_g, acc_pk, p_slot=pv_slot)
             if inline_ref is not None:
                 _issue_inline_maybe_pred(inline_ref, n_pv0, pv_slots[t], t, refill_rem)
 
