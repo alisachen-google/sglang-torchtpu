@@ -16,9 +16,13 @@ import time
 import unittest
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
+import torch
 import torch.distributed as dist
 
+from sglang.srt.disaggregation import utils
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.utils import poll_and_all_reduce_attn_cp_tp_group
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -44,6 +48,94 @@ class _Poller:
         if self._raise:
             raise RuntimeError("native poll failed")
         return self._state
+
+
+def _check_packed_polls(rank):
+    group = dist.group.WORLD
+    for size in (0, 1, 2, 15, 16, 23, 24, 25, 40, 41, 64, 254, 255, 256, 511):
+        expected = [i % 5 for i in range(size)]
+        # Make a different rank responsible for each minimum, including
+        # failures in the tail and high nibbles with bit 63 set.
+        pollers = [
+            _Poller(state if i % WORLD_SIZE == rank else KVPoll.Success)
+            for i, state in enumerate(expected)
+        ]
+        with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reduce:
+            assert utils.poll_and_all_reduce(pollers, group) == expected
+            assert reduce.call_count == 1 + (size > 24)
+            first = reduce.call_args_list[0]
+            assert first.kwargs["op"] == dist.ReduceOp.BAND
+            assert first.args[0].numel() == 2
+
+    for small, large in [
+        (0, 1),
+        (23, 24),
+        (24, 25),
+        (254, 255),
+        (255, 256),
+        (256, 511),
+    ]:
+        pollers = [_Poller() for _ in range(small if rank == 0 else large)]
+        try:
+            utils.poll_and_all_reduce(pollers, group)
+        except RuntimeError as exc:
+            assert "poll count differs across ranks" in str(exc)
+        else:
+            raise AssertionError("a rank accepted a different queue length")
+
+    for i, bad in [(0, -1), (17, 5), (28, 16)]:
+        pollers = [_Poller() for _ in range(29)]
+        if rank == 0:
+            pollers[i] = _Poller(bad)
+        try:
+            utils.poll_and_all_reduce(pollers, group)
+        except RuntimeError as exc:
+            assert "invalid" in str(exc)
+        else:
+            raise AssertionError("a rank accepted an invalid packed status")
+
+    # The saturated header alone must never authorize a variable-size vote.
+    for size in (65534, 65535, 65536):
+        local = [KVPoll.Success if rank else KVPoll.Transferring] * size
+        assert utils._reduce_gloo_polls(local, group) == [KVPoll.Transferring] * size
+    try:
+        utils._reduce_gloo_polls([KVPoll.Success] * (65535 + rank), group)
+    except RuntimeError as exc:
+        assert "poll count differs across ranks" in str(exc)
+    else:
+        raise AssertionError("saturated lengths hid a mismatch")
+
+    # The metadata gate must run before the minimum crosses ranks.
+    buffers = SimpleNamespace(bootstrap_room=torch.tensor([[int(rank != 0)]]))
+    req = SimpleNamespace(
+        req=SimpleNamespace(bootstrap_host="pp"), metadata_buffer_index=0
+    )
+    assert utils.poll_and_all_reduce(
+        [_Poller(KVPoll.Success)], group, decode_reqs=[req], metadata_buffers=buffers
+    ) == [KVPoll.Transferring]
+
+    # A failure on one rank must still wait for every other rank to drain.
+    failed = _Poller(KVPoll.Failed if rank == 0 else KVPoll.Success)
+    failed.group_failure_requires_drain = True
+    quiesced = []
+    failed.quiesce_group_failure = lambda: quiesced.append(True)
+    failed.drained = lambda: rank != WORLD_SIZE - 1
+    assert utils.poll_and_all_reduce([failed], group) == [KVPoll.Transferring]
+    assert quiesced == [True]
+    failed.drained = lambda: True
+    assert utils.poll_and_all_reduce([failed], group) == [KVPoll.Failed]
+    assert quiesced == [True, True]
+
+    # With two nontrivial groups, preserve separate TP and CP minima.
+    tp = [dist.new_group(ranks) for ranks in ([0, 1], [2, 3])]
+    cp = [dist.new_group(ranks) for ranks in ([0, 2], [1, 3])]
+    both = [_Poller(KVPoll.Success if rank else KVPoll.Bootstrapping)]
+    with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reduce:
+        assert poll_and_all_reduce_attn_cp_tp_group(
+            both, cp[rank % 2], tp[rank // 2]
+        ) == [KVPoll.Bootstrapping]
+        assert reduce.call_count == 4
+        assert all(c.kwargs["op"] == dist.ReduceOp.MIN for c in reduce.call_args_list)
 
 
 def _rank_main(
@@ -72,6 +164,10 @@ def _rank_main(
     singletons = [dist.new_group([r]) for r in range(WORLD_SIZE)]
     dist.barrier()
     ready.set()
+    if scenario == "packed":
+        _check_packed_polls(rank)
+        done.set()
+        return
     try:
         poll_and_all_reduce_attn_cp_tp_group(
             pollers, singletons[rank], dist.group.WORLD
@@ -131,6 +227,13 @@ class TestTransferPollRankDesync(CustomTestCase):
                     if process.is_alive():
                         process.terminate()
                         process.join(timeout=5)
+
+    def test_gloo_packed_status_counts_and_failure_drain(self):
+        codes, done = self._run(
+            "packed", reduce_timeout_s=5, check_count=True, wait_s=45
+        )
+        self.assertEqual(codes, [EXIT_COMPLETED] * WORLD_SIZE)
+        self.assertEqual(done, [True] * WORLD_SIZE)
 
     def test_agreeing_ranks_complete(self):
         codes, _ = self._run("none", reduce_timeout_s=5, check_count=True, wait_s=30)
