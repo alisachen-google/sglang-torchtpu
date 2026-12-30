@@ -664,6 +664,17 @@ def _build_swa_hicache_transfers(
     return upstream(component, node, phase, **kwargs)
 
 
+def decode_prefix_match_end(queue: DecodePreallocQueue, req: Any) -> int:
+    """Last raw token boundary usable before the incoming window."""
+    fill_len = pre_alloc_fill_len(req)
+    swa_window_start = fill_len - max(
+        queue._window_tails(fill_len).values(), default=fill_len
+    )
+    # Device and host hits stop at the window start. Prefill sends the window,
+    # so decode reserves and restores only the prefix before it.
+    return swa_window_start + _bigram_boundary(queue.tree_cache)
+
+
 def _match_prefix_and_lock(
     upstream: Callable, queue: DecodePreallocQueue, req: Any
 ) -> DecodePrefixMatch:
@@ -671,13 +682,7 @@ def _match_prefix_and_lock(
     if not uses_full_only_host_cache(queue.tree_cache):
         return upstream(queue, req)
     assert queue._uses_swa_tail_prealloc(), "full-only caches need SWA tail prealloc"
-    fill_len = pre_alloc_fill_len(req)
-    swa_window_start = fill_len - max(
-        queue._window_tails(fill_len).values(), default=fill_len
-    )
-    # Device and host hits stop at the window start. Prefill sends the window,
-    # so decode reserves and restores only the prefix before it.
-    match_end = swa_window_start + _bigram_boundary(queue.tree_cache)
+    match_end = decode_prefix_match_end(queue, req)
     result = match_kv_cache(
         req,
         queue.tree_cache,

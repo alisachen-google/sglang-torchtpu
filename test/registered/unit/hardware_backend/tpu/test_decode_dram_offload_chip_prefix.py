@@ -277,6 +277,259 @@ class TestDecodeKeepsWhatItServed(CustomTestCase):
             self.assertTrue(req.skip_radix_cache_insert)
 
 
+class TestWaitingPromptRecency(CustomTestCase):
+    """A queued turn can refresh a FULL path, but never reserve its pages."""
+
+    def enqueue(
+        self,
+        cache,
+        tokens,
+        *,
+        backlog=1,
+        rebootstrap=False,
+        tail=8,
+        salt=None,
+        extra=None,
+        mark=True,
+        skip=False,
+    ):
+        from sglang_tpu import pd_decode_swa_hicache as swa
+
+        req = SimpleNamespace(
+            origin_input_ids=array("q", tokens),
+            output_ids=array("q"),
+            extra_key=extra,
+            cache_salt=salt,
+            skip_radix_cache_insert=skip,
+            bootstrap_room=19,
+        )
+        waiting = SimpleNamespace(req=req, is_rebootstrap=rebootstrap)
+        queue = SimpleNamespace(
+            queue=[object() for _ in range(backlog)],
+            tree_cache=cache,
+            _uses_swa_tail_prealloc=lambda: True,
+            _window_tails=lambda length: {"window": min(tail, length)},
+        )
+
+        def upstream(q, r, is_rebootstrap):
+            self.assertIs(q, queue)
+            self.assertIs(r, req)
+            self.assertEqual(is_rebootstrap, rebootstrap)
+            q.queue.append(waiting)
+            return waiting
+
+        with patch.object(swa, "uses_full_only_host_cache", return_value=mark):
+            result = dram_offload_hooks._create_receiver_and_enqueue(
+                upstream, queue, req, is_rebootstrap=rebootstrap
+            )
+        self.assertIs(result, waiting)
+        self.assertEqual(len(queue.queue), backlog + 1)
+
+    def test_refresh_changes_victim_without_pinning_or_copying(self):
+        decode = _Decode(self, serves_from_chips=True)
+        first, second = list(range(100, 116)), list(range(200, 216))
+        for ids in (first, second):
+            decode.finish(decode.admit(ids))
+        cache = decode.cache
+        before = decode.kv.clone()
+        self.enqueue(cache, first + list(range(300, 308)))
+        self.assertEqual(cache.evictable_size(), 32)
+        self.assertEqual(decode.allocator.available_size(), 32)
+        self.assertTrue(torch.equal(before, decode.kv))
+        self.assertTrue(host_is_untouched(cache))
+        with hooked_eviction():
+            result = cache.evict(EvictParams(num_tokens=16))
+        self.assertEqual(result.num_tokens_evicted, 16)
+        self.assertEqual(device_hit(cache, second), 0)
+        turn = decode.admit(first + list(range(300, 308)))
+        self.assertEqual(turn.held, 16)
+        self.assertEqual(len(turn.received), 8)
+        decode.finish(turn)
+        with hooked_eviction():
+            self.assertEqual(
+                cache.evict(EvictParams(num_tokens=24)).num_tokens_evicted, 24
+            )
+        self.assertEqual(decode.allocator.available_size(), 64)
+        self.assertTrue(host_is_untouched(cache))
+
+    def test_does_not_split_or_retain_unmatched_pages(self):
+        cache, allocator = decode_cache(serves_from_chips=True)
+        ids = list(range(100, 132))
+        insert_tokens(cache, allocator, ids)
+        (node,) = tree_nodes(cache)
+        before = node.last_access_time
+        self.enqueue(cache, ids[:16] + list(range(200, 216)))
+        self.assertGreater(node.last_access_time, before)
+        self.assertEqual(tree_nodes(cache), [node])
+        self.assertEqual(cache.evictable_size(), 32)
+        self.assertTrue(host_is_untouched(cache))
+
+    def test_ignores_empty_or_unrelated_lookups(self):
+        cache, allocator = decode_cache(serves_from_chips=True)
+        ids = list(range(100, 116))
+        insert_tokens(cache, allocator, ids)
+        (node,) = tree_nodes(cache)
+        for opts in (
+            {"backlog": 0},
+            {"rebootstrap": True},
+            {"tail": 32},
+            {"extra": "other"},
+            {"salt": "other"},
+            {"mark": False},
+            {"skip": True},
+        ):
+            with self.subTest(opts=opts):
+                before = node.last_access_time
+                self.enqueue(cache, ids + list(range(300, 308)), **opts)
+                self.assertEqual(node.last_access_time, before)
+        self.assertEqual(cache.evictable_size(), 16)
+
+    def test_foreign_cache_or_no_trace_receiver_still_enqueues(self):
+        ids = list(range(100, 116))
+        self.enqueue(object(), ids)
+        cache, allocator = decode_cache(serves_from_chips=True)
+        insert_tokens(cache, allocator, ids)
+        with tpu_envs.SGLANG_PD_OFFLOAD_TRACE.override(True):
+            self.enqueue(cache, ids + list(range(300, 308)))
+        self.assertEqual(cache.evictable_size(), len(ids))
+        self.assertTrue(host_is_untouched(cache))
+
+    def test_ignores_forced_miss_other_tree_and_reprefill_tail(self):
+        cache, allocator = decode_cache(serves_from_chips=True)
+        ids = list(range(100, 116))
+        insert_tokens(cache, allocator, ids)
+        (node,) = tree_nodes(cache)
+        before = node.last_access_time
+        with dram_offload_hooks.srt_envs.SGLANG_RADIX_FORCE_MISS.override(True):
+            self.enqueue(cache, ids + list(range(300, 308)))
+        with patch.object(cache.tree_core, "touch_full_device_prefix", None):
+            self.enqueue(cache, ids + list(range(300, 308)))
+        with patch.object(cache, "window_reprefill_tail_tokens", return_value=16):
+            self.enqueue(cache, ids + list(range(300, 308)), tail=8)
+        self.assertEqual(node.last_access_time, before)
+
+    def test_full_walk_counts_partial_pages_and_pins_whole_nodes(self):
+        for eagle in (False, True):
+            cache, _ = decode_cache(serves_from_chips=True)
+            core = cache.tree_core
+            core.is_eagle = eagle
+            core.page_size = 4
+            ids = array("q", range(100, 133))
+            for stop in (8, 20, 32):
+                cache.insert(
+                    InsertParams(
+                        key=RadixKey(ids[: stop + eagle]),
+                        value=torch.arange(stop + eagle),
+                    )
+                )
+            nodes = tree_nodes(cache)
+            self.assertEqual(len(nodes), 3)
+            for limit in range(34):
+                key = RadixKey(ids, limit=limit)
+                before = [node.last_access_time for node in nodes]
+                matched, node_id, pinned = core.match_full_device_prefix(key)
+                expected = max(0, limit - eagle) // 4 * 4
+                depth = next(
+                    i for i, length in enumerate((0, 8, 20, 32)) if expected <= length
+                )
+                self.assertEqual((matched, pinned), (expected, (0, 8, 20, 32)[depth]))
+                self.assertEqual(node_id, [core.root_node, *nodes][depth].id)
+                self.assertEqual([node.last_access_time for node in nodes], before)
+            for offset in range(33):
+                other = ids[:]
+                other[offset] += 1
+                hit = core.touch_full_device_prefix(RadixKey(other))
+                self.assertEqual(hit, max(0, offset - eagle) // 4 * 4)
+            self.assertEqual(tree_nodes(cache), nodes)
+
+    def test_does_not_change_a_shared_host_tree(self):
+        cache, allocator = decode_cache(serves_from_chips=False)
+        ids = list(range(100, 116))
+        insert_tokens(cache, allocator, ids)
+        (node,) = tree_nodes(cache)
+        before = node.last_access_time
+        self.enqueue(cache, ids + list(range(300, 308)))
+        self.assertEqual(node.last_access_time, before)
+
+    def test_hint_is_advisory_under_pressure(self):
+        decode = _Decode(self, serves_from_chips=True)
+        ids = list(range(100, 116))
+        decode.finish(decode.admit(ids))
+        self.enqueue(decode.cache, ids + list(range(300, 308)))
+        with hooked_eviction():
+            self.assertEqual(
+                decode.cache.evict(EvictParams(num_tokens=16)).num_tokens_evicted, 16
+            )
+        turn = decode.admit(ids + list(range(300, 308)))
+        self.assertEqual(turn.held, 0)
+        self.assertEqual(len(turn.received), 24)
+        decode.finish(turn)
+        self.assertTrue(host_is_untouched(decode.cache))
+
+    def test_active_branch_stays_locked(self):
+        decode = _Decode(self, serves_from_chips=True)
+        first, second = list(range(100, 116)), list(range(200, 216))
+        decode.finish(decode.admit(first))
+        active = decode.admit(first + list(range(300, 308)))
+        decode.finish(decode.admit(second))
+        before = decode.kv.clone()
+        self.enqueue(decode.cache, second + list(range(400, 408)))
+        with hooked_eviction():
+            result = decode.cache.evict(EvictParams(num_tokens=32))
+        self.assertEqual(result.num_tokens_evicted, 16)
+        self.assertEqual(device_hit(decode.cache, first), 16)
+        self.assertEqual(device_hit(decode.cache, second), 0)
+        self.assertTrue(torch.equal(before, decode.kv))
+        decode.finish(active)
+        self.assertTrue(host_is_untouched(decode.cache))
+
+    def test_trace_counts_only_complete_pages_before_the_window(self):
+        cache, _ = hybrid_cache(window=128)
+        tracer = MagicMock()
+        cache.cache_controller.decode_dram_extension = (
+            dram_offload_hooks.DecodeDramOffloadExtension(
+                landing=SimpleNamespace(tracer=tracer),
+                source=None,
+                serves_from_chips=True,
+            )
+        )
+        ids = list(range(5 * HYBRID_PAGE))
+        cache.insert(
+            InsertParams(key=RadixKey(array("q", ids)), value=torch.arange(len(ids)))
+        )
+        nodes = tree_nodes(cache)
+        swabytes = [
+            node.component_data[ComponentType.SWA].value.clone() for node in nodes
+        ]
+        self.assertEqual(sum(map(len, swabytes)), len(ids))
+        with tpu_envs.SGLANG_PD_OFFLOAD_TRACE.override(True):
+            self.enqueue(cache, ids, tail=HYBRID_PAGE + 1)
+        tracer.emit.assert_called_once_with(
+            "decode_prefix_touch", room=19, matched=3 * HYBRID_PAGE
+        )
+        self.assertEqual(tree_nodes(cache), nodes)
+        for node, before in zip(nodes, swabytes, strict=True):
+            self.assertTrue(
+                torch.equal(node.component_data[ComponentType.SWA].value, before)
+            )
+        self.assertTrue(host_is_untouched(cache))
+
+    def test_bigram_counts_the_boundary_token_once(self):
+        cache, allocator = decode_cache(serves_from_chips=True)
+        cache.tree_core.is_eagle = True
+        ids = list(range(100, 117))
+        insert_tokens(cache, allocator, ids)
+        with patch.object(
+            cache.tree_core,
+            "touch_full_device_prefix",
+            wraps=cache.tree_core.touch_full_device_prefix,
+        ) as touch:
+            self.enqueue(cache, ids, tail=8)
+        (key,) = touch.call_args.args
+        self.assertEqual(key.limit, 10)
+        self.assertEqual(cache.tree_core.match_full_device_prefix(key)[0], 9)
+
+
 class TestKeptPrefixIsDroppedNotWrittenBack(CustomTestCase):
     def test_eviction_frees_the_pages_and_leaves_the_host_pool_alone(self):
         cache, allocator = decode_cache(serves_from_chips=True)
