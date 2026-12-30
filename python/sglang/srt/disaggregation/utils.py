@@ -4,6 +4,7 @@ import hashlib
 import logging
 import os
 import random
+import struct
 import time
 from collections import deque
 from contextlib import nullcontext
@@ -360,8 +361,10 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
                 polls[i] = int(KVPoll.Transferring)
 
 
-def _all_reduce_min_bounded(tensor: torch.Tensor, group: dist.ProcessGroup) -> None:
-    """MIN all_reduce that raises instead of parking when a peer never arrives.
+def _all_reduce_bounded(
+    tensor: torch.Tensor, group: dist.ProcessGroup, *, op=dist.ReduceOp.MIN
+) -> None:
+    """CPU all_reduce that raises instead of parking when a peer never arrives.
 
     The CPU group's own timeout is hours. A rank blocked in a native transfer
     poll or holding a lock leaves every peer silent in this collective for
@@ -370,9 +373,9 @@ def _all_reduce_min_bounded(tensor: torch.Tensor, group: dist.ProcessGroup) -> N
     """
     timeout_s = envs.SGLANG_DISAGGREGATION_POLL_ALLREDUCE_TIMEOUT.get()
     if timeout_s <= 0:
-        dist.all_reduce(tensor, op=dist.ReduceOp.MIN, group=group)
+        dist.all_reduce(tensor, op=op, group=group)
         return
-    work = dist.all_reduce(tensor, op=dist.ReduceOp.MIN, group=group, async_op=True)
+    work = dist.all_reduce(tensor, op=op, group=group, async_op=True)
     deadline = time.monotonic() + timeout_s
     try:
         if work.wait(timeout=timedelta(seconds=timeout_s)):
@@ -423,7 +426,7 @@ def _gate_group_failure_on_drain(polls, pollers, groups):
     if groups:
         drained_tensor = torch.tensor(drained, dtype=torch.uint8, device="cpu")
         for group in groups:
-            _all_reduce_min_bounded(drained_tensor, group)
+            _all_reduce_bounded(drained_tensor, group)
         drained = drained_tensor.tolist()
     for bit, i in zip(drained, gated):
         if not bit:
@@ -435,13 +438,58 @@ def _reduce_status_and_gate_group_failure(polls, pollers, groups):
     """Reduce transfer status before applying the group-wide drain gate."""
     # A single-rank group has nothing to reduce.
     groups = [group for group in groups if dist.get_world_size(group) != 1]
-    if groups:
+    if (
+        len(groups) == 1
+        and envs.SGLANG_DISAGGREGATION_POLL_CHECK_COUNT.get()
+        and dist.get_backend(groups[0]) == "gloo"
+    ):
+        polls = _reduce_gloo_polls(polls, groups[0])
+    elif groups:
         _check_poll_count_agreement(len(polls), groups)
         tensor_to_reduce = torch.tensor(polls, dtype=torch.uint8, device="cpu")
         for group in groups:
-            _all_reduce_min_bounded(tensor_to_reduce, group)
+            _all_reduce_bounded(tensor_to_reduce, group)
         polls = tensor_to_reduce.tolist()
     return _gate_group_failure_on_drain(polls, pollers, groups)
+
+
+def _reduce_gloo_polls(polls: List[int], group: dist.ProcessGroup) -> List[int]:
+    """Agree on queue length and status in one bounded vote for short queues."""
+    # Two fixed words fit the count check and up to 24 statuses, even
+    # when ranks disagree about how many requests are in the queue.
+    # AND preserves the count and its complement iff every bit agrees.
+    limit = (1 << 16) - 1
+    count = min(len(polls), limit)
+    header = struct.pack("<HH", count, limit - count)
+    size = len(header) + (len(polls) + 1) // 2
+    packet = bytearray(8 * max(2, (size + 7) // 8))
+    packet[: len(header)] = header
+    # KVPoll ranges from Failed (0) to Success (4). Represent status n by
+    # n low bits set, so AND takes the minimum in each four-bit slot.
+    for i, status in enumerate(polls):
+        if not KVPoll.Failed <= status <= KVPoll.Success:
+            # Fail together before a peer enters the next collective.
+            packet[: len(header)] = bytes(len(header))
+            break
+        packet[len(header) + i // 2] |= ((1 << status) - 1) << (4 * (i % 2))
+
+    words = torch.frombuffer(packet, dtype=torch.int64)
+    _all_reduce_bounded(words[:2], group, op=dist.ReduceOp.BAND)
+    if packet[: len(header)] != header:
+        raise RuntimeError(
+            "Transfer-status poll count differs across ranks or a status is "
+            f"invalid: this rank polls {len(polls)} requests"
+        )
+    # If all ranks saturated the count, verify the exact lengths before
+    # issuing a collective whose shape depends on the queue length.
+    if count == limit:
+        _check_poll_count_agreement(len(polls), [group])
+    if words.numel() > 2:
+        _all_reduce_bounded(words[2:], group, op=dist.ReduceOp.BAND)
+    return [
+        ((packet[len(header) + i // 2] >> (4 * (i % 2))) & 15).bit_count()
+        for i in range(len(polls))
+    ]
 
 
 def _check_poll_count_agreement(count: int, groups: List[dist.ProcessGroup]) -> None:
@@ -456,7 +504,7 @@ def _check_poll_count_agreement(count: int, groups: List[dist.ProcessGroup]) -> 
         return
     bounds = torch.tensor([count, -count], dtype=torch.int64, device="cpu")
     for group in groups:
-        _all_reduce_min_bounded(bounds, group)
+        _all_reduce_bounded(bounds, group)
     low, high = int(bounds[0]), -int(bounds[1])
     if low != high:
         raise RuntimeError(
