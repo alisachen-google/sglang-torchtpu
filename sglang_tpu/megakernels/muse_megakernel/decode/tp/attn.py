@@ -463,7 +463,10 @@ def _use_swa_2req(k: KernelCtx, geo) -> bool:
         and k.hkv == 2
         and k.q in (4, 8)
         and k.g == 8
-        and c.n_req >= 4
+        # At width eight a single pair fills 16 rows. The request loop
+        # consumes any odd tail from the prefetched windows.
+        # Keep the width-four quad dispatch and legacy ring thresholds.
+        and (c.n_req >= 4 or (k.q == 8 and c.n_req >= 2 and c.kv_ring_fp8))
         and c.packed_attn
         and cpt_g == 512
         and f_sub == 2
