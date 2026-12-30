@@ -726,6 +726,33 @@ def _pos_while_step(n_end, step: int, body_fn, init_acc):
     return ac_out
 
 
+def _global_main_steps(dispatch, step_core, n_main_end, unroll: int, n_ref_total, acc):
+    """Select the layer's KV buffer once for a full run of unmasked chunks.
+
+    Each step consumes exactly ``unroll`` chunks in their original order. The
+    main loop stops before the masked tail, while its refills can cross into
+    the next request. Pass the remaining refill count separately so a short
+    successor or the last request cannot trigger extra DMA.
+    """
+
+    def run(ref):
+        return _pos_while_step(
+            n_main_end,
+            unroll,
+            lambda start, carry: step_core(
+                start,
+                carry,
+                u_override=unroll,
+                inline_ref=ref,
+                refill_rem=n_ref_total - start,
+            ),
+            acc,
+        )
+
+    # _pos_while_step always runs at least once.
+    return jax.lax.cond(n_main_end > 0, lambda: dispatch(run), lambda: acc)
+
+
 def _global_refill_bounds_flags(
     pages_per_seq: int,
     n_pages_entries: int,
@@ -7108,26 +7135,14 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
             # n_ch - 1 in unmasked u6 whenever p_lo is a multiple of cpt_g
             # (e.g. 32768 -> 5 u6, 0 d2, 2 TN instead of 4 u6, 6 d2, 8 TN).
             u_main = _GLOBAL_U6_UNROLL
-            _, k_main, n_main_end = _global_u6_chunk_plan(n_ch, p_lo, cpt_shift, u_main)
-
-            def _leaf_u6_inline(ref):
-                return _pos_while_step(
-                    n_main_end,
-                    u_main,
-                    lambda n_pv0, ac: _step_core(
-                        n_pv0,
-                        ac,
-                        u_override=u_main,
-                        inline_ref=ref,
-                        refill_rem=n_ref_total - n_pv0,
-                    ),
-                    acc_pk,
-                )
-
-            acc_pk = jax.lax.cond(
-                k_main > 0,
-                lambda: _dispatch_global_val(_leaf_u6_inline),
-                lambda: acc_pk,
+            _, _, n_main_end = _global_u6_chunk_plan(n_ch, p_lo, cpt_shift, u_main)
+            acc_pk = _global_main_steps(
+                _dispatch_global_val,
+                _step_core,
+                n_main_end,
+                u_main,
+                n_ref_total,
+                acc_pk,
             )
             n_tail_start = n_main_end
             p_base_post = n_main_end
@@ -7232,7 +7247,21 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
                     )
                     n_ref_done = jnp.minimum(n_ref_total, n_main_end)
             else:
-                acc_pk = jax.lax.fori_loop(0, k_main, _step_nh, acc_pk)
+                if q == 8 and direct_refill_ok:
+                    # Use the same layer dispatch as the six-chunk path while
+                    # retaining the wide program's reduction and tail boundaries.
+                    # Inline refill reads page indices even for predicated-off
+                    # copies, so require a fully addressable ring per request.
+                    acc_pk = _global_main_steps(
+                        _dispatch_global_val,
+                        _step_core,
+                        n_main_end,
+                        unroll,
+                        n_ref_total,
+                        acc_pk,
+                    )
+                else:
+                    acc_pk = jax.lax.fori_loop(0, k_main, _step_nh, acc_pk)
                 acc_pk = jax.lax.fori_loop(
                     0,
                     k_tail4,
