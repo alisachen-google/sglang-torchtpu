@@ -24,13 +24,14 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator
 from sglang.srt.environ import envs
+from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import ReqKvInfo
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
     move,
 )
-from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue, leaving_retirer
@@ -540,6 +541,95 @@ class TestDeferredDestinationPublish(CustomTestCase):
             total_prefix_len=0,
             fill_len=4,
         )
+
+    def test_full_metadata_still_handles_aborts_and_handshakes(self):
+        receiver = _PollingReceiver()
+        failed = self._decode_req(receiver)
+        failed.req.rid = "failed"
+        failed.req.return_logprob = False
+        failed.req.finished_reason = FINISH_ABORT("peer failed")
+        waiting = self._decode_req(_PollingReceiver())
+        queue = self._deferring_queue([waiting, failed])
+        queue.scheduler.request_retirer = leaving_retirer()
+        queue.req_to_metadata_buffer_idx_allocator = ReqToMetadataIdxAllocator(1)
+        slot = queue.req_to_metadata_buffer_idx_allocator.alloc()
+
+        dst = queue.transfer_queue.queue
+        self.assertEqual(queue.move_preallocated(dst), ([], [failed]))
+        queue._update_handshake_waiters.assert_called_once()
+        queue._uses_swa_reservation.assert_not_called()
+        queue._allocatable_token_budgets.assert_not_called()
+        queue._pre_alloc.assert_not_called()
+        queue.scheduler.request_retirer.release.assert_called_once_with(
+            failed.req, checkpoint=False
+        )
+        self.assertTrue(receiver.clear_called)
+        self.assertEqual(list(queue.queue.items()), [waiting])
+
+        queue.req_to_metadata_buffer_idx_allocator.free(slot)
+        self.assertEqual(queue.move_preallocated(dst), ([waiting], []))
+        self.assertEqual(waiting.metadata_buffer_index, slot)
+        queue._uses_swa_reservation.assert_called_once()
+
+    def test_occupied_request_rows_defer_reads_until_a_row_is_free(self):
+        dr = self._decode_req(_PollingReceiver())
+        queue = self._deferring_queue([dr])
+        dst = queue.transfer_queue.queue
+        queue.req_to_token_pool.available_size.return_value = 0
+        self.assertEqual(queue.move_preallocated(dst), ([], []))
+        queue._uses_swa_reservation.assert_not_called()
+        queue._allocatable_token_budgets.assert_not_called()
+        self.assertEqual(list(queue.queue.items()), [dr])
+
+        # The first device candidate must see the current running set.
+        queue.req_to_token_pool.available_size.return_value = 1
+        queue.scheduler.running_batch.reqs = [
+            SimpleNamespace(origin_input_ids=[0] * 100, output_ids=[1, 2])
+        ]
+        self.assertEqual(queue.move_preallocated(dst), ([dr], []))
+        self.assertEqual(
+            queue._allocatable_token_budgets.call_args_list[0].kwargs[
+                "retractable_tokens"
+            ],
+            102,
+        )
+
+    def test_unfinished_handshake_reads_no_device_budget(self):
+        dr = self._decode_req(_PollingReceiver())
+        dr.waiting_for_input = False
+        queue = self._deferring_queue([dr])
+        self.assertEqual(queue.move_preallocated(queue.transfer_queue.queue), ([], []))
+        queue._update_handshake_waiters.assert_called_once()
+        queue._uses_swa_reservation.assert_not_called()
+        self.assertEqual(list(queue.queue.items()), [dr])
+
+    def test_host_destination_precedes_first_device_budget(self):
+        r1, r2 = _PollingReceiver(), _PollingReceiver()
+        r1.supports_host_destination = True
+        r2.supports_host_destination = False
+        host, device = self._decode_req(r1), self._decode_req(r2)
+        host.req.rid = "host"
+        host.req.bootstrap_host = device.req.bootstrap_host = "local"
+        queue = self._deferring_queue([host, device])
+        queue.scheduler.pool_stats_observer.get_pool_stats.return_value.full_token_usage = 0.9
+
+        def to_host(dr):
+            self.assertIs(dr, host)
+            queue._uses_swa_reservation.assert_not_called()
+            dr.host_staged = True
+            return True
+
+        queue._pre_alloc_host = to_host
+        with get_context().override_server_args(
+            disaggregation_decode_host_receive_threshold=0.5
+        ):
+            self.assertEqual(
+                queue.move_preallocated(queue.transfer_queue.queue),
+                ([host, device], []),
+            )
+        queue._uses_swa_reservation.assert_called_once()
+        self.assertTrue(device.awaiting_publish)
+        self.assertTrue(host.host_staged)
 
     def test_deferred_destination_keeps_its_metadata_slot_until_published(self):
         # The transfer queue frees the metadata slot of any request it fails, so
