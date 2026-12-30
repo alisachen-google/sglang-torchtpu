@@ -1349,6 +1349,9 @@ def moe(
                                     Il,
                                     c.qblock,
                                     nrows,
+                                    # Keep the gate and up columns together for
+                                    # the same four-row geometry as the tiled loop.
+                                    fuse_gu=nrows == 4 and Il == 2 * c.qblock,
                                 )
                             )
                         for j in range(2):
