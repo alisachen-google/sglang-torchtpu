@@ -14,6 +14,27 @@ from sglang_tpu.attention.pallas.batched_rpa import kernel, schedule
 from sglang_tpu.megakernels.muse_megakernel.prefill.sptp import rpa as sprpa
 
 
+def _pp_serve_config(cfgs, head0, skip_zero_roll_stitch, out_head_norm_eps):
+    # The extra loop for small tail groups pays off on short packed
+    # batches. Keep the original grouping for the larger programs. These
+    # are compile-time capacities, so a padded slot need not be live.
+    group = cfgs.serve.skip_pad_q_group
+    max_blocks = 2 if cfgs.model.sliding_window is None else 4
+    if (
+        cfgs.serve.skip_pad_q
+        and cfgs.serve.num_seqs > 1
+        and cfgs.serve.total_q_tokens <= max_blocks * cfgs.bq_sz
+    ):
+        group = min(group, 2 * cfgs.bq_c_sz)
+    return dataclasses.replace(
+        cfgs.serve,
+        kv_cache_row0=head0,
+        skip_zero_roll_stitch=skip_zero_roll_stitch,
+        out_head_norm_eps=out_head_norm_eps,
+        skip_pad_q_group=group,
+    )
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -81,12 +102,7 @@ def rpa_group(
     )
     cfgs = dataclasses.replace(
         cfgs,
-        serve=dataclasses.replace(
-            cfgs.serve,
-            kv_cache_row0=head0,
-            skip_zero_roll_stitch=skip_zero_roll_stitch,
-            out_head_norm_eps=out_head_norm_eps,
-        ),
+        serve=_pp_serve_config(cfgs, head0, skip_zero_roll_stitch, out_head_norm_eps),
     )
     distribution = sprpa.extend_distribution(distribution)
     kv = jax.ShapeDtypeStruct((t, hkv, head_dim), kv_cache.dtype)
