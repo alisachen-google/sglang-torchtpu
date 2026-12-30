@@ -953,6 +953,20 @@ def _global_tail_next_plan(
     return n_tail_nxt, v_nxt0_tail, slot0_tail
 
 
+def _use_global_tn_pairs(
+    cp: int, *, fp8_q: bool, direct_refill_ok: bool, flat_pg_dst: bool
+) -> bool:
+    """Share a chunk semaphore across two consecutive tail-next pages.
+
+    A pair cannot straddle a chunk or the end of the ring when the chunk
+    starts on an even page and contains an even number of pages. Keep the
+    existing FP8 query schedule. For other queries, pair only when the
+    second source and destination are each one increment from the first,
+    keeping the repeated layer-switch bodies compact.
+    """
+    return cp >= 2 and cp % 2 == 0 and (fp8_q or (direct_refill_ok and flat_pg_dst))
+
+
 def _global_tn_page_step(
     slot0_pg,
     ent0_pg,
@@ -6298,7 +6312,6 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
         count,
         *,
         fast_group: int = 1,
-        page_loop_pages: int = 0,
         positive_count: bool = False,
     ):
         """Issue ``count`` prologue chunks ``[v_nxt0, v_nxt0 + count)`` of request ``j + 1``.
@@ -6310,18 +6323,13 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
             fast_group: Power-of-two chunk unroll (``1``, ``2``, or ``4``) for hoisted
                 SMEM page-table loads when ``fast_ok`` holds. Use ``4`` on
                 ``single_kv_ref`` (unified KV serving / L61) for full tail-next speed.
-            page_loop_pages: When ``> 0`` (used on 15-way dispatched rolled global
-                layers), emit a compact page loop issuing ``1`` or ``2`` pages per
-                iteration instead of unrolling all ``geo.cp`` pages per leaf. Keeps
-                ``G15 req_loop <= 15,360`` bundles (``<= 16`` 1K-bundle L1 I-cache
-                lines at every start alignment); ``2`` hoists both SMEM page loads
-                per pair on the shared chunk semaphore when ``geo.cp`` is even.
             positive_count: When True, caller guarantees ``count > 0`` (e.g., already
                 guarded by ``@pl.when(n_tail_nxt > 0)``), enabling a positive-trip
                 ``while_loop`` that omits 15 redundant ``n_pages <= 0`` leaf guards.
         """
-        if page_loop_pages > 0:
-            use_pair = bool(page_loop_pages >= 2 and geo.cp >= 2 and geo.cp % 2 == 0)
+        if single_kv_ref is None:
+            # Each rolled layer has a copy of this loop. Limit the static
+            # body to one or two pages to control instruction cache pressure.
             slot0_pg = jax.lax.shift_left(slot0, cp_shift)
             v_nxt0_pg = jax.lax.shift_left(v_nxt0, cp_shift)
             ent0_pg = nxt_ent_base + v_nxt0_pg
@@ -6332,6 +6340,12 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
                 and D == c.kv_ring
                 and geo.cp == c.chunk_pages
                 and ps % LANE == 0
+            )
+            use_pair = _use_global_tn_pairs(
+                geo.cp,
+                fp8_q=c.attn_fp8_qk,
+                direct_refill_ok=direct_refill_ok,
+                flat_pg_dst=flat_pg_dst,
             )
             kv_dst_pg = (
                 S["kv_chunk"].reshape(D * geo.cp, n_lt_pg, *c.sal_block[:3], LANE)
@@ -7346,9 +7360,6 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
                     slot0_tail,
                     n_tail_nxt,
                     fast_group=4 if single_kv_ref is not None else 1,
-                    page_loop_pages=(2 if use_fp8_q else 1)
-                    if single_kv_ref is None
-                    else 0,
                     positive_count=True,
                 )
 
