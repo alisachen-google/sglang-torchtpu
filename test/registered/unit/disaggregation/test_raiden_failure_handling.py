@@ -441,6 +441,107 @@ def _receiver(mgr):
     return recv
 
 
+class TestPipelinePageWait(unittest.TestCase):
+    def setUp(self):
+        self.pipe = RaidenPoolTransfer.__new__(RaidenPoolTransfer)
+        self.pipe.lock = threading.RLock()
+        self.pipe.receives = {}
+        self.pipe.cleared = set()
+        self.pipe.done_recv = set()
+        self.pipe.failed = set()
+        self.mgr = _decode_manager_stub(
+            _pipeline=self.pipe,
+            _drain_engine=Mock(),
+            maybe_start_pull=Mock(return_value=False),
+        )
+        self.recv = _receiver(self.mgr)
+
+    def test_unregistered_room_does_not_scan_other_receives(self):
+        self.pipe.receives[ROOM + 1] = object()
+        self.mgr.request_status[ROOM] = KVPoll.Bootstrapping
+        self.assertEqual(self.recv.poll(), KVPoll.Bootstrapping)
+        self.mgr.update_status(ROOM, KVPoll.WaitingForInput)
+        self.assertEqual(self.recv.poll(), KVPoll.WaitingForInput)
+        self.mgr._drain_engine.assert_not_called()
+        self.mgr.maybe_start_pull.assert_not_called()
+
+    def test_registration_precedes_timestamp_and_always_drains(self):
+        self.pipe.receives[ROOM] = object()
+        actions = Mock()
+        self.mgr._drain_engine = actions.drain
+        self.mgr.maybe_start_pull = actions.pull
+        actions.pull.return_value = True
+        self.assertEqual(self.recv.poll(), KVPoll.Transferring)
+        self.recv.init_time = time.time()
+        self.mgr.request_status[ROOM] = KVPoll.Transferring
+        self.assertEqual(self.recv.poll(), KVPoll.Transferring)
+        self.assertEqual(
+            actions.mock_calls,
+            [call.drain(), call.pull(ROOM), call.drain(), call.pull(ROOM)],
+        )
+
+    def test_registration_during_status_check_waits_for_drained_poll(self):
+        def register(room):
+            self.pipe.receives[room] = object()
+            self.recv.init_time = time.time()
+            return False
+
+        self.mgr.is_failed = register
+        self.assertEqual(self.recv.poll(), KVPoll.WaitingForInput)
+        self.mgr._drain_engine.assert_not_called()
+        self.mgr.maybe_start_pull.assert_not_called()
+        self.assertEqual(self.recv.poll(), KVPoll.WaitingForInput)
+        self.mgr._drain_engine.assert_called_once_with()
+        self.mgr.maybe_start_pull.assert_called_once_with(ROOM)
+
+    def test_heartbeat_failure_while_waiting(self):
+        self.mgr.request_status[ROOM] = KVPoll.Failed
+        self.assertEqual(self.recv.poll(), KVPoll.Failed)
+        self.mgr.maybe_start_pull.assert_not_called()
+
+    def test_timeout_notifies_once_before_registration(self):
+        self.recv._handshake_start -= self.recv._handshake_timeout + 1
+        with patch.object(RaidenKVReceiver, "_send_abort_notification") as notify:
+            self.assertEqual(self.recv.poll(), KVPoll.Failed)
+            self.assertEqual(self.recv.poll(), KVPoll.Failed)
+        notify.assert_called_once()
+        self.mgr.maybe_start_pull.assert_not_called()
+
+    def test_pipeline_failure_visible_before_registration(self):
+        self.pipe.failed.add(ROOM)
+        self.mgr.is_failed = lambda _: self.mgr._drain_engine.called
+        with patch.object(RaidenKVReceiver, "_send_abort_notification"):
+            self.assertEqual(self.recv.poll(), KVPoll.Failed)
+        self.mgr._drain_engine.assert_called_once_with()
+        self.mgr.maybe_start_pull.assert_not_called()
+
+    def test_pending_cleanup_keeps_polling_even_without_registered_waiters(self):
+        self.pipe.cleared.add(ROOM + 1)
+        self.mgr._drain_engine.side_effect = self.pipe.cleared.clear
+        self.assertEqual(self.recv.poll(), KVPoll.WaitingForInput)
+        self.assertFalse(self.pipe.cleared)
+        self.assertEqual(self.recv.poll(), KVPoll.WaitingForInput)
+        self.mgr._drain_engine.assert_called_once_with()
+
+    def test_registered_failure_drains_before_releasing_pages(self):
+        self.pipe.receives[ROOM] = object()
+        self.mgr.is_failed = lambda _: True
+        self.mgr.room_has_active_io = Mock(side_effect=[True, False])
+        with patch.object(RaidenKVReceiver, "_send_abort_notification"):
+            self.assertEqual(self.recv.poll(), KVPoll.Transferring)
+            self.assertIsNone(self.recv.conclude_state)
+            self.assertEqual(self.recv.poll(), KVPoll.Failed)
+            self.assertEqual(self.recv.poll(), KVPoll.Failed)
+        self.assertEqual(self.mgr._drain_engine.call_count, 2)
+        self.mgr.maybe_start_pull.assert_not_called()
+
+    def test_unregistered_nonpipeline_receiver_still_polls(self):
+        self.mgr._pipeline = None
+        self.assertEqual(self.recv.poll(), KVPoll.WaitingForInput)
+        self.mgr._drain_engine.assert_called_once_with()
+        self.mgr.maybe_start_pull.assert_called_once_with(ROOM)
+
+
 class TestReceiverFailurePaths(unittest.TestCase):
     def test_failed_status_is_sticky_against_late_progress(self):
         mgr = CommonKVManager.__new__(CommonKVManager)
