@@ -6,6 +6,7 @@ from __future__ import annotations
 import jax
 import jax.experimental.pallas as pl
 import jax.numpy as jnp
+import msgspec
 import numpy as np
 import pytest
 import torch
@@ -329,6 +330,87 @@ def test_non_causal_swa_attention_boundary_and_window(kv_dtype: str, swa: int) -
     )
 
 
+def _interpret_swa(cfg, kv_buf, kv_lens, page_indices, q, k_own, v_own):
+    hd, ps, cp = cfg.head_dim, cfg.page_size, cfg.kv_chunk_pages
+    dt = kv_buf.dtype
+
+    def _run(kv_hbm, lens_r, pages_r, q_r, k_r, v_r, out_r, chunk_r, sems_r):
+        _swa_attention(
+            kv_hbm=kv_hbm,
+            kv_lens_ref=lens_r,
+            page_indices_ref=pages_r,
+            q_ref=q_r,
+            k_ref=k_r,
+            v_ref=v_r,
+            attn_out_ref=out_r,
+            kv_chunk_ref=chunk_r,
+            kv_sems_ref=sems_r,
+            cfg=cfg,
+        )
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    return pl.pallas_call(
+        _run,
+        out_shape=jax.ShapeDtypeStruct((cfg.rows, cfg.q_dim), jnp.float32),
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            vmem,
+            vmem,
+            vmem,
+        ],
+        out_specs=vmem,
+        scratch_shapes=[
+            pltpu.VMEM((2, cp, ps, cfg.kv_heads_packed, cfg.kv_packing, hd), dt),
+            pltpu.SemaphoreType.DMA((2, cp)),
+        ],
+        interpret=True,
+    )(kv_buf, kv_lens, page_indices, q.astype(jnp.float32), k_own, v_own)
+
+
+@pytest.mark.parametrize("block_size", [4, 8])
+def test_compact_swa_chunks_preserve_masked_attention(block_size: int) -> None:
+    """Compare with the old grouping at the page boundary and with host length lag."""
+    cfg = DFlashMKConfig.for_muse_spark(
+        b=2, block_size=block_size, tp=8, weight_dtype="bfloat16", kv_dtype="fp8_e4m3"
+    )
+    assert cfg.kv_chunk_pages == 3
+    old = msgspec.structs.replace(cfg, kv_chunk_pages=4).validate()
+    # SCRATCH = 2 buffers x 1 page x 256 tokens x 4 lanes x 128 bytes.
+    assert dflash_scratch_vmem_bytes(old) - dflash_scratch_vmem_bytes(cfg) == 262144
+    rng = np.random.default_rng(724)
+    fp8 = jnp.float8_e4m3fn
+    hd, ps = cfg.head_dim, cfg.page_size
+    q = jnp.asarray(rng.standard_normal((cfg.rows, cfg.q_dim)), jnp.bfloat16)
+    k, v = [
+        jnp.asarray(rng.standard_normal((cfg.rows, hd)), fp8).astype(jnp.float32)
+        for _ in range(2)
+    ]
+    for lengths in ((0, 2048), (2051, 2302), (2303, 2302 + block_size)):
+        # At a length above 2304 the tenth page is live. The final
+        # chunk repeats that page for masked positions outside the table.
+        shape = (1 + cfg.max_pages_per_req * 2, ps, 1, cfg.kv_packing, hd)
+        pool = np.full(shape, np.nan, dtype=np.float32)
+        pages = 1 + rng.permutation(shape[0] - 1).reshape(2, cfg.max_pages_per_req)
+        for row, length in enumerate(lengths):
+            for pos in range(max(0, length - cfg.sliding_window + 1), length):
+                page, token = divmod(pos, ps)
+                pool[pages[row, page], token, 0, :2] = rng.standard_normal((2, hd))
+        args = (
+            jnp.asarray(pool, fp8),
+            jnp.asarray(lengths, jnp.int32) + block_size,
+            jnp.asarray(pages.reshape(-1), jnp.int32),
+            q,
+            k,
+            v,
+        )
+        expected = np.asarray(_interpret_swa(old, *args))
+        actual = np.asarray(_interpret_swa(cfg, *args))
+        assert np.all(np.isfinite(actual))
+        np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+
+
 @pytest.mark.parametrize("kv_dtype", ["fp8_e4m3", "bfloat16"])
 @pytest.mark.parametrize("ctx_lens", [(0, 5), (64, 131), (300, 257)])
 def test_swa_attention_kernel_reads_either_pool_dtype(
@@ -363,7 +445,7 @@ def test_swa_attention_kernel_reads_either_pool_dtype(
         ring_slots=6,
         stream_depth=4,
     ).validate()
-    hd, ps, cp = cfg.head_dim, cfg.page_size, cfg.kv_chunk_pages
+    hd, ps = cfg.head_dim, cfg.page_size
     dt = jnp.float8_e4m3fn if kv_dtype == "fp8_e4m3" else jnp.bfloat16
     rng = np.random.default_rng(29 + sum(ctx_lens))
     num_pages = 2 * cfg.max_pages_per_req + 1
@@ -389,39 +471,7 @@ def test_swa_attention_kernel_reads_either_pool_dtype(
     # The kernel holds its own block's K and V already rounded to the pool dtype.
     k_own, v_own = (x.astype(dt).astype(jnp.float32) for x in (k, v))
 
-    def _run(kv_hbm, lens_r, pages_r, q_r, k_r, v_r, out_r, chunk_r, sems_r):
-        _swa_attention(
-            kv_hbm=kv_hbm,
-            kv_lens_ref=lens_r,
-            page_indices_ref=pages_r,
-            q_ref=q_r,
-            k_ref=k_r,
-            v_ref=v_r,
-            attn_out_ref=out_r,
-            kv_chunk_ref=chunk_r,
-            kv_sems_ref=sems_r,
-            cfg=cfg,
-        )
-
-    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
-    out = pl.pallas_call(
-        _run,
-        out_shape=jax.ShapeDtypeStruct((cfg.rows, cfg.q_dim), jnp.float32),
-        in_specs=[
-            pl.BlockSpec(memory_space=pltpu.HBM),
-            pl.BlockSpec(memory_space=pltpu.SMEM),
-            pl.BlockSpec(memory_space=pltpu.SMEM),
-            vmem,
-            vmem,
-            vmem,
-        ],
-        out_specs=vmem,
-        scratch_shapes=[
-            pltpu.VMEM((2, cp, ps, cfg.kv_heads_packed, cfg.kv_packing, hd), dt),
-            pltpu.SemaphoreType.DMA((2, cp)),
-        ],
-        interpret=True,
-    )(kv_buf, kv_lens, page_indices, q.astype(jnp.float32), k_own, v_own)
+    out = _interpret_swa(cfg, kv_buf, kv_lens, page_indices, q, k_own, v_own)
 
     ref = _ref_swa_attention(
         q.reshape(cfg.rows, cfg.q_heads, hd),

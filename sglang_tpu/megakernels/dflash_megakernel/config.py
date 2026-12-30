@@ -112,7 +112,7 @@ class DFlashMKConfig(msgspec.Struct, frozen=True):
       emb_is_partial: Run initial in-kernel all-reduce on partial block embeddings.
       ring_slots: Number of 4.0 MiB slots in the unified HBM->VMEM weight ring.
       stream_depth: Weight tiles prefetched ahead in the ring (<= ring_slots - 1).
-      kv_chunk_pages: Pages fetched per double-buffered SWA KV chunk (4 = 1024 tokens).
+      kv_chunk_pages: Pages fetched per double-buffered SWA KV chunk.
       head_num_prefetch: Parallel DMAs used by the K3 fp8_head_topk_body tail.
       pair_ag: Enable 2-step chip-pair all-gather in Coll on 2x2x1 TP8.
       use_gather_few: Use single-round gather_few collective when rows <= 8.
@@ -284,6 +284,14 @@ class DFlashMKConfig(msgspec.Struct, frozen=True):
             weight_dtype=weight_dtype,
             ring_slots=slots,
             stream_depth=depth,
+            # A 2,047-token history usually spans nine 256-token pages.
+            # Three chunks of three avoid loading a fourth page per chunk.
+            # Keep other weight, pool and sharding layouts unchanged.
+            kv_chunk_pages=(
+                3
+                if tp == 8 and weight_dtype == "bfloat16" and kv_dtype == "fp8_e4m3"
+                else 4
+            ),
             head_num_prefetch=head_num_prefetch,
             use_gather_few=False,
         ).validate()
