@@ -23,6 +23,7 @@ import functools
 import logging
 import time
 import weakref
+from array import array
 from typing import Any, Callable, Optional, Union
 
 import msgspec
@@ -30,6 +31,7 @@ import msgspec
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeTransferQueue
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs as srt_envs
+from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang_tpu.disaggregation.decode_dram_offload import offload_trace
 from sglang_tpu.disaggregation.decode_dram_offload.decode_dram_prefix_offerer import (
@@ -482,6 +484,58 @@ def _decode_add(
     return upstream(queue, req, *args, **kwargs)
 
 
+def _create_receiver_and_enqueue(
+    upstream: Callable, queue: DecodePreallocQueue, req: Any, *args, **kwargs
+):
+    """Give a waiting PP decode one FULL recency hint at enqueue time."""
+    result = upstream(queue, req, *args, **kwargs)
+    cache = queue.tree_cache
+    if (
+        not isinstance(cache, UnifiedRadixCache)
+        or not _serves_from_chips(cache)
+        or result.is_rebootstrap
+        or req.skip_radix_cache_insert
+        or len(queue.queue) <= 1
+        or cache.disable
+        or cache.evicts_by_joint_lru
+        or srt_envs.SGLANG_RADIX_FORCE_MISS.get()
+        or not isinstance(req.origin_input_ids, array)
+        or req.origin_input_ids.typecode != "q"
+    ):
+        return result
+
+    from sglang_tpu import pd_decode_swa_hicache as swa
+
+    if not swa.uses_full_only_host_cache(cache):
+        return result
+    touch = getattr(cache.tree_core, "touch_full_device_prefix", None)
+    if touch is None:
+        return result
+    # Match the cap in _req_radix_key on the window-truncated prompt.
+    end = min(swa.decode_prefix_match_end(queue, req), len(req.origin_input_ids))
+    end -= cache.window_reprefill_tail_tokens(req)
+    if end < cache.page_size:
+        return result
+
+    # Other arrivals can evict the prefix before this receiver reaches
+    # allocation. Refresh the existing FULL path without splitting a node,
+    # taking a lock or touching SWA. Never reuse the result for admission.
+    key = RadixKey(
+        token_ids=req.origin_input_ids,
+        extra_key=req.extra_key,
+        cache_salt=req.cache_salt,
+        limit=end,
+    )
+    matched = touch(key)
+    if tpu_envs.SGLANG_PD_OFFLOAD_TRACE.get():
+        landing = _extension(cache).landing
+        if landing is not None and landing.tracer is not None:
+            landing.tracer.emit(
+                "decode_prefix_touch", room=req.bootstrap_room, matched=matched
+            )
+    return result
+
+
 def _prefill_init_kv_manager(upstream: Callable, queue: Any) -> Any:
     """Wraps ``PrefillBootstrapQueue._init_kv_manager``: refuse unsupported
     settings before the manager exists, then extend L2 over its channel."""
@@ -899,6 +953,11 @@ def _patch_targets() -> tuple[tuple[Any, str, Callable], ...]:
         (UnifiedRadixCache, "_evict_device_leaf", _evict_device_leaf),
         (UnifiedTreeCore, "_evict_host_leaf", _evict_host_leaf),
         (DecodePreallocQueue, "add", _decode_add),
+        (
+            DecodePreallocQueue,
+            "_create_receiver_and_enqueue",
+            _create_receiver_and_enqueue,
+        ),
         (DecodePreallocQueue, "_init_kv_manager", _decode_init_kv_manager),
         (DecodePreallocQueue, "_send_kv_metadata", _send_kv_metadata),
         (PrefillBootstrapQueue, "_init_kv_manager", _prefill_init_kv_manager),

@@ -1296,18 +1296,21 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """Read-only FULL-device match, independent of auxiliary components; the
         third result counts the whole deepest node (a partial match pins it all)."""
         key, _ = key.maybe_to_bigram_view(self.is_eagle)
-        key = key.page_aligned(self.page_size)
+        # Keep the request as one view. A deep prefix would otherwise
+        # copy the entire remaining token buffer at each matched node.
+        page_size = self.page_size
+        aligned = len(key) // page_size * page_size
         node = self.root_node
         matched_len = 0
         pinned_len = 0
-        while len(key) > 0:
-            child = node.children.get(key.child_key(self.page_size))
+        while matched_len < aligned:
+            child = node.children.get(key.child_key_at(matched_len, page_size))
             if child is None:
                 break
             value = child.component_data[BASE_COMPONENT_TYPE].value
             if value is None:
                 break
-            prefix_len = child.key.match(key, page_size=self.page_size)
+            prefix_len = child.key.match_at(key, matched_len, page_size=page_size)
             if prefix_len == 0:
                 break
             matched_len += prefix_len
@@ -1315,8 +1318,26 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             pinned_len += len(child.key)
             if prefix_len < len(child.key):
                 break
-            key = key[prefix_len:]
         return matched_len, node.id, pinned_len
+
+    def touch_full_device_prefix(self, key: RadixKey) -> int:
+        """Refresh only resident FULL nodes, returning the matched token count.
+
+        Keep the existing node boundaries even on a partial match. This is
+        a recency hint only. A consumer still needs to match and lock at use.
+        """
+        matched, node_id, _ = self.match_full_device_prefix(key)
+        if matched:
+            self._refresh_full_recency(self.node_by_id(node_id))
+        return matched
+
+    @staticmethod
+    def _refresh_full_recency(node_update: UnifiedTreeNode) -> None:
+        cur_time = get_and_increase_time_counter()
+        while node_update:
+            node_update.last_access_time = cur_time
+            cur_time -= 0.00001
+            node_update = node_update.parent
 
     def _match_post_processor(
         self,
@@ -1336,11 +1357,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 continue  # Full uses last_access_time, not LRU
             comp.refresh_lru(LRURefreshPhase.MATCH_END, node_update, self.root_node)
 
-        cur_time = get_and_increase_time_counter()
-        while node_update:
-            node_update.last_access_time = cur_time
-            cur_time -= 0.00001
-            node_update = node_update.parent
+        self._refresh_full_recency(best_match_node)
 
         # last_host_node will be used as the starting node for the subsequent
         # `prefetch_from_storage` flow. We directly use best_match_node here,
