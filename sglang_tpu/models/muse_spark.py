@@ -57,6 +57,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import get_exec, get_parallel, process_model_config
+from sglang_tpu import pp_wire
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.expert_loading import _wait_for
 from sglang_tpu.fp8_moe import _clear_replaced_param, _free_replaced_storage
@@ -762,14 +763,30 @@ class MuseSparkDecoderLayer(nn.Module):
         )
 
 
-def _read_pp_stream(proxy: PPProxyTensors, merged: bool) -> torch.Tensor:
+def _read_pp_stream(proxy: PPProxyTensors, merged: bool, *, width: int) -> torch.Tensor:
     stream = proxy.tensors["hidden_states"].float()
     if merged and "residual" not in proxy.tensors:
+        if stream.shape[-1] != width:
+            rows = int(stream.numel()) // width
+            order = pp_wire.wire_tiles_order(rows, width)
+            if order is None or tuple(stream.shape) != pp_wire.wire_tiles_shape(
+                rows, width
+            ):
+                raise ValueError(
+                    "Unexpected Muse PP activation shape for the wire table"
+                )
+            return pp_wire.from_wire_tiles(stream, rows=rows, width=width, order=order)
         return stream
     return stream + proxy.tensors["residual"].float()
 
 
 def _write_pp_stream(stream: torch.Tensor, merged: bool) -> dict[str, torch.Tensor]:
+    # Return the wire layout as a compiled output. The sender can pass it
+    # through directly without an eager program that multiplies by one.
+    if merged:
+        order = pp_wire.wire_tiles_order(int(stream.shape[0]), int(stream.shape[1]))
+        if order is not None:
+            return {"hidden_states": pp_wire.to_wire_tiles(stream, order)}
     tensors = {"hidden_states": stream}
     if not merged:
         tensors["residual"] = torch.zeros_like(stream)
@@ -892,7 +909,9 @@ class MuseSparkTextModel(nn.Module):
             aux_buffer = None
         else:
             assert pp_proxy_tensors is not None
-            stream = _read_pp_stream(pp_proxy_tensors, self.pp_merged_stream)
+            stream = _read_pp_stream(
+                pp_proxy_tensors, self.pp_merged_stream, width=self.config.hidden_size
+            )
             aux_buffer = pp_proxy_tensors.tensors.get(AUX_HIDDEN_STATES_PROXY_KEY)
 
         captured_by_slot: dict[int, torch.Tensor] = {}
@@ -983,6 +1002,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
     # completeness check here skips them.
     tower_param_prefixes: Tuple[str, ...] = ()
     # Norm-preserving gated residuals accumulate in fp32 across stage boundaries.
+    pp_wire_tiles = True
     pp_transfer_dtype = torch.float32
     pp_merged_stream = False
     relays_pp_aux_hidden_states = True
@@ -1166,7 +1186,11 @@ class MuseSparkForConditionalGeneration(nn.Module):
             aux_buffer = None
         else:
             assert pp_proxy_tensors is not None
-            stream = _read_pp_stream(pp_proxy_tensors, self.pp_merged_stream)
+            stream = _read_pp_stream(
+                pp_proxy_tensors,
+                self.pp_merged_stream,
+                width=self.text_config.hidden_size,
+            )
             aux_buffer = pp_proxy_tensors.tensors.get(AUX_HIDDEN_STATES_PROXY_KEY)
 
         local_capture = tuple(sorted(self.model._capture_slots_by_layer))

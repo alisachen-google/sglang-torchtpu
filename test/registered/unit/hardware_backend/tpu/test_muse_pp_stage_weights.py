@@ -233,6 +233,145 @@ class TestMusePPStageWeights(CustomTestCase):
             )
         )
 
+    def test_buffered_stream_layouts_keep_fp32_bits_and_the_expected_token_count(self):
+        from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+        from sglang_tpu.compilation.compiled_forward_shim import (
+            _fit_pp_proxy_rows,
+            _fit_pp_proxy_in_args,
+        )
+        from sglang_tpu.envs import envs
+        from sglang_tpu.models.muse_spark import _read_pp_stream, _write_pp_stream
+
+        width = 384
+        with (
+            envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True),
+            envs.SGLANG_TPU_PP_WIRE_TILES.override("128:col,16:off,*:row"),
+        ):
+            for rows, tiled in ((128, True), (8, True), (16, False), (15, False)):
+                with self.subTest(rows=rows):
+                    # Arbitrary bits, including NaNs and negative zero.
+                    bits = torch.randint(
+                        -(2**31), 2**31 - 1, (rows, width), dtype=torch.int32
+                    )
+                    bits[0, 0] = -(2**31)
+                    bits[0, 1] = 0x7FC00011
+                    x = bits.view(torch.float32)
+                    payload = _write_pp_stream(x, True)
+                    self.assertEqual(set(payload), {"hidden_states"})
+                    self.assertEqual(
+                        tuple(payload["hidden_states"].shape),
+                        (rows * 3, 128) if tiled else (rows, width),
+                    )
+                    proxy = PPProxyTensors(payload)
+                    ids = torch.arange(rows)
+                    self.assertIs(
+                        _fit_pp_proxy_rows(proxy, ids, None, activation_width=width),
+                        proxy,
+                    )
+                    self.assertIs(
+                        _fit_pp_proxy_in_args(
+                            (ids, proxy), ids, None, activation_width=width
+                        )[1],
+                        proxy,
+                    )
+                    back = _read_pp_stream(proxy, True, width=width)
+                    self.assertTrue(
+                        torch.equal(back.contiguous().view(torch.int32), bits)
+                    )
+                    if tiled:
+                        with self.assertRaises(ValueError):
+                            _fit_pp_proxy_rows(
+                                proxy, ids[:-1], None, activation_width=width
+                            )
+                        with self.assertRaises(ValueError):
+                            _fit_pp_proxy_rows(
+                                proxy, ids, None, activation_width=width * 2
+                            )
+
+    def test_tiled_activation_keeps_asymmetric_aux_widths(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+        from sglang_tpu.envs import envs
+        from sglang_tpu.models.muse_spark import (
+            AUX_HIDDEN_STATES_PROXY_KEY,
+            MuseSparkForConditionalGeneration,
+            MuseSparkTextModel,
+            _read_pp_stream,
+            _write_pp_stream,
+        )
+
+        rows, width = 128, 256
+        model = MuseSparkForConditionalGeneration.__new__(
+            MuseSparkForConditionalGeneration
+        )
+        torch.nn.Module.__init__(model)
+        text = MuseSparkTextModel.__new__(MuseSparkTextModel)
+        torch.nn.Module.__init__(text)
+        text.config = SimpleNamespace(hidden_size=width)
+        text.start_layer, text.end_layer = 4, 8
+        model.text_config = text.config
+        model.model = text
+        model.pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=False)
+        model.pp_merged_stream = True
+        model.capture_aux_hidden_states = False
+        model._pp_stage = MagicMock()
+        model._pp_stage.handles.return_value = True
+        stream = torch.randn(rows, width)
+        out = stream + 1
+        incoming = torch.randn(rows, width, dtype=torch.bfloat16)
+        local = torch.randn(rows, width, dtype=torch.bfloat16)
+        model._pp_stage.forward.return_value = (out, local)
+        with (
+            envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True),
+            envs.SGLANG_TPU_PP_WIRE_TILES.override("*:col"),
+        ):
+            text._set_layers_to_capture([2, 6, 10])
+            proxy = PPProxyTensors(
+                {
+                    **_write_pp_stream(stream, True),
+                    AUX_HIDDEN_STATES_PROXY_KEY: incoming,
+                }
+            )
+            result = model._forward_pp_stage(
+                input_ids=torch.arange(rows),
+                positions=torch.arange(rows),
+                forward_batch=SimpleNamespace(),
+                input_embeds=None,
+                pp_proxy_tensors=proxy,
+            )
+            self.assertTrue(
+                torch.equal(model._pp_stage.forward.call_args.kwargs["stream"], stream)
+            )
+            self.assertTrue(
+                torch.equal(_read_pp_stream(result, True, width=width), out)
+            )
+            self.assertEqual(result.tensors["hidden_states"].shape, (rows * 2, 128))
+            self.assertTrue(
+                torch.equal(
+                    result.tensors[AUX_HIDDEN_STATES_PROXY_KEY],
+                    torch.cat((incoming, local), dim=-1),
+                )
+            )
+
+    def test_plain_residual_and_malformed_wire(self):
+        from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+        from sglang_tpu.envs import envs
+        from sglang_tpu.models.muse_spark import _read_pp_stream, _write_pp_stream
+
+        x = torch.randn(128, 256)
+        with (
+            envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True),
+            envs.SGLANG_TPU_PP_WIRE_TILES.override("*:row"),
+        ):
+            p = PPProxyTensors(_write_pp_stream(x, False))
+            p.tensors["residual"].fill_(2)
+            self.assertTrue(torch.equal(_read_pp_stream(p, False, width=256), x + 2))
+            with self.assertRaisesRegex(ValueError, "Unexpected Muse"):
+                _read_pp_stream(
+                    PPProxyTensors({"hidden_states": x[:, :127]}), True, width=256
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

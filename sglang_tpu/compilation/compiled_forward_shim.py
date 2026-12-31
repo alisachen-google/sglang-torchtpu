@@ -29,6 +29,8 @@ from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.log_utils import print_warning_once
 from sglang.srt.utils.triton_utils import next_power_of_2
+from sglang_tpu import pp_wire
+from sglang_tpu.pp_wave import pp_transfer_hidden_size
 from sglang_tpu._logging import get_logger
 from sglang_tpu.compilation.bucketer import (
     Bucketer,
@@ -247,7 +249,13 @@ def _localize_cp_inputs(
     return input_ids, positions, args
 
 
-def _fit_pp_proxy_rows(proxy: Any, input_ids: Any, forward_batch: Any) -> Any:
+def _fit_pp_proxy_rows(
+    proxy: Any,
+    input_ids: Any,
+    forward_batch: Any,
+    *,
+    activation_width: int | None = None,
+) -> Any:
     """Bring a pipeline proxy to the padded batch's token axis.
 
     The ICI wave delivers the previous stage's activations at its fixed buffer
@@ -262,9 +270,22 @@ def _fit_pp_proxy_rows(proxy: Any, input_ids: Any, forward_batch: Any) -> Any:
         return proxy
     expected = int(reference.shape[0])
     exact = envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get()
+    residual = proxy.tensors.get("residual")
+    if isinstance(residual, torch.Tensor) and int(residual.shape[0]) == expected:
+        activation_width = int(residual.shape[1])
     tensors = {}
     trimmed = False
     for name, tensor in proxy.tensors.items():
+        if (
+            exact
+            and name == "hidden_states"
+            and activation_width is not None
+            and isinstance(tensor, torch.Tensor)
+            and pp_wire.is_wire_tiles(tensor, rows=expected, width=activation_width)
+        ):
+            # The tile-ordered activation; the model decodes it in-graph.
+            tensors[name] = tensor
+            continue
         if isinstance(tensor, torch.Tensor):
             rows = int(tensor.shape[0])
             if exact and rows != expected:
@@ -287,7 +308,11 @@ def _fit_pp_proxy_rows(proxy: Any, input_ids: Any, forward_batch: Any) -> Any:
 
 
 def _fit_pp_proxy_in_args(
-    args: tuple[Any, ...], input_ids: Any, forward_batch: Any
+    args: tuple[Any, ...],
+    input_ids: Any,
+    forward_batch: Any,
+    *,
+    activation_width: int | None = None,
 ) -> tuple[Any, ...]:
     """Trim a pipeline proxy that arrived as a positional argument.
 
@@ -299,7 +324,9 @@ def _fit_pp_proxy_in_args(
     """
     for index, value in enumerate(args):
         if isinstance(value, PPProxyTensors):
-            fitted = _fit_pp_proxy_rows(value, input_ids, forward_batch)
+            fitted = _fit_pp_proxy_rows(
+                value, input_ids, forward_batch, activation_width=activation_width
+            )
             if fitted is not value:
                 return args[:index] + (fitted,) + args[index + 1 :]
             break
@@ -1136,6 +1163,13 @@ class CompiledForwardShim:
         self._recompilation_checker = checker
         self._model_label = model_label
 
+    def _pp_wire_width(self) -> int | None:
+        # A merged stream has no residual from which to read the model width.
+        runner = self.policy.model_runner
+        if pp_wire.model_hands_on_wire_tiles(getattr(runner, "model", None)):
+            return pp_transfer_hidden_size(runner.model_config)
+        return None
+
     def _is_first_pp_stage(self) -> bool:
         pp_group = self.policy.model_runner.pp_group
         return pp_group is not None and bool(pp_group.is_first_rank)
@@ -1376,13 +1410,17 @@ class CompiledForwardShim:
                 else:
                     kwargs["pp_proxy_tensors"] = _fit_pp_proxy_rows(
                         proxy=pp_proxy_tensors,
+                        activation_width=self._pp_wire_width(),
                         input_ids=input_ids,
                         forward_batch=forward_batch,
                     )
             elif any(isinstance(value, PPProxyTensors) for value in args):
                 if not self._is_first_pp_stage():
                     args = _fit_pp_proxy_in_args(
-                        args=args, input_ids=input_ids, forward_batch=forward_batch
+                        args=args,
+                        input_ids=input_ids,
+                        forward_batch=forward_batch,
+                        activation_width=self._pp_wire_width(),
                     )
             skip_guards = self._skip_guard_stance
             if skip_guards is not None and _skips_guard_eval(
