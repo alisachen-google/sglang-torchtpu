@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 from collections import deque
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
@@ -57,6 +58,56 @@ def padded_h2d(rows_cpu: torch.Tensor, rows: int, device: str) -> torch.Tensor:
     if not padded.is_pinned():
         _H2D_KEEPALIVE.append(padded)
     return padded.to(device, non_blocking=True)
+
+
+class BlockVerifyPlanCache:
+    """Reuse the current block worker's device plan across contiguous KV writes.
+
+    For a map of consecutive slots, slot(base + i) - base is independent
+    of the committed length until the mapping changes. Encode all maps of
+    that plan as offsets with a negative base. The block selector rebases
+    them at the *device* length. Never extrapolate past a page boundary:
+    every candidate of every live map is checked against the current host
+    window before reusing a plan. A discontinuity keeps the original plan.
+    """
+
+    def __init__(self) -> None:
+        self._logged_reuse = False
+        self._key = None
+        self._offsets: torch.Tensor | None = None
+        self._device_plan: torch.Tensor | None = None
+
+    def upload(
+        self, plan: torch.Tensor, maps: int, padded_bs: int, device: str
+    ) -> torch.Tensor:
+        assert plan.device.type == "cpu"
+        width = plan.shape[1] - 1
+        if maps < 1 or not width or width % maps or plan.dtype != torch.int64:
+            return padded_h2d(plan, padded_bs, device)
+        key = (device, padded_bs, maps)
+        offsets = plan[:, :-1] - plan[:, -1:]
+        if (
+            self._key == key
+            and self._offsets is not None
+            and torch.equal(offsets, self._offsets)
+        ):
+            assert self._device_plan is not None
+            if not self._logged_reuse:
+                logging.getLogger(__name__).info(
+                    "Reusing a block verify plan on device (maps=%d, bucket=%d)",
+                    maps,
+                    padded_bs,
+                )
+                self._logged_reuse = True
+            return self._device_plan
+
+        rows = offsets.view(len(plan), maps, width // maps)
+        if not torch.equal(rows[:, :, 1:], rows[:, :, :-1] + 1):
+            return padded_h2d(plan, padded_bs, device)
+        encoded = torch.cat((offsets, torch.full_like(plan[:, -1:], -1)), dim=1)
+        uploaded = padded_h2d(encoded, padded_bs, device)
+        self._key, self._offsets, self._device_plan = key, offsets, uploaded
+        return uploaded
 
 
 @contextlib.contextmanager

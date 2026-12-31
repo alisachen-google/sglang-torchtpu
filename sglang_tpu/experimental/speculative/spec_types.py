@@ -16,7 +16,11 @@ import torch
 
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang_tpu.experimental.speculative.draft_info import HostPaddedDraftInput
-from sglang_tpu.experimental.speculative.spec_utils import pad_rows, padded_h2d
+from sglang_tpu.experimental.speculative.spec_utils import (
+    BlockVerifyPlanCache,
+    pad_rows,
+    padded_h2d,
+)
 
 
 class SpecState(NamedTuple):
@@ -214,10 +218,10 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
     """Addressing for one verify step; the scheduler's plan already padded it to the bucket.
 
     Attributes:
-      verify_plan: [pbs, 2 * capacity + 1] device int64, one upload: the KV slots
-        of [base, base + 2 * capacity), then the committed base; active verify rows
-        are picked without a D2H sync. None when the algorithm does not need
-        token-slot addressing.
+      verify_plan: [pbs, maps * 2 * capacity + 1] device int64. Each map
+        holds the slots of [base, base + 2 * capacity), followed by one
+        shared committed base. A contiguous block plan can instead hold
+        offsets from that base with a final -1. None without token slots.
       verify_cache_candidates_cpu: [bs, 2 * capacity] host copy of the live rows,
         which a hybrid-SWA draft maps to its SWA slots; None with no token slots.
       req_pool_indices: [pbs] device pool rows. 0 (reserved) marks padded rows
@@ -247,6 +251,7 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
         *,
         swa_slot_map: torch.Tensor | None = None,
         extra_candidates: torch.Tensor | None = None,
+        block_plan_cache: BlockVerifyPlanCache | None = None,
     ) -> TpuSpecVerifyInput:
         """Convert the algorithm's batch.spec_info; raise for types without a TPU window."""
         draft_input = batch.spec_info
@@ -300,8 +305,13 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
                 plan_parts.append(swa_slot_map[candidates].to(candidates.dtype))
                 verify_plan_maps = 2
             plan_parts.append(committed_lens[:, None])
-            verify_plan = padded_h2d(
-                torch.cat(plan_parts, dim=1), padded_bs, batch.device
+            packed = torch.cat(plan_parts, dim=1)
+            verify_plan = (
+                padded_h2d(packed, padded_bs, batch.device)
+                if block_plan_cache is None
+                else block_plan_cache.upload(
+                    packed, verify_plan_maps, padded_bs, batch.device
+                )
             )
         return cls(
             verify_plan=verify_plan,

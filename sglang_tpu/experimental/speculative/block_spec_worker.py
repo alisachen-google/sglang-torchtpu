@@ -91,6 +91,7 @@ from sglang_tpu.experimental.speculative.spec_types import (
     VerifyRows,
 )
 from sglang_tpu.experimental.speculative.spec_utils import (
+    BlockVerifyPlanCache,
     pad_rows,
     padded_h2d,
     prompt_positions,
@@ -264,6 +265,10 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         self._step_swa_rows = None
         self._step_next_rng_step = None
         self._draft_megakernel = draft_worker.draft_megakernel
+        # Only block steps consume the relative encoding. Ring workers
+        # select rows through the generic chain selector.
+        if self._draft_megakernel and draft_worker.kv_ring is None:
+            self._block_plan_cache = BlockVerifyPlanCache()
         self._fused_kv_writer = draft_worker.fused_kv_writer
         # Largest batch bucket the step kernels are built for; 0 without them.
         self._step_kernel_max_bs = draft_worker.step_kernel_max_requests
