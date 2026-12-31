@@ -1779,6 +1779,9 @@ class UnifiedRadixCache(BasePrefixCache):
         insert_params = InsertParams(
             prev_prefix_len=req.kv.cache_protected_len,
             inserted_len=req.kv.cache_inserted_len,
+            # For a host request table, the insert receipt can establish that
+            # the request already has every canonical FULL slot.
+            track_adopted_ranges=kv_indices_orig.device.type == "cpu",
             # A bigram key's last prompt entry already pairs with the first output.
             output_start=len(req.origin_input_ids) - int(self.tree_core.is_eagle),
             priority=req.priority or 0,
@@ -1896,18 +1899,40 @@ class UnifiedRadixCache(BasePrefixCache):
         # With PD decode radix caching, SWA matching can stop short of the inserted path.
         # Repoint from that path to protect all tree-owned KV.
         new_last_node = result.last_device_node
-        new_indices = self.path_device_indices(new_last_node)
-        new_prefix_len = result.prefix_len
-        assert req.kv.cache_protected_len <= len(new_indices) + self.page_size - 1, (
-            f"{req.kv.cache_protected_len=}, {len(new_indices)=}, {page_aligned_len=}"
+        protected = req.kv.cache_protected_len
+        assert protected <= page_aligned_len + self.page_size - 1, (
+            f"{protected=}, {page_aligned_len=}"
         )
-        assert (
-            new_prefix_len <= len(new_indices) and len(new_indices) == page_aligned_len
-        ), f"{new_prefix_len=}, {len(new_indices)=}, {page_aligned_len=}"
-        self.req_to_token_pool.write(
-            (req.kv.req_pool_idx, slice(req.kv.cache_protected_len, len(new_indices))),
-            new_indices[req.kv.cache_protected_len :],
-        )
+        assert result.prefix_len <= page_aligned_len
+        # A live duplicate may have different canonical slots. Skip the
+        # rebind only when the entire unprotected part was adopted from
+        # this row. Window adoption alone says nothing about FULL slots.
+        adopted = result.adopted_ranges
+        if (
+            insert_params.track_adopted_ranges
+            and adopted is not None
+            and (
+                protected >= page_aligned_len
+                or any(
+                    lo <= protected and hi == page_aligned_len
+                    for lo, hi in adopted.get(BASE_COMPONENT_TYPE, ())
+                )
+            )
+        ):
+            # Keep the path residency and length checks without concatenating
+            # the complete device-index tensors on every checkpoint.
+            (path,) = self.tree_core.collect_path_info([new_last_node])
+            assert all(node.full_value_len is not None for node in path)
+            assert sum(node.full_value_len for node in path) == page_aligned_len
+        else:
+            new_indices = self.path_device_indices(new_last_node)
+            assert len(new_indices) == page_aligned_len, (
+                f"{len(new_indices)=}, {page_aligned_len=}"
+            )
+            self.req_to_token_pool.write(
+                (req.kv.req_pool_idx, slice(protected, page_aligned_len)),
+                new_indices[protected:],
+            )
 
         self.unlock(req.lock)
         # Opt-in: leave the matched-prefix mamba evictable during decode (it is
@@ -1927,7 +1952,7 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
         # Update req fields
-        req.kv.protect_prefix(len(new_indices))
+        req.kv.protect_prefix(page_aligned_len)
         req.last_node = new_last_node
 
         # cleanup
