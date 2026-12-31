@@ -544,6 +544,52 @@ class TestAnOfferThatAddsPagesIsStillRecalled(_PairCase):
             self.assertFalse(stage.extension.recall._reusable_pages)
         self._left_bootstrap(pair)
 
+    def test_the_vote_protects_the_completed_host_path(self):
+        pair = self._held_host_prefix()
+        last = pair.stages[-1]
+        ops = last.extension.recall
+        start = ops.start
+
+        def evict_then_start(room, pages, **kwargs):
+            self.assertEqual(kwargs["first_page"], 8)
+            self.assertEqual(last.cache.evict_host(8, FULL), 0)
+            self.assertEqual(last.host.used, 8)
+            return start(room, pages, **kwargs)
+
+        push_cls = type(pair.stages[0].extension.push)
+        with patch.object(push_cls, "pick", return_value=[]), patch.object(
+            ops, "start", side_effect=evict_then_start
+        ):
+            pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+            for stage in pair.stages:
+                (read,) = stage.host.transfer.reads.values()
+                self.assertEqual(read["remote_block_ids"], list(range(8, 16)))
+            pair.stage_transfers("received")
+            pair.decode_transfers("sent")
+            pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for stage in pair.stages:
+            self.assertEqual(stage.extension.recall.stats["suffix_saved_pages"], 8)
+            self.assertEqual(host_hit(stage.cache, SESSION), len(SESSION))
+        self._left_bootstrap(pair)
+
+    def test_vote_pins_are_released_without_starting_a_pull(self):
+        for action in ("resolve", "depart", "reset"):
+            with self.subTest(action=action):
+                pair = self._held_host_prefix()
+                stage = pair.stages[0]
+                ops = stage.extension.recall
+                self.assertTrue(ops.lacks(7, len(SESSION), protect_prefix=True))
+                self.assertEqual(stage.cache.evict_host(8, FULL), 0)
+                if action == "resolve":
+                    ops.resolve(7)
+                elif action == "depart":
+                    ops.drop_departed([])
+                else:
+                    ops.release_all()
+                ops.release_vote(7)
+                self.assertFalse(ops._vote_pins)
+                self.assertEqual(stage.cache.evict_host(8, FULL), 8)
+
     def test_revalidate_after_vote_before_landing(self):
         pair = self._held_host_prefix()
         last = pair.stages[-1]
@@ -552,6 +598,9 @@ class TestAnOfferThatAddsPagesIsStillRecalled(_PairCase):
 
         def evict_then_start(room, pages, **kwargs):
             self.assertEqual(kwargs["first_page"], 8)
+            # A wait releases temporary pins. A delayed verdict must
+            # still reject the stale host path in that case.
+            ops.release_vote(room)
             last.cache.evict_host(8, FULL)
             self.assertEqual(last.host.used, 0)
             return start(room, pages, **kwargs)

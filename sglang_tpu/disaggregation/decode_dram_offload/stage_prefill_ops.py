@@ -1326,6 +1326,8 @@ class StageRecallOps:
         self._window_time = PullTime()
         self._repairable: set[int] = set()
         self._reusable_pages: Dict[int, int] = {}
+        # Completed host paths held only through the first coverage vote.
+        self._vote_pins: Dict[int, List[Any]] = {}
         # With a trace: room -> (started, slow) of its last traced vote.
         self._traced_votes: dict[int, tuple[bool, bool]] = {}
         self._tracer = ctx.tracer
@@ -1351,6 +1353,8 @@ class StageRecallOps:
                 "suffix_pulls",
                 "suffix_saved_pages",
                 "suffix_stale",
+                "vote_pinned_pages",
+                "vote_unprotected_pages",
                 "no_memory",
                 "refused",
                 "ready_timeout",
@@ -1472,7 +1476,13 @@ class StageRecallOps:
     def can_repair_window(self, room: int) -> bool:
         return room in self._repairable
 
-    def lacks(self, room: int, pages: int) -> bool:
+    def release_vote(self, room: int) -> None:
+        locks = self._vote_pins.pop(room, None)
+        if locks:
+            unlock_host_path(self._ctx.cache, locks)
+
+    def lacks(self, room: int, pages: int, *, protect_prefix: bool) -> bool:
+        self.release_vote(room)
         req = self._req(room)
         if req is None:
             return False
@@ -1493,11 +1503,17 @@ class StageRecallOps:
         if 0 < match.full_kv_hit_length < tokens:
             # Device-only and pending write-back pages cannot anchor a host
             # append. Reuse the tensor-parallel puller's completed-path check.
-            _, have, _ = host_backed_prefix(
+            node, have, _ = host_backed_prefix(
                 self._ctx.cache, key, tokens, self._ctx.page_size
             )
             if 0 < have < tokens:
-                self._reusable_pages[room] = have // self._ctx.page_size
+                held = have // self._ctx.page_size
+                self._reusable_pages[room] = held
+                if protect_prefix:
+                    self._vote_pins[room] = lock_host_path(self._ctx.cache, node)
+                    self.stats["vote_pinned_pages"] += held
+                else:
+                    self.stats["vote_unprotected_pages"] += held
         if self._tracer is not None:
             self._tracer.emit(
                 "recall_eval",
@@ -1514,6 +1530,7 @@ class StageRecallOps:
                     full=match.full_kv_hit_length,
                     window_only=self.can_repair_window(room),
                     reusable_pages=self.reusable_pages(room),
+                    protected=room in self._vote_pins,
                 )
         self._limit_s[room] = (
             self._recompute_s(own, tokens - own) if own < tokens else None
@@ -1605,6 +1622,9 @@ class StageRecallOps:
         first_page: int = 0,
     ) -> bool:
         ctx = self._ctx
+        # No allocator or scheduling pass intervenes before the local
+        # revalidation. A successful suffix takes its own transfer locks.
+        self.release_vote(room)
         req = self._req(room)
         offered = self._offered.pop(room, None)
         if req is None or offered is None or len(offered[0]) != pages:
@@ -1921,6 +1941,7 @@ class StageRecallOps:
             self._free(pull)
 
     def resolve(self, room: int) -> None:
+        self.release_vote(room)
         self._repairable.discard(room)
         self._reusable_pages.pop(room, None)
         self._offered.pop(room, None)
@@ -1939,6 +1960,8 @@ class StageRecallOps:
 
     def drop_departed(self, queued_reqs: List[Any]) -> None:
         queued = {req.bootstrap_room for req in queued_reqs}
+        for room in self._vote_pins.keys() - queued:
+            self.release_vote(room)
         for rooms in (self._offered, self._limit_s, self._traced_votes):
             for room in [room for room in rooms if room not in queued]:
                 del rooms[room]
@@ -1958,6 +1981,8 @@ class StageRecallOps:
         self._offered.clear()
         self._repairable.clear()
         self._reusable_pages.clear()
+        for room in list(self._vote_pins):
+            self.release_vote(room)
         for room in self._covered_pages:
             self._ctx.channel.forget_covered_prefix(room)
         self._covered_pages.clear()

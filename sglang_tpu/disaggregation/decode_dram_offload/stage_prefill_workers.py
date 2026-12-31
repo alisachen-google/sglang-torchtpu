@@ -223,8 +223,10 @@ class StageRecallCore:
         the room may leave bootstrap.
     offer(room) -> int: pages the decode offered this stage for the room, 0
         if none arrived (yet).
-    lacks(room, pages) -> bool: whether this stage's tree does not hold the
-        offered prefix; from the tree alone.
+    lacks(room, pages, *, protect_prefix) -> bool: whether the local tree
+        lacks the offer. Optionally protect a reusable path during the vote.
+    release_vote(room): release temporary protection on the first wait.
+        A start or resolution also releases it.
     can_repair_window(room) -> bool: this stage has FULL to the exact end
         and its peers can register the trailing window alone.
     reusable_pages(room) -> int: the completed, contiguous FULL host prefix.
@@ -292,7 +294,9 @@ class StageRecallCore:
         for room, recall in self._recalls.items():
             if not recall.late:
                 votes.all_of.add(f"recall@{room}")
-                if self._ops.too_slow(room, recall.pages, recall.phase == "pull"):
+                if not recall.failed_here and self._ops.too_slow(
+                    room, recall.pages, recall.phase == "pull"
+                ):
                     votes.any_of.add(f"recall~{room}")
             if recall.phase == "eval":
                 votes.all_of.add(f"recall={room}")
@@ -355,6 +359,10 @@ class StageRecallCore:
                 if self._tracer is not None:
                     self._tracer.emit("recall_late", room=room, pages=recall.pages)
                 self._ops.resolve(room)
+        # Charge the whole offer, including the missing suffix, against
+        # the existing landing budget. Count pending votes and pulls once
+        # each, in the same order on all stages. Do not delay new offers.
+        pending = sum(r.pages for r in self._recalls.values())
         for name in sorted(verdict.all_of):
             if not name.startswith("recall?") or not self._done.first_time(name):
                 continue
@@ -362,9 +370,11 @@ class StageRecallCore:
             if room in self._recalls:
                 continue
             self.stats["offers"] += 1
-            self._recalls[room] = _Recall(
-                pages=pages, phase="eval", lacks_here=bool(self._ops.lacks(room, pages))
+            pending += pages
+            lacks = self._ops.lacks(
+                room, pages, protect_prefix=pending <= self._max_inflight_pages
             )
+            self._recalls[room] = _Recall(pages=pages, phase="eval", lacks_here=lacks)
 
     def _decide_pull(
         self, room: int, recall: _Recall, lacking: bool, slow: bool
@@ -395,6 +405,8 @@ class StageRecallCore:
                 budget_pages=self._max_inflight_pages,
             )
         if decision == "wait":
+            if not recall.waited:
+                self._ops.release_vote(room)
             self.stats["waited"] += not recall.waited
             recall.waited = True
             return

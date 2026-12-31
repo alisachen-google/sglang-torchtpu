@@ -121,7 +121,11 @@ class _Ops:
     def offer(self, room):
         return self.offers.get(room, 0)
 
-    def lacks(self, room, pages):
+    def release_vote(self, room):
+        self._did("release_vote", room)
+
+    def lacks(self, room, pages, *, protect_prefix):
+        self._did("protect", room, protect_prefix)
         self._did("lacks", room, pages)
         return room in self.lacking
 
@@ -137,6 +141,8 @@ class _Ops:
         return self.start_ok
 
     def too_slow(self, room, pages, started):
+        if started and not self.start_ok:
+            raise AssertionError("A failed start has no transfer clock")
         return self.slow
 
     def skipped(self, *, window_only=False):
@@ -534,6 +540,10 @@ class TestRecall(unittest.TestCase):
         self.assertEqual([e[2] for e in started], [1000])
         self.assertEqual(ring.same_on_every_stage(self, "resolve"), [])
         self.assertEqual([s.recall.stats["waited"] for s in ring.stages], [1] * 4)
+        protected = ring.same_on_every_stage(self, "protect")
+        self.assertEqual([e[2:] for e in protected], [(1000, True), (1001, False)])
+        released = ring.same_on_every_stage(self, "release_vote")
+        self.assertEqual([e[2] for e in released], [1001])
         # The first pull lands: the second one starts.
         for ops in ring.ops:
             ops.read_outcomes[1000] = True
