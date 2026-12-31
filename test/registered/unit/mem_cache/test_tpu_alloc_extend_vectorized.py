@@ -150,5 +150,64 @@ def test_multi_token_extension_page_32() -> None:
     )
 
 
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("stride", [1, 2])
+@pytest.mark.parametrize(
+    "prefix,added,page_size",
+    [
+        (0, 0, 4),
+        (7, 1, 16),  # Just the original partial page.
+        (7, 9, 16),  # To the exact end of that page.
+        (7, 12, 16),  # No whole new page.
+        (64, 128, 32),  # Only complete pages.
+        (14, 139, 17),  # Head, nonconsecutive complete pages and tail.
+        (0, 9, 1),
+        (4096, 262145, 256),
+    ],
+)
+def test_single_request_writes_only_requested_slots(
+    dtype, stride, prefix, added, page_size
+):
+    p = torch.tensor([prefix], dtype=torch.int64)
+    seq = p + added
+    last = _last_loc_for(p, page_size, random.Random(123))
+    count = (prefix + added + page_size - 1) // page_size - (
+        prefix + page_size - 1
+    ) // page_size
+    pages = 20_000 + 3 * torch.arange(count, dtype=torch.int32).flip(0)
+    sentinel = -99
+    buf = torch.full((stride * (added + 4),), sentinel, dtype=dtype)
+    expected = buf.clone()
+    expected[1 : 1 + added * stride : stride] = _reference(
+        p, seq, last, pages, page_size
+    )
+    alloc_extend_vectorized_cpu(p, seq, last, pages, buf[1::stride], page_size)
+    assert torch.equal(buf, expected)
+
+
+def test_single_request_keeps_int64_locations_and_reuses_only_offsets():
+    page_size = 128
+    first = 2**31
+    prefix = torch.tensor([1])
+    seq = prefix + 2 * page_size
+    last = torch.tensor([first])
+    pages = torch.tensor([first // page_size + 5, first // page_size + 3])
+    out = torch.empty(2 * page_size, dtype=torch.int64)
+    alloc_extend_vectorized_cpu(prefix, seq, last, pages, out, page_size)
+    want = torch.cat(
+        (
+            torch.arange(first + 1, first + page_size),
+            pages[0] * page_size + torch.arange(page_size),
+            pages[1:] * page_size,
+        )
+    )
+    assert torch.equal(out, want)
+    out.zero_()
+    other = torch.empty_like(out)
+    alloc_extend_vectorized_cpu(prefix, seq, last, pages, other, page_size)
+    assert torch.equal(other, want)
+    assert int(out.count_nonzero()) == 0
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-x"]))

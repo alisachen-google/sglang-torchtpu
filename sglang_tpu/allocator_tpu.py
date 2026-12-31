@@ -30,6 +30,8 @@ The fix only affects the TPU subclass; the parent
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import torch
 
 from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator
@@ -47,6 +49,48 @@ _ALLOC_DECODE_FAST_PATH = tpu_envs.SGLANG_TPU_ALLOC_DECODE_FAST_PATH.get()
 # low-end runs.
 _MIN_CONTIGUOUS_PAGES = 4
 _STAGED_MERGE_THRESHOLD = 64
+
+
+@lru_cache(maxsize=16)
+def _slot_offsets(page_size: int, dtype: torch.dtype) -> torch.Tensor:
+    """One read-only host row shared by all page expansions of this shape."""
+    return torch.arange(page_size, dtype=dtype, device="cpu")
+
+
+def _write_single_extend(
+    prefix: int,
+    length: int,
+    last_loc: torch.Tensor,
+    pages: torch.Tensor,
+    out: torch.Tensor,
+    page_size: int,
+) -> None:
+    """Write a partial head, full pages, then a partial tail into the caller's row."""
+    if length == 0:
+        return
+    offsets = _slot_offsets(page_size, out.dtype)
+    head = min((-prefix) % page_size, length)
+    if head:
+        torch.add(offsets[:head], last_loc + 1, out=out.narrow(0, 0, head))
+
+    count, tail = divmod(length - head, page_size)
+    end = head + count * page_size
+    if count:
+        # Broadcast one physical ID per page against the same offset row.
+        # Fuse the page stride into the add to avoid a separate base tensor.
+        torch.add(
+            offsets,
+            pages[:count].view(count, 1),
+            alpha=page_size,
+            out=out[head:end].view(count, page_size),
+        )
+    if tail:
+        torch.add(
+            offsets[:tail],
+            pages[count],
+            alpha=page_size,
+            out=out.narrow(0, end, tail),
+        )
 
 
 def alloc_extend_vectorized_cpu(
@@ -72,6 +116,26 @@ def alloc_extend_vectorized_cpu(
     Request 0 gets [23, 40, 41, 42, 43, 108], request 1 gets [140, 141],
     and request 2 gets [49, 50, 51]. Free page 42 is unused.
     """
+    # A decode receive extends just one request. Keep the batched path for
+    # multiple rows and atypical output layouts. The per-page writes never
+    # build a temporary as long as the received prefix.
+    if (
+        prefix_lens.numel() == 1
+        and out_indices.ndim == 1
+        and out_indices.is_contiguous()
+        and out_indices.dtype in (torch.int32, torch.int64)
+    ):
+        prefix = int(prefix_lens.item())
+        _write_single_extend(
+            prefix,
+            int(seq_lens.item()) - prefix,
+            last_loc,
+            free_pages,
+            out_indices,
+            page_size,
+        )
+        return
+
     prefix_lens = prefix_lens.to(torch.int64)
     seq_lens = seq_lens.to(torch.int64)
     last_loc = last_loc.to(torch.int64)
