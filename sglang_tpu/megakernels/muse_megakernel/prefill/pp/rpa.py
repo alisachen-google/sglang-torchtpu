@@ -10,8 +10,36 @@ import functools
 import jax
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.attention.pallas.batched_rpa import kernel, schedule
+from sglang_tpu.attention.pallas.batched_rpa import (
+    configs,
+    kernel,
+    schedule,
+    transposed,
+)
 from sglang_tpu.megakernels.muse_megakernel.prefill.sptp import rpa as sprpa
+
+
+def _global_query_groups(cfgs: configs.RpaConfigs) -> configs.ServingConfigs:
+    """Use one unrolled iteration per group on large global query tiles."""
+    serve = cfgs.serve
+    group = transposed.UNMASKED_GROUP_UNROLL * cfgs.bq_c_sz
+    if (
+        cfgs.model.sliding_window is not None
+        or not serve.skip_pad_q
+        or not cfgs.use_transposed
+        or serve.skip_pad_q_max_live_fraction is not None
+        or serve.skip_pad_q_group < group
+        or serve.skip_pad_q_group % group
+        or cfgs.bq_sz % group
+        or cfgs.bq_sz // group < 8
+    ):
+        return serve
+    # The unmasked loop already handles four compute blocks per trip.
+    # Round to one trip and leave at least a quarter of the full tile
+    # unused to cover loop overhead. Keep the dense path for longer tails.
+    return dataclasses.replace(
+        serve, skip_pad_q_group=group, skip_pad_q_max_live_fraction=0.75
+    )
 
 
 @functools.partial(
@@ -82,7 +110,7 @@ def rpa_group(
     cfgs = dataclasses.replace(
         cfgs,
         serve=dataclasses.replace(
-            cfgs.serve,
+            _global_query_groups(cfgs),
             kv_cache_row0=head0,
             skip_zero_roll_stitch=skip_zero_roll_stitch,
             out_head_norm_eps=out_head_norm_eps,

@@ -113,6 +113,7 @@ def refresh_qt(
 SKIP_PAD_Q_MIN_GROUPS = 4
 # Most live groups, as a fraction of the block's, for a partial block to take it.
 SKIP_PAD_Q_MAX_LIVE_FRACTION = 0.5
+UNMASKED_GROUP_UNROLL = 4
 
 
 def skip_group_tokens(cfgs: configs.RpaConfigs) -> int:
@@ -135,7 +136,10 @@ def skip_pad_q_max_rows(cfgs: configs.RpaConfigs) -> int:
     """The most real queries a partial q block may hold to take the grouped tile."""
     group_tokens = skip_group_tokens(cfgs)
     groups = cfgs.bq_sz // group_tokens
-    return int(groups * SKIP_PAD_Q_MAX_LIVE_FRACTION) * group_tokens
+    fraction = cfgs.serve.skip_pad_q_max_live_fraction
+    if fraction is None:
+        fraction = SKIP_PAD_Q_MAX_LIVE_FRACTION
+    return int(groups * fraction) * group_tokens
 
 
 def _kq(k: jax.Array, kv_head: int, cfgs: configs.RpaConfigs) -> jax.Array:
@@ -255,7 +259,7 @@ def tile(
             live_groups = jnp.clip(
                 (q_rows + group_tokens - 1) // group_tokens, 1, n_groups
             )
-            sub = math.gcd(per_group, 2 if apply_mask else 4)
+            sub = math.gcd(per_group, 2 if apply_mask else UNMASKED_GROUP_UNROLL)
             sub_tokens = sub * cfgs.bq_c_sz
             sub_lanes = sub * lanes
 
