@@ -207,6 +207,25 @@ class TestMusePPStageWeights(CustomTestCase):
             relayed[:, 3 * H : 4 * H], torch.zeros((T, H), dtype=torch.bfloat16)
         )
 
+        # The same megakernel, receiving only layer 3 and forwarding 3/9/13.
+        from sglang_tpu.envs import envs as tpu_envs
+
+        with tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True):
+            text._set_layers_to_capture([3, 9, 13, 30])
+            proxy.tensors[AUX_HIDDEN_STATES_PROXY_KEY] = incoming_aux[:, :H]
+            compact = model._forward_pp_stage(
+                input_ids=torch.zeros((T,), dtype=torch.int64),
+                positions=torch.arange(T, dtype=torch.int64),
+                forward_batch=SimpleNamespace(),
+                input_embeds=None,
+                pp_proxy_tensors=proxy,
+            )
+        self.assertTrue(
+            torch.equal(
+                compact.tensors[AUX_HIDDEN_STATES_PROXY_KEY], relayed[:, : 3 * H]
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -416,6 +416,46 @@ class TestMuseSparkPipelineParallel(CustomTestCase):
         )
         self.assertFalse(torch.equal(bf16_hidden, ref_hidden))
 
+    def test_compact_capture_relay_is_bit_exact_with_missing_and_repeated_slots(self):
+        torch.manual_seed(27)
+        ids = torch.tensor([3, 8, 6, 12])
+        positions = torch.arange(ids.numel())
+        pp1 = _build_stub_text_stage(8, 0, 8, is_first=True, is_last=True)
+        for layers in ([7, 3, 1, 3, 6], [7], [0, 2], [1, 1, 7, 0]):
+            with self.subTest(layers=layers):
+                with tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(False):
+                    pp1._set_layers_to_capture(layers)
+                    expected, captures = pp1(ids, positions, None)
+                proxy = None
+                for rank in range(8):
+                    stage = _build_stub_text_stage(
+                        8,
+                        rank,
+                        rank + 1,
+                        is_first=rank == 0,
+                        is_last=rank == 7,
+                        ref_layers=list(pp1.layers),
+                        ref_embed=pp1.embed_tokens,
+                        ref_norm=pp1.norm,
+                    )
+                    with tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True):
+                        stage._set_layers_to_capture(layers)
+                        result = stage(ids, positions, None, pp_proxy_tensors=proxy)
+                    if rank == 7:
+                        actual, relayed = result
+                        self.assertTrue(torch.equal(expected, actual))
+                        self.assertTrue(torch.equal(captures, relayed))
+                        continue
+                    proxy = result
+                    slots = [i for i, layer in enumerate(layers) if layer <= rank]
+                    if not slots:
+                        self.assertNotIn("aux_hidden_states", proxy.tensors)
+                        continue
+                    want = torch.cat([captures.split(16, -1)[i] for i in slots], -1)
+                    self.assertTrue(
+                        torch.equal(want, proxy.tensors["aux_hidden_states"])
+                    )
+
     def test_dflash_marks_every_stage_and_unpacks_on_last_stage_only(self):
         from types import SimpleNamespace
 
@@ -592,6 +632,7 @@ class TestMuseSparkPipelineParallel(CustomTestCase):
             )
             self.capture_aux_hidden_states = False
             self._megakernel = None
+            self._pp_stage = None
 
         fake_non_first = SimpleNamespace(
             pp_group=SimpleNamespace(
@@ -768,6 +809,7 @@ def _fake_megakernel_model(n_layers: int = 3):
     model = torch.nn.Module()
     model.model = decoder
     model.lm_head = torch.nn.Linear(hidden, vocab, bias=False, dtype=torch.bfloat16)
+    model._pp_stage_enabled = False
     model._megakernel_enabled = True
     model._megakernel = None
     return model

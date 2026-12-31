@@ -23,7 +23,7 @@ from sglang_tpu.pp_buffered import (
 from sglang_tpu.pp_wave import (
     PPWave,
     build_pp_wave,
-    num_relayed_aux_slots,
+    pp_aux_counts,
     pp_transfer_hidden_size,
 )
 
@@ -91,17 +91,21 @@ def build_scheduler_pp_wave(
     aux_config = model_runner.spec_aux_config
     if aux_config.eagle_use_aux_hidden_state or aux_config.dflash_use_aux_hidden_state:
         _check_aux_capture_relay(model_runner.model)
-    num_aux = num_relayed_aux_slots(aux_config, model_runner.model)
+    buffered = tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get()
+    recv_aux, num_aux = pp_aux_counts(
+        aux_config, model_runner.model, buffered=buffered
+    )
     dtype = getattr(model_runner.model, "pp_transfer_dtype", model_runner.dtype)
     hidden = pp_transfer_hidden_size(model_runner.model_config)
     # An aux capture slot is one layer's hidden state, not every mHC stream.
     aux_hidden = model_runner.model_config.hidden_size
-    if tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get():
+    if buffered:
         _check_buffered_supported()
         wave = build_pp_buffered_handoff(
             pp_group=pp_group,
             world_group=world_group,
             max_rows=policy.max_padded_tokens(),
+            recv_aux=recv_aux,
             hidden=hidden,
             num_aux=num_aux,
             dtype=dtype,
@@ -169,12 +173,14 @@ def buffered_handoff_reserve_bytes(
     t_bucketer, b_bucketer = forward_bucketers(
         server_args, context_len=model_config.context_len
     )
+    recv_aux, num_aux = pp_aux_counts(spec_aux_config, model, buffered=True)
     return hbm_reserve_bytes(
         rank=pp_rank,
         size=pp_size,
         max_rows=max(t_bucketer.max_val, b_bucketer.max_val),
         hidden=pp_transfer_hidden_size(model_config),
-        num_aux=num_relayed_aux_slots(spec_aux_config, model),
+        num_aux=num_aux,
+        recv_aux=recv_aux,
         dtype=getattr(model, "pp_transfer_dtype", model_dtype),
         aux_dtype=model_dtype,
         depth=tpu_envs.SGLANG_TPU_PP_BUFFERED_SEND_DEPTH.get(),

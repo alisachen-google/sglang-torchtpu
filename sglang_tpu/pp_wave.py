@@ -504,6 +504,27 @@ def num_relayed_aux_slots(config: SpecAuxHiddenStateConfig, model: nn.Module) ->
     return len(layer_ids)
 
 
+def pp_aux_counts(
+    config: SpecAuxHiddenStateConfig, model: nn.Module, *, buffered: bool
+) -> tuple[int, int]:
+    """(Receive, send) capture slots, shared by compilation, sizing and serving."""
+    count = num_relayed_aux_slots(config, model)
+    if (
+        buffered
+        and count
+        and config.dflash_use_aux_hidden_state
+        and not config.eagle_use_aux_hidden_state
+        and getattr(model, "compact_buffered_dflash_relay", False) is True
+    ):
+        from sglang_tpu.pp_aux_relay import AuxRelay
+
+        relay = AuxRelay.for_stage(
+            config.dflash_target_layer_ids, model.start_layer, model.end_layer
+        )
+        return len(relay.incoming), len(relay.outgoing)
+    return count, count
+
+
 def build_pp_wave(
     pp_group: GroupCoordinator,
     *,

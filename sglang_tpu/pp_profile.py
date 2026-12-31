@@ -8,7 +8,7 @@ import torch
 from sglang.srt.layers.aux_hidden_states import AUX_HIDDEN_STATES_PROXY_KEY
 from sglang.srt.model_executor.forward_batch_info import ForwardMode, PPProxyTensors
 from sglang_tpu.envs import envs as tpu_envs
-from sglang_tpu.pp_wave import num_relayed_aux_slots, pp_transfer_hidden_size
+from sglang_tpu.pp_wave import pp_aux_counts, pp_transfer_hidden_size
 
 
 @contextmanager
@@ -109,7 +109,8 @@ def set_profile_inputs(policy, batch, args, kwargs, tokens, prefix):
         # so a chunk-sized proxy here would trace a row count serving never
         # repeats. The buffered hand-off delivers whole tensors at the
         # padded bucket itself, so profile those.
-        if tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get():
+        buffered = tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get()
+        if buffered:
             rows = policy.forward_rows(ForwardMode.EXTEND, tokens, 1, None)
         else:
             rows = max_extend_tokens(context_len=runner.model_config.context_len)
@@ -129,7 +130,9 @@ def set_profile_inputs(policy, batch, args, kwargs, tokens, prefix):
         }
         # Serving hands the aux capture slots on with the activations, so
         # the profiled chunk must carry them too.
-        num_aux = num_relayed_aux_slots(runner.spec_aux_config, runner.model)
+        num_aux, _ = pp_aux_counts(
+            runner.spec_aux_config, runner.model, buffered=buffered
+        )
         if num_aux:
             proxy[AUX_HIDDEN_STATES_PROXY_KEY] = randn(hidden * num_aux, runner.dtype)
         kwargs["pp_proxy_tensors"] = PPProxyTensors(proxy)
