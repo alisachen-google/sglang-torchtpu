@@ -681,6 +681,20 @@ class TestThreeWindowTree(CustomTestCase):
         )
         return storage, cache
 
+    def test_each_window_reserves_only_its_own_host_shortfall(self):
+        from unittest.mock import call, patch
+
+        _, cache = self._cache()
+        first, second, last = cache.window_slots()
+        for slot, free in ((first, 4), (second, 12), (last, 0)):
+            cache.components[slot]._swa_kv_pool_host = SimpleNamespace(
+                available_size=lambda n=free: n
+            )
+        with patch.object(cache, "evict_host") as evict:
+            for slot in cache.window_slots():
+                cache.components[slot].reserve_host_backup(8)
+        self.assertEqual(evict.call_args_list, [call(4, first), call(8, last)])
+
     def test_each_window_slot_matches_locks_and_evicts_alone(self):
         from sglang.srt.mem_cache.base_prefix_cache import (
             EvictParams,

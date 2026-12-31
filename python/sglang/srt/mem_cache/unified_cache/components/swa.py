@@ -191,6 +191,17 @@ class SWAComponent(TreeComponent):
             cur = cur.parent
         return unbacked
 
+    def reserve_host_backup(self, num_tokens: int) -> None:
+        """Free the missing host slots for a window backup, if possible.
+
+        Host eviction counts newly freed slots. Asking for the whole backup
+        when the pool is partly free can evict another resumable leaf.
+        """
+        if num_tokens and self._swa_kv_pool_host is not None:
+            shortfall = num_tokens - self._swa_kv_pool_host.available_size()
+            if shortfall > 0:
+                self.cache.evict_host(shortfall, self.component_type)
+
     def needs_incremental_backup(self, node: UnifiedTreeNode) -> bool:
         return bool(self._collect_unbacked_swa_nodes(node))
 
@@ -890,11 +901,7 @@ class SWAComponent(TreeComponent):
                     # does.
                     return InternalStateBackup(node_id=x.id, num_tokens=needed)
                 # Stand-alone windows back up inline, each alike.
-                if (
-                    self._swa_kv_pool_host is not None
-                    and self._swa_kv_pool_host.available_size() < needed
-                ):
-                    self.cache.evict_host(needed, ct)
+                self.reserve_host_backup(needed)
                 self.cache.backup_node_for_write_back(x.id)
         self.tree_core._evict_component_and_detach_lru(
             x,

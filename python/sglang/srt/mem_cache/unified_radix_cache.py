@@ -1154,13 +1154,9 @@ class UnifiedRadixCache(BasePrefixCache):
             # space for the whole window before copying it, then resume eviction
             # even if host allocation fails.
             node_id = result.swa_backup_node_id
-            needed = result.swa_backup_num_tokens
-            window_host_pool = self.components[component_type]._swa_kv_pool_host
-            if (
-                window_host_pool is not None
-                and window_host_pool.available_size() < needed
-            ):
-                self.evict_host(needed, component_type)
+            self.components[component_type].reserve_host_backup(
+                result.swa_backup_num_tokens
+            )
             self.backup_node_for_write_back(node_id)
             result = self.tree_core.finish_swa_state_eviction(node_id)
         self._apply_eviction_result(result)

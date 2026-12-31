@@ -555,6 +555,49 @@ class TestWriteBackCopyAhead(CustomTestCase):
         for node_id, horizon in horizons.items():
             self.assertEqual(_node(cache, node_id).write_horizon, horizon)
 
+    def test_swa_backup_shortfall_preserves_an_unrelated_host_leaf(self):
+        # Two old leaves use four slots. An eight-slot backup with six slots
+        # free needs exactly one of them, on either write-back path.
+        for mode in ("ahead", "deferred", "locked"):
+            with self.subTest(mode=mode):
+                cache, allocator = _build_swa_cache(sliding_window_size=8)
+                ctrl = _attach_write_back(
+                    cache, host_capacity=64, swa_host_capacity=10, copy_ahead_tokens=0
+                )
+                leaves = []
+                for k in (1, 2):
+                    leaves.append(_insert(cache, allocator, [k] * 2))
+                    cache.evict(EvictParams(num_tokens=2))
+                    cache.check_hicache_events()
+                self.assertEqual(ctrl.swa_host.available_size(), 6)
+                parent = _insert(cache, allocator, [3] * 8)
+                if mode == "locked":
+                    receipt = cache.inc_host_lock_ref(leaves[0]).to_dec_params()
+                if mode == "ahead":
+                    cache._write_back_copy_ahead = WriteBackCopyAhead(
+                        cache=cache, copy_ahead_tokens=16
+                    )
+                    cache.check_hicache_events()
+                    ctrl.land_all()
+                    cache.check_hicache_events()
+                else:
+                    _insert(cache, allocator, [3] * 8 + [4] * 2)
+                    _evict_window(cache, 8)
+                if mode == "locked":
+                    cache.dec_host_lock_ref(leaves[0], receipt)
+                self.assertIsNotNone(
+                    _node(cache, parent).component_data[SWA].host_value
+                )
+                hits = []
+                for k in (1, 2):
+                    match = cache.match_prefix(
+                        MatchPrefixParams(key=RadixKey(array("q", [k] * 2)))
+                    )
+                    hits.append(match.device_prefix_len + match.host_hit_length)
+                self.assertEqual(hits, [2, 0] if mode == "locked" else [0, 2])
+                self.assertEqual(ctrl.swa_host.available_size(), 0)
+                cache.sanity_check()
+
     def test_host_pressure_does_not_reclaim_the_window_copies(self):
         """With the host full, a new window copy must not make room by reclaiming
         an earlier window copy; otherwise the two victims trade places every step
