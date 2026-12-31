@@ -29,6 +29,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import deque
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,43 @@ _DECODE_COUNTS = (
 )
 _PREFILL_LINE = "[raiden-cut] closings=%d cut=%d parts=%d"
 _PREFILL_COUNTS = ("closings", "cut", "parts")
+
+
+class StagingTrace:
+    """Rank-local reservation changes, not DMA start and stop times.
+
+    Each pipeline transfer holds a whole slot, even for a short copy. The
+    wait bit means a transfer could not reserve its slot or twin and holds
+    the head of the line. Neither the number of pending rooms nor the time
+    from the request to the first admission attempt is measured here.
+
+    Record and drain under the transfer lock. Log outside it. Number the
+    changes so even a lost log line or a burst past the bound is detectable.
+    """
+
+    def __init__(self, slots: int):
+        self.slots = slots
+        self._events: deque[tuple[int, int, int]] = deque(maxlen=128)
+        self._count = 0
+
+    def record(self, held: int, waiting: bool) -> None:
+        self._events.append((time.time_ns() // 1000, held, int(waiting)))
+        self._count += 1
+
+    def take(self) -> tuple[int, list[tuple[int, int, int]]] | None:
+        if not self._events:
+            return None
+        events = list(self._events)
+        self._events.clear()
+        return self._count - len(events) + 1, events
+
+    def log(self, first: int, events: list[tuple[int, int, int]]) -> None:
+        logger.info(
+            "[raiden-staging] slots=%d first=%d states=%s",
+            self.slots,
+            first,
+            ",".join(f"{us}:{held}:{waiting}" for us, held, waiting in events),
+        )
 
 
 class LandingCounters:

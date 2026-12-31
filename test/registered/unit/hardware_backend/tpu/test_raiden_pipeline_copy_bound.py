@@ -494,6 +494,74 @@ def test_the_landing_line_is_written_once_an_interval_with_the_counts_since(
     assert len(lines(caplog)) == 2
 
 
+def test_staging_trace_only_records_changes_and_waiter_cancellation(monkeypatch):
+    ticks = iter(range(1000, 50000, 1000))
+    monkeypatch.setattr(landing_log.time, "time_ns", lambda: next(ticks))
+    trace = landing_log.StagingTrace(slots=2)
+    a = StagingAdmission(8, swa_capacity=1, on_change=trace.record)
+    assert a.admit("read", 4, 1)
+    assert a.admit("read", 4, 1)
+    assert not a.admit("other", 4, 1)  # The twin engine is full.
+    assert not a.admit("other", 4, 1)
+    assert not a.admit("later", 4)
+    a.forget("later")
+    a.forget("other")
+    assert a.admit("later", 4)
+    assert not a.admit("last", 4)
+    a.release("later")
+    a.release("later")
+    assert a.admit("last", 4)
+    a.release("read")
+    a.release("last")
+    first, rows = trace.take()
+    assert first == 1
+    assert rows == [
+        (1, 1, 0),
+        (2, 1, 1),
+        (3, 1, 0),
+        (4, 2, 0),
+        (5, 2, 1),
+        (6, 1, 1),
+        (7, 2, 0),
+        (8, 1, 0),
+        (9, 0, 0),
+    ]
+    assert trace.take() is None
+
+
+def test_staging_trace_marks_truncated_and_resumed_sequences():
+    trace = landing_log.StagingTrace(slots=1)
+    for i in range(130):
+        trace.record(i % 2, False)
+    first, rows = trace.take()
+    assert first == 3 and len(rows) == 128
+    trace.record(0, True)
+    assert trace.take()[0] == 131
+
+
+def test_pipeline_staging_trace_preserves_short_transfers(monkeypatch, caplog):
+    w = bounded_world(monkeypatch, cap=2)
+    leader = w.decodes[0]
+    trace = leader._staging_trace = landing_log.StagingTrace(slots=1)
+    leader.admission = StagingAdmission(leader.max_blocks, 1, on_change=trace.record)
+    caplog.set_level("INFO", logger=landing_log.__name__)
+    ask(w, [31, 30, 29, 28, 27])
+    close(w, [1, 2, 3, 4, 5])
+    for _ in range(12):
+        step(w)
+    leader.poll()
+    events = [
+        event.split(":")[1:]
+        for line in lines(caplog)
+        if line.startswith("[raiden-staging] slots=1 ")
+        for event in line.split("states=")[1].split(",")
+    ]
+    assert events == [["1", "0"], ["0", "0"]] * 3
+    assert not leader.admission
+    assert all(str(ROOM) in d.manager._completed_recv for d in w.decodes)
+    assert not any(t.manager._failed for t in (*w.stages, *w.decodes))
+
+
 def test_copy_pages():
     mib = 1024**2
     assert copy_bound.DECODE_COPY_BYTES == 256 * mib

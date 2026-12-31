@@ -11,7 +11,7 @@ issuing pulls the pool cannot seat.
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +38,8 @@ class StagingAdmission:
         swa_capacity: Optional[int] = None,
         state_capacity: Optional[int] = None,
         draft_capacity: Optional[int] = None,
+        *,
+        on_change: Optional[Callable[[int, bool], None]] = None,
     ):
         self.capacity = max(1, int(capacity))
         self.swa_capacity = None if swa_capacity is None else max(1, int(swa_capacity))
@@ -49,6 +51,11 @@ class StagingAdmission:
         )
         self._in_flight: Dict[Any, Tuple[int, int, int, int]] = {}
         self._waiting: Optional[Any] = None
+        self._on_change = on_change
+
+    def _changed(self) -> None:
+        if self._on_change is not None:
+            self._on_change(len(self._in_flight), self._waiting is not None)
 
     def __len__(self) -> int:
         return len(self._in_flight)
@@ -116,19 +123,24 @@ class StagingAdmission:
                 and self.draft_pages() + draft_pages > self.draft_capacity
             )
         ):
-            self._waiting = key
+            if self._waiting is None:
+                self._waiting = key
+                self._changed()
             return False
         self._waiting = None
         self._in_flight[key] = (pages, swa_pages, state_pages, draft_pages)
+        self._changed()
         return True
 
     def release(self, key: Any) -> None:
-        self._in_flight.pop(key, None)
+        if self._in_flight.pop(key, None) is not None:
+            self._changed()
 
     def forget(self, key: Any) -> None:
         """Gives up ``key``'s place in line: its read will not ask again."""
         if self._waiting == key:
             self._waiting = None
+            self._changed()
 
     def rooms(self) -> List[Any]:
         return list(self._in_flight)
