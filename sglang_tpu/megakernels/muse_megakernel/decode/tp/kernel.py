@@ -161,12 +161,13 @@ from sglang_tpu.megakernels.muse_megakernel.common.trace import (
     _scope,
 )
 from sglang_tpu.megakernels.muse_megakernel.decode.tp import attn as untiled_attn
-from sglang_tpu.megakernels.muse_megakernel.decode.tp import moe as untiled_moe
 from sglang_tpu.megakernels.muse_megakernel.decode.tp import (
+    kv_ring,
     tiled_attn,
     tiled_layer,
     tiled_moe,
 )
+from sglang_tpu.megakernels.muse_megakernel.decode.tp import moe as untiled_moe
 from sglang_tpu.megakernels.muse_megakernel.decode.tp.ctx import KernelCtx
 
 _PIPE_AG = {"o_ag": 0, "f": 1, "u": 2}
@@ -1366,17 +1367,14 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         def kv_ring_ref(geo):
             """The KV chunk ring.
 
-            SAL: the expert w13 slots, idle during attention (every expert DMA of the
-            previous layer was waited, this layer's start after attention), as [chunk,
-            sal_words, chunk tokens] u32 in the native tiling: the page DMA relayouts
-            the pool's (pk, 128) tiles, so chunk loads are whole vregs.
+            The dedicated SAL ring keeps the page axis and native pool layout.
+            The shared SAL ring uses the expert w13 slots, idle during attention
+            after the previous layer finishes its expert DMAs. Its u32 view
+            has shape [chunk, sal_words, chunk tokens].
             """
             if ring_fp8(geo):
-                # [chunk, lane tile, word, LANE]: a lane tile's word rows are contiguous
-                return (
-                    S["kv_chunk"]
-                    .bitcast(jnp.uint32)
-                    .reshape(c.kv_ring, c.chunk_pages * ps // LANE, c.sal_words, LANE)
+                return kv_ring.page_words(
+                    S["kv_chunk"], c.kv_ring, c.chunk_pages, c.sal_words, ps
                 )
             if c.kv_sal:
                 # only the first kv_slots of w13 back the KV ring (slots [4:6] may alias lhs)
@@ -1395,9 +1393,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             n = c.sal_words if n is None else n
             e, p = ring_at(geo, slot, 0)
             if ring_fp8(geo):
-                return kv_ring_ref(geo).at[
-                    e, pl.ds(p * ps // LANE, geo.cp * ps // LANE), pl.ds(off, n), :
-                ]
+                return kv_ring_ref(geo).at[e, pl.ds(p, geo.cp), pl.ds(off, n), :]
             if geo.cp == c.chunk_pages:
                 if off == 0 and n == c.sal_words:
                     return kv_ring_ref(geo).at[e]
@@ -1420,9 +1416,16 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             if not ring_fp8(geo):
                 r = ring_words(geo, slot, off, n)
                 return r[...] if full else r[:, pl.ds(l0, nl)]
-            x = ring_words(geo, slot, off, n)
-            x = (x if full else x.at[pl.ds(l0 // LANE, nl // LANE)])[...]
-            return jnp.concatenate([x[t] for t in range(nl // LANE)], axis=1)
+            e, first_page = ring_at(geo, slot, 0)
+            return kv_ring.load_words(
+                kv_ring_ref(geo),
+                e,
+                off,
+                n,
+                l0,
+                nl,
+                first_page=first_page,
+            )
 
         k.ring_load = ring_load
 
@@ -1450,13 +1453,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                 ).start()
                 return
             e, p = ring_at(geo, slot, pi)
-            # one DMA per lane tile: pool tiles land unchanged, no stride descriptor
-            for t in range(ps // LANE):
-                pltpu.make_async_copy(
-                    ref.at[page, :, :, :, pl.ds(t * LANE, LANE)],
-                    S["kv_chunk"].at[e, p * ps // LANE + t],
-                    sem,
-                ).start()
+            kv_ring.start_kv_page(ref, page, S["kv_chunk"].at[e, p], sem)
 
         k.start_page = start_page
 
