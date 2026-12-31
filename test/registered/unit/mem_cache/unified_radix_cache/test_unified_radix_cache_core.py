@@ -638,6 +638,30 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         self.assertEqual(m.device_prefix_len, 0)
         cache.sanity_check()
 
+    def test_checkpoint_key_owns_aligned_tokens(self):
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        tokens = self._make_seq(1, 3)
+        req, _ = self._make_inflight_req(cache, allocator, req_to_token_pool, tokens)
+        if self.cfg.has_mamba:
+            req.kv.mamba_last_track_seqlen = req.extend_end
+
+        # Inspect the actual insert key before the Python tree can make
+        # its own copy. The request may advance or be reused after return.
+        with mock.patch.object(cache, "insert", wraps=cache.insert) as insert:
+            cache.checkpoint(req, up_to=req.extend_end)
+        key = insert.call_args_list[0].args[0].key
+        self.assertEqual(list(req.full_untruncated_fill_ids), tokens)
+        req.full_untruncated_fill_ids[0] = -1
+        req.origin_input_ids[0] = -2
+
+        self.assertGreater(len(key), 0)
+        self.assertEqual(len(key) % self.cfg.page_size, 0)
+        raw_end = len(key) + int(key.is_bigram)
+        self.assertEqual(list(key.token_ids), tokens[:raw_end])
+        self.assertEqual(len(key), req.kv.cache_protected_len)
+        cache.unlock(req.lock)
+        cache.sanity_check()
+
     def test_checkpoint_mid_flight(self):
         cache, allocator, req_to_token_pool = build_fixture(self.cfg)
 
@@ -2423,10 +2447,17 @@ class TestSWAWindowUnderBigramKey(SWAWindowUnderBigramKeyFixtures, CustomTestCas
         req.lock = None
         req.extra_key = None
 
-        with envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(True):
+        with (
+            envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(True),
+            mock.patch.object(cache, "insert", wraps=cache.insert) as insert,
+        ):
             cache.checkpoint(req, up_to=req.extend_end)
 
         boundary = (seq_len - 1) // page_size * page_size
+        key = insert.call_args_list[0].args[0].key
+        self.assertTrue(key.is_bigram)
+        self.assertEqual(list(key.token_ids), tokens[: boundary + 1])
+        self.assertEqual(list(req.full_untruncated_fill_ids), tokens)
         self.assertGreaterEqual(
             boundary - req.kv.get_evicted_seqlen(cache.window_sub_pools()[0][0]),
             self.cfg.sliding_window_size,
