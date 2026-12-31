@@ -6736,7 +6736,7 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
     def _refill_u_dispatch(n_pv0, n_rem):
         """Two-arm dispatch refill for ``n_rem`` chunks starting at ``n_pv0``.
 
-        Uses a static ``unroll // 4`` fast path (``one_fast4``, 119 bundles/leaf)
+        Uses a static ``unroll // 4`` fast path (``one_fast4``)
         when all ``unroll`` chunks belong to a single request and ``fast_ok``
         holds, falling back to hoisted per-chunk ``_issue_inline_chunk`` for
         partial or request-straddling refills.
@@ -6757,8 +6757,7 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
 
         def leaf_fast(ref):
             # Unroll 4 chunks per iteration and hoist all 4*geo.cp pf_ref SMEM
-            # loads ahead of start_page so 6-cycle sld latency overlaps across
-            # chunks (~10 cycles/chunk vs ~34 cycles/chunk un-unrolled).
+            # loads ahead of the copies so load latency overlaps across chunks.
             def one_fast4(g_idx, carry):
                 sl_g = sl0_fast + jax.lax.shift_left(g_idx, 2)
                 ent_g = ent0_fast + jax.lax.shift_left(g_idx, cp_shift + 2)
@@ -6767,9 +6766,20 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
                     [pf_ref[ent_g + (ck * geo.cp + pi)] for pi in range(geo.cp)]
                     for ck in range(4)
                 ]
+                whole_slot = geo.cp == c.chunk_pages and 1 < geo.cp <= ref.shape[0]
                 for ck in range(4):
-                    for pi in range(geo.cp):
-                        start_page(ref, pages[ck][pi], geo, slots[ck], pi)
+                    if whole_slot:
+                        slot = slots[ck]
+                        kv_ring.start_kv_chunk(
+                            ref,
+                            pages[ck],
+                            S["kv_chunk"],
+                            slot,
+                            S["kv_chunk_sems"].at[slot],
+                        )
+                    else:
+                        for pi in range(geo.cp):
+                            start_page(ref, pages[ck][pi], geo, slots[ck], pi)
                 return carry
 
             jax.lax.fori_loop(0, unroll // 4, one_fast4, 0)
