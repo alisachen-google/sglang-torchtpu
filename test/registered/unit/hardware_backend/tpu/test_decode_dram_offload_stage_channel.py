@@ -143,7 +143,7 @@ class TestStageChannel(CustomTestCase):
             )
         )
 
-    def _pull(self, stage, *, first_page=0, num_pages=2):
+    def _pull(self, stage, *, first_page=0, num_pages=2, window_only=False):
         self._receive(
             PrefixPull(
                 room=5,
@@ -151,10 +151,33 @@ class TestStageChannel(CustomTestCase):
                 num_pages=num_pages,
                 stage=stage,
                 reply_endpoint=f"tcp://10.0.0.1:{7000 + stage}",
+                window_only=window_only,
             )
         )
         endpoint, frames = sent_frames(self.mgr)[-1]
         return endpoint, PrefixReady.from_frames(frames)
+
+    def test_only_the_window_at_the_exact_offer_end_can_be_registered(self):
+        self.channel.offer_stage_prefix(5, [0, 1, 2], [6, 7])
+        _, refused = self._pull(3, num_pages=2, window_only=True)
+        self.assertEqual((refused.uuid, refused.swa_uuid), (0, 0))
+        _, ready = self._pull(3, num_pages=3, window_only=True)
+        self.assertTrue(ready.window_only)
+        self.assertEqual(ready.uuid, 0)
+        self.assertNotEqual(ready.swa_uuid, 0)
+        self.assertFalse(self.pools.transfer(3).registrations)
+        self.assertEqual(
+            list(self.pools.transfer(3, swa=True).registrations.values()),
+            [(ready.swa_uuid, [6, 7])],
+        )
+
+    def test_window_only_requires_a_window_and_a_stage(self):
+        self.channel.offer_stage_prefix(5, [0, 1])
+        _, refused = self._pull(3, window_only=True)
+        self.assertEqual((refused.uuid, refused.swa_uuid), (0, 0))
+        self.assertFalse(self.pools.transfer(3).registrations)
+        with self.assertRaises(ValueError):
+            self._pull(-1, window_only=True)
 
     def test_a_stage_pulls_its_share_of_an_offered_prefix(self):
         self.channel.offer_stage_prefix(5, [0, 1, 2], [6, 7])

@@ -125,14 +125,18 @@ class _Ops:
         self._did("lacks", room, pages)
         return room in self.lacking
 
-    def start(self, room, pages):
+    def can_repair_window(self, room):
+        return False
+
+    def start(self, room, pages, *, window_only=False):
+        assert not window_only
         self._did("start", room, pages)
         return self.start_ok
 
     def too_slow(self, room, pages, started):
         return self.slow
 
-    def skipped(self):
+    def skipped(self, *, window_only=False):
         self._did("skipped")
 
     def commit(self, room):

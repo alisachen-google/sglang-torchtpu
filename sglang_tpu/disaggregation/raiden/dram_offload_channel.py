@@ -145,9 +145,8 @@ def resharding_refusal(*, decode_enabled: bool) -> Optional[str]:
 
 class PrefixRegistration(msgspec.Struct, frozen=True):
     """The decode's READY reply to a pull: where the prefill reads the full
-    pages from, and the window pages of a hybrid model. ``uuid`` 0 refuses
-    the pull; ``swa_uuid`` 0 registered no window; ``draft_swa_uuid`` 0
-    registered no draft window."""
+    pages from, and the window pages of a hybrid model. A window-only
+    stage reply uses just the window registration and its sidecar."""
 
     uuid: int = 0
     endpoint: str = ""
@@ -160,8 +159,12 @@ class PrefixRegistration(msgspec.Struct, frozen=True):
     draft_endpoint: str = ""
     draft_swa_endpoint: str = ""
 
+    window_only: bool = False
+
     @property
     def refused(self) -> bool:
+        if self.window_only:
+            return self.uuid != 0 or self.swa_uuid == 0 or not self.swa_endpoint
         return self.uuid == 0
 
     @property
@@ -317,6 +320,9 @@ class DramOffloadChannel:
         # Pipeline stage: the decode ranks that asked for a room's KV, as
         # (ranks of the decode, {rank: endpoint}); a push goes to them.
         self._stage_peers: Dict[int, Tuple[int, Dict[int, str]]] = {}
+        # A legacy decode would register FULL too and wait for a read that
+        # never starts. Restrict the smaller transfer to upgraded peers.
+        self._window_peers: Dict[int, set[int]] = {}
 
     @property
     def _lock(self) -> Any:
@@ -340,6 +346,7 @@ class DramOffloadChannel:
         self._stage_offers.pop(room, None)
         # A leaf's route keeps its own reference to the peers.
         self._stage_peers.pop(room, None)
+        self._window_peers.pop(room, None)
         for req_id in [
             req_id
             for req_id, done in self._reads.items()
@@ -618,8 +625,7 @@ class DramOffloadChannel:
         return ([], []) if offer is None else (offer.pages, offer.swa_pages)
 
     def _on_stage_prefix_pull(self, req: PrefixPull) -> None:
-        """A stage asks for its share of offered pages; any refusal answers
-        with uuid 0, so the stage lets the prefill compute the prompt."""
+        """A stage asks for its share of a prefix or just its final window."""
         room, stage = req.room, req.stage
         registration = PrefixRegistration()
         with self._lock:
@@ -629,7 +635,16 @@ class DramOffloadChannel:
                 if offer is not None
                 else []
             )
-            if room in self._mgr._aborted or len(wanted) != req.num_pages:
+            invalid_window = req.window_only and (
+                offer is None
+                or not offer.swa_pages
+                or req.num_pages != len(offer.pages)
+            )
+            if (
+                room in self._mgr._aborted
+                or len(wanted) != req.num_pages
+                or invalid_window
+            ):
                 logger.warning(
                     "RaidenKVManager rank%d room %s: stage %d PREFIX_PULL for "
                     "pages [%d, %d) cannot be served, refusing",
@@ -641,7 +656,7 @@ class DramOffloadChannel:
                 )
             else:
                 registration = self._register_stage_pull_locked(
-                    room, stage, wanted, offer.swa_pages
+                    room, stage, [] if req.window_only else wanted, offer.swa_pages
                 )
         self._send(
             endpoint=req.reply_endpoint,
@@ -653,6 +668,7 @@ class DramOffloadChannel:
                 swa_endpoint=registration.swa_endpoint,
                 draft_endpoint=registration.draft_endpoint,
                 draft_swa_endpoint=registration.draft_swa_endpoint,
+                window_only=registration.window_only,
             ),
         )
 
@@ -665,10 +681,10 @@ class DramOffloadChannel:
             return PrefixRegistration()
         # (window, draft sidecar, pages): a sidecar is registered at the page
         # ids, and under the UUID, of the pool it follows.
-        wanted = [(False, False, pages)]
+        wanted = [(False, False, pages)] if pages else []
         if window:
             wanted.append((True, False, window))
-        if pools.has(stage, draft=True):
+        if pages and pools.has(stage, draft=True):
             wanted.append((False, True, pages))
         if window and pools.has(stage, swa=True, draft=True):
             wanted.append((True, True, window))
@@ -690,8 +706,9 @@ class DramOffloadChannel:
             self._read_transfers[req_id] = transfer
             endpoints[(swa, draft)] = transfer.host_control_address(self._mgr.local_ip)
         return PrefixRegistration(
-            uuid=uuids[False],
-            endpoint=endpoints[(False, False)],
+            window_only=not pages,
+            uuid=uuids.get(False, 0),
+            endpoint=endpoints.get((False, False), ""),
             swa_uuid=uuids.get(True, 0),
             swa_endpoint=endpoints.get((True, False), ""),
             draft_endpoint=endpoints.get((False, True), ""),
@@ -714,7 +731,12 @@ class DramOffloadChannel:
         pool."""
         with self._lock:
             pages, window = self.stage_offer_locked(room)
-            return dict(kv_offload=True, offer=list(pages), offer_window=list(window))
+            return dict(
+                kv_offload=True,
+                offer=list(pages),
+                offer_window=list(window),
+                supports_window_only=True,
+            )
 
     def on_pipeline_request(
         self, room: int, endpoint: str, consumer: Dict[str, Any]
@@ -724,7 +746,12 @@ class DramOffloadChannel:
         with self._lock:
             ranks = int(consumer["attn_tp_size"])
             peers = self._stage_peers.setdefault(room, (ranks, {}))
-            peers[1][int(consumer["attn_tp_rank"])] = endpoint
+            rank = int(consumer["attn_tp_rank"])
+            peers[1][rank] = endpoint
+            if consumer.get("supports_window_only") is True:
+                self._window_peers.setdefault(room, set()).add(rank)
+            elif room in self._window_peers:
+                self._window_peers[room].discard(rank)
             offer = consumer.get("offer")
             if (
                 offer
@@ -740,8 +767,22 @@ class DramOffloadChannel:
         with self._lock:
             return self._stage_peers.get(room)
 
+    def supports_window_only(self, room: int) -> bool:
+        """Every decode rank must support a window-only stage registration."""
+        with self._lock:
+            peers = self._stage_peers.get(room)
+            return peers is not None and self._window_peers.get(room) == set(
+                range(peers[0])
+            )
+
     def ask_stage_prefix_pull(
-        self, room: int, first_page: int, num_pages: int, *, stage: int
+        self,
+        room: int,
+        first_page: int,
+        num_pages: int,
+        *,
+        stage: int,
+        window_only: bool = False,
     ) -> bool:
         """Ask the decode rank that hosts this stage's pool to register the
         stage's share of offered pages [first_page, +num_pages)."""
@@ -759,6 +800,7 @@ class DramOffloadChannel:
                 first_page=first_page,
                 num_pages=num_pages,
                 stage=stage,
+                window_only=window_only,
                 reply_endpoint=_tcp_endpoint(
                     ip=self._mgr.local_ip, port=self._mgr.rank_port
                 ),
@@ -1112,6 +1154,7 @@ class DramOffloadChannel:
                     draft_swa_uuid=ready.draft_swa_uuid,
                     draft_endpoint=ready.draft_endpoint,
                     draft_swa_endpoint=ready.draft_swa_endpoint,
+                    window_only=ready.window_only,
                 )
 
     # ----- recall, decode side (decode_dram_prefix_offerer.DecodeDramPrefixOfferer) ---------------

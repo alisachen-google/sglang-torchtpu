@@ -201,6 +201,7 @@ class _Recall:
     # "eval": each stage says whether it lacks the prefix. "pull": reading.
     phase: str
     lacks_here: bool = False
+    window_only: bool = False
     failed_here: bool = False
     # Decided to pull, waiting for landing room.
     waited: bool = False
@@ -223,14 +224,16 @@ class StageRecallCore:
         if none arrived (yet).
     lacks(room, pages) -> bool: whether this stage's tree does not hold the
         offered prefix; from the tree alone.
-    start(room, pages) -> bool: reserve host pages and ask the hosting decode
+    can_repair_window(room) -> bool: this stage has FULL to the exact end
+        and its peers can register the trailing window alone.
+    start(room, pages, *, window_only) -> bool: reserve and ask the hosting decode
         rank for this stage's share; False if it could not.
     outcome(room) -> Optional[bool]: None until this stage's read settled or
         was refused; then whether the pages arrived. Drives the read.
     too_slow(room, pages, started) -> bool: whether the request had better
         compute the prefix than wait for this stage's share: before the pull
         from what earlier recalls took, during it from the time gone by.
-    skipped(): a recall was given up on that estimate, on every stage.
+    skipped(*, window_only): relax the corresponding transfer estimate.
     commit(room): insert the read prefix into the tree and pin it for the
         request. abandon(room): give the reserved pages back.
     resolve(room): the room may leave bootstrap.
@@ -293,6 +296,8 @@ class StageRecallCore:
                 votes.all_of.add(f"recall={room}")
                 if recall.lacks_here:
                     votes.any_of.add(f"recall+{room}")
+                    if self._ops.can_repair_window(room):
+                        votes.all_of.add(f"recall_window:{room}")
                 continue
             outcome = False if recall.failed_here else self._ops.outcome(room)
             if outcome is not None:
@@ -307,6 +312,9 @@ class StageRecallCore:
             slow = f"recall~{room}" in verdict.any_of
             if recall.phase == "eval":
                 if timed and f"recall={room}" in verdict.all_of:
+                    # Only unanimous coverage may omit FULL. Keep the ordinary
+                    # logical page budget even for the smaller landing.
+                    recall.window_only = f"recall_window:{room}" in verdict.all_of
                     self._decide_pull(
                         room, recall, f"recall+{room}" in verdict.any_of, slow
                     )
@@ -322,7 +330,8 @@ class StageRecallCore:
                     self._ops.abandon(room)
                 else:
                     self.stats["pulls"] += 1
-                    self.stats["pulled_pages"] += recall.pages
+                    if not recall.window_only:
+                        self.stats["pulled_pages"] += recall.pages
                     self._ops.commit(room)
                 if self._tracer is not None:
                     self._tracer.emit(
@@ -355,7 +364,7 @@ class StageRecallCore:
             decision = "held"
         elif slow:
             decision = "too_slow"
-            self._ops.skipped()
+            self._ops.skipped(window_only=recall.window_only)
         elif recall.pages > self._max_inflight_pages:
             decision = "over_budget"
         elif self._inflight_pages() + recall.pages > self._max_inflight_pages:
@@ -382,7 +391,9 @@ class StageRecallCore:
             return
         if decision == "pull":
             recall.phase = "pull"
-            recall.failed_here = not self._ops.start(room, recall.pages)
+            recall.failed_here = not self._ops.start(
+                room, recall.pages, window_only=recall.window_only
+            )
             return
         self.stats[decision] += 1
         del self._recalls[room]
