@@ -125,7 +125,15 @@ class TestHostDuplicateFit(CustomTestCase):
 
     def test_last_reclaim_prefers_a_closer_fit(self):
         core, nodes = self._duplicates([2, 16, 5])
-        result = core.drive_host_eviction(ComponentType.FULL, 6)
+        retained = []
+        original = core._reclaim_full_host_duplicates
+
+        def observe(*args, **kwargs):
+            retained.append(original(*args, **kwargs))
+
+        with mock.patch.object(core, "_reclaim_full_host_duplicates", observe):
+            result = core.drive_host_eviction(ComponentType.FULL, 6)
+        self.assertEqual(retained, [11])
         self.assertEqual(result.tracker[ComponentType.FULL], 7)
         self.assertEqual([core.is_backuped(n) for n in nodes], [False, True, False])
 

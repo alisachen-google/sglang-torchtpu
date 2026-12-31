@@ -2478,9 +2478,13 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         device_frees: dict[ComponentType, list[torch.Tensor]],
         host_frees: dict[ComponentType, list[torch.Tensor]],
         cache_actions: list[CacheAction | ComponentAction],
-    ) -> None:
-        """Reclaim Full host duplicates until num_tokens are freed; pass 1
-        spares evictable D-leaves (imminent free demotes), pass 2 takes them."""
+    ) -> int:
+        """Reclaim FULL duplicates, sparing imminent demotions on the first pass.
+
+        Return the extra host positions retained by a closer final fit. Only
+        the last release can change, so this is zero or one local saving.
+        """
+        retained = 0
         swept_ids: list[NodeId] = []
         for spare_imminent_demotes in (True, False):
             if tracker[BASE_COMPONENT_TYPE] >= num_tokens:
@@ -2516,6 +2520,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     ):
                         value = other.component_data[BASE_COMPONENT_TYPE].host_value
                         if remaining <= len(value) < current_size:
+                            retained = current_size - len(value)
                             node = other
                 self._release_full_host_duplicate(
                     node, tracker, device_frees, host_frees, cache_actions=cache_actions
@@ -2524,6 +2529,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # Sweep after the walk: the dict must not be mutated mid-iteration.
         for nid in swept_ids:
             self.full_host_duplicates.pop(nid, None)
+        return retained
 
     def _can_reclaim_full_host_duplicate(self, node: UnifiedTreeNode) -> bool:
         """Full on both tiers, no in-flight DMA, no Full host lock; checked

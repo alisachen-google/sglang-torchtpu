@@ -188,6 +188,38 @@ def _timed(name: str, fn, *, only_if=None, tokens_of=None):
     return wrapper
 
 
+def _install_host_fit_diag(core_cls=None) -> None:
+    """Count only walks that changed the last FULL victim.
+
+    host_fit is the duration of those walks and their retained host tokens.
+    A later eviction can still reclaim the older copy. This is not DMA volume.
+    """
+    if core_cls is None:
+        from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
+            UnifiedTreeCore as core_cls,
+        )
+    reclaim = getattr(core_cls, "_reclaim_full_host_duplicates", None)
+    if reclaim is None or getattr(reclaim, "_host_fit_diag", False):
+        return
+
+    def observe(*args, **kwargs):
+        if not _enabled():
+            return reclaim(*args, **kwargs)
+        start = time.perf_counter()
+        retained = reclaim(*args, **kwargs)
+        if retained:
+            try:
+                _STATS.add("host_fit", time.perf_counter() - start)
+                _STATS.add_tokens("host_fit", retained)
+            except Exception:  # a completed free must survive a diagnostic failure
+                pass
+        return retained
+
+    observe._host_fit_diag = True
+    observe.__wrapped__ = reclaim
+    core_cls._reclaim_full_host_duplicates = observe
+
+
 def install(cache_cls=None) -> None:
     if cache_cls is None:
         from sglang.srt.mem_cache.unified_radix_cache import (
@@ -197,6 +229,7 @@ def install(cache_cls=None) -> None:
         return
     cache_cls._cache_wait_diag = True
     cache_cls.evict = _timed("evict", cache_cls.evict)
+    _install_host_fit_diag()
     # tokens brought back: the device indices of a load that was committed
     cache_cls.init_load_back = _timed(
         "init_load_back",
