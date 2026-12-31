@@ -584,6 +584,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self.eviction_strategy = get_eviction_strategy(
             params.eviction_policy.lower(), params.eviction_policy_config
         )
+        # A write-back insert never triggers a copy, but some eviction
+        # policies still need the count for both existing and new nodes.
+        self._frequency_eviction = params.eviction_policy.lower() in ("lfu", "slru")
         # The node _tlru_* lens are read only by TLRUStrategy.get_priority;
         # every other policy skips the per-insert bookkeeping entirely.
         self.tlru_bookkeeping = params.eviction_policy.lower() == "tlru"
@@ -1423,9 +1426,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """Increment hit count; check whether a write backup should be fired."""
         if node.evicted:
             return False
-        if self.is_write_back:
+        if self.is_write_back and not self._frequency_eviction:
             return False
         node.hit_count += 1
+        if self.is_write_back:
+            return False
 
         if self.enable_external_cache_linker:
             return (
@@ -1780,8 +1785,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def _should_backup_after_insert(self, state: _InsertWalkState) -> bool:
         """Check whether the insert target needs a Host backup."""
-        if self.is_write_back:
-            return False
         if state.is_new_leaf:
             leaf_end = state.total_prefix_length + len(state.target_node.key)
             return (
@@ -1791,7 +1794,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         node = state.target_node
         return (
-            self.enable_hicache
+            not self.is_write_back
+            and self.enable_hicache
             and node.backuped
             and node.write_through_pending_id is None
             and self._needs_incremental_component_backup(node)
