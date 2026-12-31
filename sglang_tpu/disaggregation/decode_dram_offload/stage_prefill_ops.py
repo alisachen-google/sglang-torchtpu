@@ -1352,6 +1352,7 @@ class StageRecallOps:
                 # (the channel's listener thread) or at the room's first slot
                 # (``decline``).
                 "filtered_offers",
+                "settlement_checks",
             ),
             0,
         )
@@ -1759,6 +1760,13 @@ class StageRecallOps:
     def resolve(self, room: int) -> None:
         self._offered.pop(room, None)
         self._ctx.channel.resolve_prefix_pull(room)
+        # This slot already ran its bootstrap sweep. Publish the newly
+        # settled room now so the next poll can see it. Keep the sweep for
+        # timeouts and late decode reservations. A departed room must never
+        # be republished while its outstanding read is being retired.
+        if self._req(room) is not None:
+            self.publish_settled_rooms((room,))
+            self.stats["settlement_checks"] += 1
 
     # ----- from the hooks --------------------------------------------------------
 

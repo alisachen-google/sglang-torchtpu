@@ -177,6 +177,58 @@ class TestTheChannel(CustomTestCase):
         )
         return self.mgr.finish_bootstrap_if_decode_requested(ROOM, allow_create=True)
 
+    def _stage_ops(self, *, queued=True):
+        from sglang_tpu.disaggregation.decode_dram_offload.stage_prefill_ops import (
+            StageRecallOps,
+        )
+
+        ctx = SimpleNamespace(
+            channel=self.channel, tracer=None, window_tokens=0, page_size=1
+        )
+        requests = [SimpleNamespace(bootstrap_room=ROOM)] if queued else []
+        return StageRecallOps(ctx, stage=0, queued=lambda: requests)
+
+    def test_settlement_publishes_before_the_next_bootstrap_poll(self):
+        self.assertFalse(self._asks(0, 8))
+        ops = self._stage_ops()
+        self.assertEqual(self.mgr.request_status[ROOM], KVPoll.Bootstrapping)
+        ops.resolve(ROOM)
+        self.assertEqual(self.mgr.request_status[ROOM], KVPoll.WaitingForInput)
+        self.assertEqual(ops.stats["settlement_checks"], 1)
+        # The original sweep still handles requests that arrived later.
+        ops.publish_settled_rooms([ROOM])
+        self.assertEqual(self.mgr.request_status[ROOM], KVPoll.WaitingForInput)
+
+    def test_settlement_cannot_reopen_a_departed_room(self):
+        self.assertFalse(self._asks(0, 8))
+        self.mgr.request_status.pop(ROOM)
+        ops = self._stage_ops(queued=False)
+        ops.resolve(ROOM)
+        self.assertEqual(ops.stats["settlement_checks"], 0)
+        self.assertNotIn(ROOM, self.mgr.request_status)
+
+    def test_settlement_cannot_publish_without_reserved_decode_pages(self):
+        self.assertFalse(self._asks(0, 8))
+        del self.mgr._prefill.decode_addr[ROOM]
+        ops = self._stage_ops()
+        ops.resolve(ROOM)
+        self.assertEqual(self.mgr.request_status[ROOM], KVPoll.Bootstrapping)
+        self.mgr._prefill.decode_addr[ROOM] = ("10.0.0.3", 5555)
+        ops.publish_settled_rooms([ROOM])
+        self.assertEqual(self.mgr.request_status[ROOM], KVPoll.WaitingForInput)
+
+    def test_settlement_respects_abort_and_room_cleanup(self):
+        self.assertFalse(self._asks(0, 8))
+        self.mgr._aborted[ROOM] = 1.0
+        ops = self._stage_ops()
+        ops.resolve(ROOM)
+        self.assertEqual(self.mgr.request_status[ROOM], KVPoll.Bootstrapping)
+        self.mgr._aborted.clear()
+        self.mgr.request_status.pop(ROOM)
+        self.mgr._cleared_rooms = {ROOM}
+        ops.resolve(ROOM)
+        self.assertNotIn(ROOM, self.mgr.request_status)
+
     def test_an_offer_that_arrives_after_the_coverage_holds_no_room(self):
         self.channel.note_covered_prefix(ROOM, 8)
         self.assertTrue(self._asks(0, 8))
