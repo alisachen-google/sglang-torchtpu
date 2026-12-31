@@ -820,6 +820,7 @@ class RaidenPoolTransfer:
         self._thread_clients = threading.local()
         # Producer: a room's early parts, and this stage's closing part.
         self.early: dict[int, dict] = {}
+        self._logged_cut_range = False
         self.stage: dict[int, dict] = {}
         self.fence_executor = (
             concurrent.futures.ThreadPoolExecutor(
@@ -1671,9 +1672,9 @@ class RaidenPoolTransfer:
             )
             item[key].add(endpoint)
 
-    def _reply_part(self, room, part) -> None:
+    def _register_part(self, room, part) -> bool:
         if not self.replies.get(room) or room in self.failed:
-            return
+            return False
         if not part["registered"]:
             if not self._register_blocks(
                 room,
@@ -1684,12 +1685,81 @@ class RaidenPoolTransfer:
                 with_side=False,
                 start=part["start"],
             ):
-                return
+                return False
             part["registered"] = True
             if not self._owns_pages(part["full"], room):
                 # No engine reports a part this worker has no page of, and its
                 # empty registration is left to the controller (_poll_producer).
                 part["done"] = True
+        return True
+
+    def _reply_parts(self, room) -> None:
+        """Keep the first cut ready immediately. Advertise its uniform
+        successors in one frame once their individual registrations succeed.
+
+        Only the notification is shared. Each cut keeps its own ID, claim,
+        staging reservation, completion and failure handling. True early
+        parts and peers using the original wire format keep individual READYs.
+        """
+        parts = self.early.get(room, {}).get("parts", [])
+        if not parts or not self.replies.get(room) or room in self.failed:
+            return
+        self._reply_part(room, parts[0])
+        if len(parts) == 1 or room in self.failed:
+            return
+        tail = parts[1:]
+        first = tail[0]
+        width = len(first["full"])
+        if (
+            len(tail) < 2
+            or not parts[0]["cut"]
+            or not width
+            or not all(
+                peer.get("accepts_cut_ranges") is True
+                for peer in self.replies[room].values()
+            )
+            or not all(
+                part["cut"]
+                and part["index"] == i
+                and part["start"] == i * width
+                and len(part["full"]) == width
+                and part["replied"] == first["replied"]
+                for i, part in enumerate(tail, 1)
+            )
+        ):
+            for part in tail:
+                self._reply_part(room, part)
+            return
+        if first["replied"].issuperset(self.replies[room]):
+            return
+        if not all(self._register_part(room, part) for part in tail):
+            return
+        # A repeated finalize or a late consumer must not notify earlier
+        # endpoints twice. Mark each range only after sending to that endpoint.
+        payload = self._source_metadata(
+            part=first["index"],
+            start=first["start"],
+            full=width,
+            cut=True,
+            cut_count=len(tail),
+        )
+        for endpoint in self.replies[room]:
+            if endpoint in first["replied"]:
+                continue
+            self._send(
+                endpoint, [MessageTag.PIPELINE_READY, str(room).encode(), payload, b""]
+            )
+            for part in tail:
+                part["replied"].add(endpoint)
+            if not self._logged_cut_range:
+                self._logged_cut_range = True
+                logger.info(
+                    "Raiden pipeline grouped %d cut notices in one READY", len(tail)
+                )
+
+    def _reply_part(self, room, part) -> None:
+        if not self._register_part(room, part):
+            return
         payload = self._source_metadata(
             part=part["index"],
             start=part["start"],
@@ -1926,8 +1996,7 @@ class RaidenPoolTransfer:
                         room=room, endpoint=endpoint, reason=mismatch
                     )
                 return
-            for part in self.early.get(room, {}).get("parts", []):
-                self._reply_part(room, part)
+            self._reply_parts(room)
             self._reply(room)
 
     def finalize_send(self, room: int, aux_index: int | None) -> bool:
@@ -2008,8 +2077,7 @@ class RaidenPoolTransfer:
                 if late_aux:
                     self._announce_aux(room)
                 # Parts cut from a long closing transfer (_cap_closing) go first.
-                for part in self.early.get(room, {}).get("parts", []):
-                    self._reply_part(room, part)
+                self._reply_parts(room)
                 self._reply(room)
             return room not in self.failed
 
@@ -2136,6 +2204,11 @@ class RaidenPoolTransfer:
         record_trace_meta(mgr, str(room), room, len(full))
         endpoint = NetworkAddress(mgr.local_ip, mgr.rank_port).to_tcp()
         page_stripes = self._page_stripes()
+        copy_pages = self._copy_pages()
+        # The first cut and the final transfer keep their own READY.
+        # Fewer than two intervening cuts cannot benefit. A striped
+        # destination counts local pages rather than source pages.
+        ranges = not page_stripes and len(full) > 3 * copy_pages
         offload = getattr(mgr, "dram_offload_channel", None)
         consumer = json.dumps(
             dict(
@@ -2145,7 +2218,8 @@ class RaidenPoolTransfer:
                 **(dict(page_stripes=page_stripes) if page_stripes else {}),
                 prefix_len=int(prefix_len),
                 pool_count=len(self.pools),
-                max_transfer_pages=self._copy_pages(),
+                max_transfer_pages=copy_pages,
+                **({"accepts_cut_ranges": True} if ranges else {}),
                 **pool_ring_engine.consumer_fields(self),
                 # The KV offload to decode DRAM names the stored prefix it
                 # offers; that is apart from the prefix this decode holds.
@@ -2221,7 +2295,7 @@ class RaidenPoolTransfer:
                 raise ValueError(
                     "Raiden decode must use DP or the same pipeline stage count"
                 )
-            if meta.get("aux_only"):
+            if meta.get("aux_only") and "cut_count" not in meta:
                 # A stage-groups room's first-token metadata, from the last stage.
                 self._write_aux(request, msg[3])
                 request.aux_ranks.add(rank)
@@ -2231,21 +2305,50 @@ class RaidenPoolTransfer:
                     "Matching pipelines must own the same layers per stage, "
                     "in the same KV layout (SGLANG_TPU_USE_BLOCK_MAJOR_KV)"
                 )
+            if "cut_count" in meta:
+                self._receive_cut_range(request, rank, meta, msg[3])
+                return
             if meta.get("part") is None:
                 pool_side_engine.check_agreement(self, meta)
             if meta.get("stage"):
                 request.stage[rank] = meta
             elif meta.get("part") is not None:
-                part = request.parts.setdefault(
-                    int(meta["part"]), _new_transfer_state()
-                )
-                part["sources"][rank] = meta
+                index = int(meta["part"])
+                if index not in request.parts:
+                    request.parts[index] = _new_transfer_state()
+                request.parts[index]["sources"][rank] = meta
             else:
                 request.sources[rank] = meta
                 # A DP/TP decode hears every worker; of a pipeline's, only the
                 # last one holds the sampled token and the draft hidden states.
                 if mgr.pp_size > 1 or rank == workers - 1:
                     self._write_aux(request, msg[3])
+
+    @staticmethod
+    def _receive_cut_range(request, rank, meta, aux):
+        """Rebuild the same per-cut metadata before admission. Validate
+        the whole range first, leaving a nonempty closing transfer."""
+        index, start, width, count = (
+            meta.get(k) for k in ("part", "start", "full", "cut_count")
+        )
+        if (
+            meta.get("cut") is not True
+            or meta.get("stage")
+            or meta.get("aux_only")
+            or aux
+            or any(type(v) is not int for v in (index, start, width, count))
+            or width <= 0
+            or count < 2
+            or index < 1
+            or start != index * width
+            or start + count * width >= len(request.full)
+        ):
+            raise ValueError("Invalid pipeline cut range")
+        del meta["cut_count"]
+        for i in range(index, index + count):
+            if i not in request.parts:
+                request.parts[i] = _new_transfer_state()
+            request.parts[i]["sources"][rank] = dict(meta, part=i, start=i * width)
 
     def _write_aux(self, request, blob: bytes) -> None:
         mgr = self.manager
@@ -2290,8 +2393,7 @@ class RaidenPoolTransfer:
                 )
                 if skip or needs_cap:
                     self._close_again(room)
-        for part in self.early.get(room, {}).get("parts", []):
-            self._reply_part(room, part)
+        self._reply_parts(room)
         if room in self.stage:
             self._reply_stage(room)
         self._reply(room)
