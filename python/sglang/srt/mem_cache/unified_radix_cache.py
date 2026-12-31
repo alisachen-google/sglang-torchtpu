@@ -1764,6 +1764,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # instead of forking it, and the tree frees what the request still held.
         is_finished = req.finished()
         token_ids = req.full_untruncated_fill_ids[:up_to]
+        snapshot_len = len(token_ids)
 
         if self.disable:
             if is_finished:
@@ -1772,7 +1773,7 @@ class UnifiedRadixCache(BasePrefixCache):
             return
 
         kv_indices_orig = self.req_to_token_pool.req_to_token[
-            req.kv.req_pool_idx, : len(token_ids)
+            req.kv.req_pool_idx, :snapshot_len
         ]
 
         # components prepare insert data + return effective cache_len
@@ -1785,12 +1786,12 @@ class UnifiedRadixCache(BasePrefixCache):
             session_id=req.session_id,
             rotation_base=req.kv_rotation_base,
         )
-        effective_cache_len = len(token_ids)
+        effective_cache_len = snapshot_len
         for comp in self._components_tuple:
             cl = comp.prepare_for_caching_req(
                 req=req,
                 insert_params=insert_params,
-                token_ids_len=len(token_ids),
+                token_ids_len=snapshot_len,
                 is_finished=is_finished,
             )
             if cl is not None:
@@ -1799,8 +1800,13 @@ class UnifiedRadixCache(BasePrefixCache):
         for comp in self._components_tuple:
             effective_cache_len = comp.floor_cache_len(effective_cache_len)
 
+        # token_ids is already a private snapshot. Share it with the key
+        # when components kept the whole span, including the boundary token
+        # for a bigram key. A truncated key still needs exact raw storage.
         radix_key = RadixKey(
-            token_ids[:effective_cache_len],
+            token_ids
+            if effective_cache_len == snapshot_len
+            else token_ids[:effective_cache_len],
             req.extra_key,
             is_bigram=self.tree_core.is_eagle,
             cache_salt=req.cache_salt,
@@ -1827,7 +1833,15 @@ class UnifiedRadixCache(BasePrefixCache):
 
         kv_indices = kv_indices_orig[:effective_cache_len]
 
-        radix_key = radix_key.page_aligned(self.page_size)
+        # This array belongs to the checkpoint. Trim a partial page in
+        # place unless the linker still needs the unaligned snapshot.
+        # N bigrams use N + 1 raw tokens. An empty page keeps none.
+        if self.page_size > 1 and self.linker is None and type(token_ids) is array:
+            units = len(radix_key) // self.page_size * self.page_size
+            raw_end = units + int(radix_key.is_bigram and units > 0)
+            del radix_key.token_ids[raw_end:]
+        else:
+            radix_key = radix_key.page_aligned(self.page_size)
         page_aligned_len = len(radix_key)
         values = kv_indices[:page_aligned_len].to(dtype=torch.int64, copy=True)
 
@@ -1874,19 +1888,22 @@ class UnifiedRadixCache(BasePrefixCache):
             req.extra_key,
             is_bigram=self.tree_core.is_eagle,
             cache_salt=req.cache_salt,
-        ).page_aligned(self.page_size)
+        )
+        # Only a prompt split needs a second aligned token array. Session
+        # references need the logical page boundary even without a split.
+        prompt_len = len(prompt_key) // self.page_size * self.page_size
         if (
             len(self._components_tuple) == 1
             and self._components_tuple[0].component_type == BASE_COMPONENT_TYPE
-            and 0 < len(prompt_key) < len(radix_key)
+            and 0 < prompt_len < page_aligned_len
         ):
             self.insert(
                 replace(
                     insert_params,
-                    key=prompt_key,
-                    value=values[: len(prompt_key)],
-                    prev_prefix_len=len(prompt_key),
-                    inserted_len=len(prompt_key),
+                    key=prompt_key.page_aligned(self.page_size),
+                    value=values[:prompt_len],
+                    prev_prefix_len=prompt_len,
+                    inserted_len=prompt_len,
                     priority=min(
                         insert_params.priority + 1, torch.iinfo(torch.int64).max
                     ),
@@ -1946,7 +1963,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.session_refs.register_session_ref(
                     req,
                     leaf=self.finished_session_leaf(
-                        result.last_device_node, len(prompt_key)
+                        result.last_device_node, prompt_len
                     ),
                 )
 
@@ -1955,7 +1972,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if (
             not is_finished
             and result.swa_branch_inserted
-            and effective_cache_len < len(token_ids)
+            and effective_cache_len < snapshot_len
             and up_to >= len(req.origin_input_ids)
         ):
             self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
