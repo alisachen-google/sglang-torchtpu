@@ -3129,22 +3129,29 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             S["ysend"].at[r][pl.ds(kk, 1), :] = yp[r_i : r_i + 1]
 
     def _run_pipelined_p4(lo, n_p4):
-        """Dual-staged sequential ``ex_p4`` loop with both waits at loop entry.
+        """Defer the previous expert pair's output packing to this pair's W13.
 
-        Stages both ``A.w2`` and ``B.w2`` f32 outputs into disjoint ``S["acc"]`` slices
-        (``[0:16]`` for ``A``, ``[16:32]`` for ``B``) sequentially (retiring ``sl0``
-        immediately after ``A.w2`` and ``sl1`` immediately after ``B.w2``), and defers
-        both ``pack + scatter`` stages into the next iteration's ``A.w13`` and ``B.w13``
-        windows inside a single hot basic block (keeping both ``wait_expert`` calls
-        together at loop entry so the compiler emits one 768-push chain and one MXU
-        drain). At ``t == 0``, both sentinels write zeros to ``perm[ex_off[lo]]``, which
-        ``A_0`` overwrites unconditionally at ``t == 1`` (or in the epilogue when ``n_p4 == 1``).
+        The quantized path stages each quarter as eight rows, A above B, so
+        the packer can use all sublanes. W2 still retires each slot separately.
+        On the first iteration both sentinels write zeros at the first route.
+        That route is overwritten by the first real pair, including on drain.
         """
         q_w = He // 4
         a_01 = S["acc"].at[pl.ds(0, 8), pl.ds(0, q_w)]
         a_23 = S["acc"].at[pl.ds(8, 8), pl.ds(0, q_w)]
         b_01 = S["acc"].at[pl.ds(16, 8), pl.ds(0, q_w)]
         b_23 = S["acc"].at[pl.ds(24, 8), pl.ds(0, q_w)]
+
+        quarters = (a_01, a_23, b_01, b_23)
+
+        def _pack_pair(amax):
+            if c.y_quant:
+                both = _pack_y_staged_f32_pair(quarters, He, amax, c)
+                return both[:4], both[4:]
+            return (
+                _pack_y_staged_f32(a_01, a_23, He, None, c),
+                _pack_y_staged_f32(b_01, b_23, He, None, c),
+            )
 
         def _body():
             for c0 in range(0, q_w, 512):
@@ -3155,7 +3162,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 b_23[:, pl.ds(c0, 512)] = z
             init_off = rget("ex_off", lo)
             init_cnt = jnp.int32(1)
-            init_amax = jnp.zeros((4, LANE), f32) if c.y_quant else jnp.int32(0)
+            init_amax = jnp.zeros((8, LANE), f32) if c.y_quant else jnp.int32(0)
             init_sl = _slot_mod(lo)
 
             def _w13_4(slot_j, off_j, cnt_j):
@@ -3185,7 +3192,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 )
 
             def p4_step(t, st):
-                pa_off, pa_cnt, pa_amax, pb_off, pb_cnt, pb_amax, sl0 = st
+                pa_off, pa_cnt, pb_off, pb_cnt, prev_amax, sl0 = st
                 i = lo + 2 * t
                 sl1 = _slot_inc(sl0, 1)
                 with _scope("ex_wait"):
@@ -3194,62 +3201,57 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 off_a, cnt_a = rget("ex_off", i), rget("ex_cnt", i)
                 off_b, cnt_b = rget("ex_off", i + 1), rget("ex_cnt", i + 1)
                 with _scope("ex_p4"):
-                    # 1. Overlap prev_A.pack+scatter with A.w13.
-                    yp_pa = _pack_y_staged_f32(a_01, a_23, He, pa_amax, c)
+                    yp_pa, yp_pb = _pack_pair(prev_amax)
                     _scatter_p4(yp_pa, pa_off, pa_cnt)
                     hs_a = _w13_4(sl0, off_a, cnt_a)
-                    # 2. Overlap prev_B.pack+scatter with B.w13 (single BB).
-                    yp_pb = _pack_y_staged_f32(b_01, b_23, He, pb_amax, c)
                     _scatter_p4(yp_pb, pb_off, pb_cnt)
                     hs_b = _w13_4(sl1, off_b, cnt_b)
-                    # 3. Sequential A.w2 -> immediate sl0 retirement.
-                    amax_a = _fp4_qblock_w2_stage_f32(
-                        hs_a,
-                        W2.at[sl0],
-                        S["w2s"].at[sl0],
-                        a_01,
-                        a_23,
-                        He,
-                        Il,
-                        c.qblock,
-                        compute_amax=bool(c.y_quant),
-                    )
-                    issue_one_direct(i + nslot, sl0)
-                    # 4. Sequential B.w2 -> immediate sl1 retirement.
-                    amax_b = _fp4_qblock_w2_stage_f32(
-                        hs_b,
-                        W2.at[sl1],
-                        S["w2s"].at[sl1],
-                        b_01,
-                        b_23,
-                        He,
-                        Il,
-                        c.qblock,
-                        compute_amax=bool(c.y_quant),
-                    )
-                    issue_one_direct(i + nslot + 1, sl1)
-                next_amax_a = amax_a if c.y_quant else jnp.int32(0)
-                next_amax_b = amax_b if c.y_quant else jnp.int32(0)
-                return (
-                    off_a,
-                    cnt_a,
-                    next_amax_a,
-                    off_b,
-                    cnt_b,
-                    next_amax_b,
-                    _slot_inc(sl0, 2),
-                )
+                    if c.y_quant:
+                        # Keep A's f32 quarters live until B produces each one.
+                        # Release the DMA slot as soon as its weights are read.
+                        tiles_a, _ = _fp4_qblock_w2_tiles(
+                            hs_a, W2.at[sl0], S["w2s"].at[sl0], He, Il, c.qblock
+                        )
+                        issue_one_direct(i + nslot, sl0)
+                        amax = _fp4_qblock_w2_stage_f32_8row(
+                            hs_b,
+                            W2.at[sl1],
+                            S["w2s"].at[sl1],
+                            quarters,
+                            He,
+                            Il,
+                            c.qblock,
+                            compute_amax=True,
+                            first_tiles=tiles_a,
+                        )
+                        issue_one_direct(i + nslot + 1, sl1)
+                    else:
+                        for j, (hs, sl, ref01, ref23) in enumerate(
+                            ((hs_a, sl0, a_01, a_23), (hs_b, sl1, b_01, b_23))
+                        ):
+                            _fp4_qblock_w2_stage_f32(
+                                hs,
+                                W2.at[sl],
+                                S["w2s"].at[sl],
+                                ref01,
+                                ref23,
+                                He,
+                                Il,
+                                c.qblock,
+                            )
+                            issue_one_direct(i + nslot + j, sl)
+                        amax = jnp.int32(0)
+                return off_a, cnt_a, off_b, cnt_b, amax, _slot_inc(sl0, 2)
 
-            la_off, la_cnt, la_amax, lb_off, lb_cnt, lb_amax, _ = jax.lax.fori_loop(
+            la_off, la_cnt, lb_off, lb_cnt, last_amax, _ = jax.lax.fori_loop(
                 0,
                 n_p4,
                 p4_step,
-                (init_off, init_cnt, init_amax, init_off, init_cnt, init_amax, init_sl),
+                (init_off, init_cnt, init_off, init_cnt, init_amax, init_sl),
             )
             with _scope("ex_p4"):
-                yp_la = _pack_y_staged_f32(a_01, a_23, He, la_amax, c)
+                yp_la, yp_lb = _pack_pair(last_amax)
                 _scatter_p4(yp_la, la_off, la_cnt)
-                yp_lb = _pack_y_staged_f32(b_01, b_23, He, lb_amax, c)
                 _scatter_p4(yp_lb, lb_off, lb_cnt)
 
         pl.when(n_p4 > 0)(_body)
