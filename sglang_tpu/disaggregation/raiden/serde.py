@@ -112,7 +112,7 @@ class PullReq(WireMessage, omit_defaults=True):
         _require_port(self.decode_port)
 
 
-class PrefixPull(WireMessage):
+class PrefixPull(WireMessage, omit_defaults=True):
     """Ask the decode to register offered pages [first_page, first_page + num_pages),
     and with them the whole offered window of a hybrid model."""
 
@@ -125,9 +125,14 @@ class PrefixPull(WireMessage):
     # stage's endpoint for the reply. -1 from a tensor-parallel prefill.
     stage: int = -1
     reply_endpoint: str = ""
+    # Only after all peers advertised support. The span identifies the
+    # complete prefix whose final window is needed. No FULL read is issued.
+    window_only: bool = False
 
     def __post_init__(self) -> None:
         require_non_negative(self.room, "room")
+        if self.window_only and (self.stage < 0 or self.first_page != 0):
+            raise ValueError("A window-only pull needs a complete stage prefix")
         require_non_negative(self.first_page, "first_page")
         if self.num_pages < 1:
             raise ValueError(f"invalid num_pages: expected >= 1, got {self.num_pages}")
@@ -140,7 +145,7 @@ class PrefixReady(WireMessage, omit_defaults=True):
 
     TAG: ClassVar[bytes] = MessageTag.PREFIX_READY
     room: int
-    # uuid 0 is a refusal: the prefill computes the prompt.
+    # The requested pool needs a nonzero UUID. Window-only replies use swa_uuid.
     uuid: int
     endpoint: str
     # The window pages' registration on the decode's SWA host pool; uuid 0 on
@@ -157,6 +162,7 @@ class PrefixReady(WireMessage, omit_defaults=True):
     # registered, under ``uuid`` and ``swa_uuid`` and at the same page ids.
     draft_endpoint: str = ""
     draft_swa_endpoint: str = ""
+    window_only: bool = False
 
     def __post_init__(self) -> None:
         require_non_negative(self.room, "room")

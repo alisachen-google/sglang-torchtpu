@@ -589,11 +589,7 @@ class TestAHybridModel(_PairCase):
         self._nothing_left(pair)
         self.assertEqual((landing.store.used_pages, landing.store.used_windows), (4, 1))
 
-    def test_full_pages_without_their_window_do_not_cover_the_offer(self):
-        """The prefill holds every full page of the offered prefix and lost
-        the window that ends there: the request cannot resume at that length
-        by itself, so the offer is not dropped and the recall brings the full
-        pages and the window, as before."""
+    def _missing_window(self):
         pair, leaves = self._stored_and_returning()
         for stage, leaf in zip(pair.stages, leaves):
             data = leaf.component_data[ComponentType.SWA]
@@ -603,10 +599,60 @@ class TestAHybridModel(_PairCase):
             data.host_value = None
         pair.ring_step(1)
         self.assertEqual([s.channel._covered_pages[7] for s in pair.stages], [0, 0])
+        return pair
+
+    def test_full_pages_without_a_window_recall_only_the_window(self):
+        pair = self._missing_window()
+        used = [s.host.used for s in pair.stages]
         self._asks(pair, 7, pair.stages)
         self.assertEqual(self._held(pair), [True, True])
         pair.ring_step(2 * LAG + 4, ready={"rid-7"})
         self.assertEqual(self._filtered(pair), [0, 0])
+        for i, stage in enumerate(pair.stages):
+            pull = stage.extension.recall._pulls[7]
+            self.assertEqual(pull.read_ids, ["7#pxs"])
+            self.assertIsNone(pull.indices)
+            self.assertEqual(stage.host.used, used[i])
+            full = pair.decode.extension.landing._pools.transfer(i)
+            self.assertFalse(full.registrations)
+            self.assertEqual(host_hit(stage.cache, list(range(4 * self.PAGE))), 0)
+        pair.stage_transfers("received")
+        pair.decode_transfers("sent")
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for i, stage in enumerate(pair.stages):
+            stats = stage.extension.recall.stats
+            self.assertEqual(stats["window_repairs"], 1)
+            self.assertEqual(stats["saved_full_pages"], 4)
+            self.assertEqual(stage.extension.workers.recall.stats["pulled_pages"], 0)
+            self.assertEqual(stage.host.used, used[i])
+            self.assertEqual(stage.swa_host.used, self.WINDOW)
+            self.assertEqual(
+                host_hit(stage.cache, list(range(4 * self.PAGE))), 4 * self.PAGE
+            )
+        self._left_bootstrap(pair)
+
+    def test_no_window_is_published_after_the_full_path_was_evicted(self):
+        pair = self._missing_window()
+        self._asks(pair, 7, pair.stages)
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for stage in pair.stages:
+            self.assertTrue(stage.extension.recall._pulls[7].window_only)
+            stage.cache.evict_host(4 * self.PAGE, FULL)
+        pair.stage_transfers("received")
+        pair.decode_transfers("sent")
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for stage in pair.stages:
+            self.assertEqual(stage.swa_host.used, 0)
+            self.assertEqual(stage.extension.recall.stats["window_stale"], 1)
+            self.assertNotIn(7, stage.extension.recall._pins)
+            self.assertEqual(host_hit(stage.cache, list(range(4 * self.PAGE))), 0)
+        self._left_bootstrap(pair)
+
+    def test_one_stage_without_support_keeps_the_original_pull(self):
+        pair = self._missing_window()
+        self._asks(pair, 7, pair.stages)
+        pair.stages[-1].channel._window_peers.clear()
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
         for stage in pair.stages:
             self.assertEqual(
                 sorted(stage.extension.recall._pulls[7].read_ids), ["7#px", "7#pxs"]

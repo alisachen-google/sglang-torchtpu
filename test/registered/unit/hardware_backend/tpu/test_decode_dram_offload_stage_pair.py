@@ -1299,6 +1299,73 @@ class TestHybridModelWithAWindowedDraftBehindEightRanks(CustomTestCase):
         self.assertEqual(landing.stats["held"], 1)
         self.assertEqual(pair.holds(), ([False] * self.STAGES, False))
 
+    def _window_repair(self):
+        pair = self._pair()
+        self._announce(pair)
+        self._push(pair)
+        self._store(pair)
+        for stage in pair.stages:
+            leaf = next(iter(stage.cache.tree_core.root_node.children.values()))
+            while leaf.children:
+                leaf = next(iter(leaf.children.values()))
+            data = leaf.component_data[ComponentType.SWA]
+            stage.cache.components[ComponentType.SWA].free_host_values(
+                [data.host_value]
+            )
+            data.host_value = None
+            self.assertEqual(host_hit(stage.cache, self.SESSION), 0)
+        tokens = self.SESSION + list(range(1000, 1000 + self.PAGE))
+        reqs = pair.request(7, tokens)
+        pair.decode.queue.queue.append(SimpleNamespace(req=reqs[0]))
+        pair.decode_offers(7, self.SESSION)
+        pair.decode_asks_for(7)
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for index, stage in enumerate(pair.stages):
+            self.assertFalse(pair.decode_pool(index).registrations)
+            self.assertFalse(stage.host.transfer.reads)
+            self.assertEqual(stage.host.used, len(self.SESSION))
+            self.assertEqual(
+                sorted(stage.extension.recall._pulls[7].read_ids),
+                sorted(["7#pxs"] + ["7#pxd"] * (index == self.LAST)),
+            )
+            stage.swa_host.transfer.complete("received")
+
+        # The final stage's windowed draft has not landed. Nothing is visible
+        # to the scheduler, including on the preceding stages.
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        self.assertNotIn((0, ["rid-7"]), pair.popped)
+        for stage in pair.stages:
+            self.assertEqual(host_hit(stage.cache, self.SESSION), 0)
+        return pair
+
+    def test_only_the_window_and_its_draft_gate_all_eight_stages(self):
+        pair = self._window_repair()
+        last = pair.stages[self.LAST]
+        (swa,) = last.swa_host.transfer.reads.values()
+        (draft,) = last.draft_swa.transfer.reads.values()
+        for field in ("local_block_ids", "remote_block_ids", "uuid"):
+            self.assertEqual(draft[field], swa[field])
+        last.draft_swa.transfer.complete("received")
+        pair.decode_transfers("sent")
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for index, stage in enumerate(pair.stages):
+            self.assertEqual(host_hit(stage.cache, self.SESSION), len(self.SESSION))
+            self.assertEqual(stage.extension.recall.stats["window_repairs"], 1)
+            self.assertIn((index, ["rid-7"]), pair.popped)
+
+    def test_a_failed_draft_releases_every_window_and_preserves_full(self):
+        pair = self._window_repair()
+        pair.stages[self.LAST].draft_swa.transfer.complete("failed")
+        pair.decode_transfers("sent")
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for index, stage in enumerate(pair.stages):
+            self.assertEqual(host_hit(stage.cache, self.SESSION), 0)
+            self.assertEqual(stage.swa_host.used, 0)
+            self.assertEqual(stage.host.used, len(self.SESSION))
+            self.assertEqual(stage.extension.workers.recall.stats["failed"], 1)
+            self.assertNotIn(7, stage.extension.recall._pins)
+            self.assertIn((index, ["rid-7"]), pair.popped)
+
     def test_every_draft_sidecar_a_stage_may_have_fits_its_announcement(self):
         """Whatever sidecars the stages have: a draft's own KV, its window,
         both, on one stage or on all."""
