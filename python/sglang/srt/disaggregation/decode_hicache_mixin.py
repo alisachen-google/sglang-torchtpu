@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, List, Optional
 import torch
 
 from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.base.conn import try_poll_batch
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestOutcome,
     InitLoadBackParams,
@@ -205,8 +206,17 @@ class HiCacheRestoreGatedKVReceiver:
             raise RuntimeError("The wrapped drain-gated receiver has no drained()")
         return bool(drained())
 
+    @staticmethod
+    def poll_batch(pollers) -> Optional[List[KVPoll]]:
+        results = try_poll_batch([p.decode_req.kv_receiver for p in pollers])
+        if results is None:
+            return None
+        return [p._gate(result) for p, result in zip(pollers, results)]
+
     def poll(self) -> KVPoll:
-        poll = self.decode_req.kv_receiver.poll()
+        return self._gate(self.decode_req.kv_receiver.poll())
+
+    def _gate(self, poll: KVPoll) -> KVPoll:
         if poll == KVPoll.Success:
             restore_status = self.decode_req.hicache_restore_status
             if restore_status == HiCacheRestoreResult.PENDING:

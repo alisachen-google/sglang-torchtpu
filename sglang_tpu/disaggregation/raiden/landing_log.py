@@ -59,8 +59,14 @@ class LandingCounters:
         # thread that polls the pipeline transfer.
         self._lock = threading.Lock()
         self._last = time.monotonic()
+        self.shared_drain_count = 0
         for name in (*_DECODE_COUNTS, *_PREFILL_COUNTS):
             setattr(self, name, 0)
+
+    def shared_drains(self, count: int) -> None:
+        """Registered waiters that reused the current group's engine drain."""
+        with self._lock:
+            self.shared_drain_count += count
 
     def transfer(self, pages: int) -> None:
         """A native transfer of ``pages`` pages landed on the decode."""
@@ -103,12 +109,17 @@ class LandingCounters:
         )
         with self._lock:
             counts = [getattr(self, name) for name in names]
-            if not any(counts):
+            shared = 0 if producer else self.shared_drain_count
+            if not any(counts) and not shared:
                 return
+            self.shared_drain_count -= shared
             self._last = time.monotonic()
             for name in names:
                 setattr(self, name, 0)
-        logger.info(line, *counts)
+        if any(counts):
+            logger.info(line, *counts)
+        if shared:
+            logger.info("[raiden-poll] shared_drains=%d", shared)
 
 
 # One per process, so one per rank.

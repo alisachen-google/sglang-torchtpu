@@ -12,9 +12,15 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation import utils
+from sglang.srt.disaggregation.base.conn import KVPoll, try_poll_batch
+from sglang.srt.disaggregation.decode_hicache_mixin import (
+    HiCacheRestoreGatedKVReceiver,
+    HiCacheRestoreResult,
+)
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang_tpu.disaggregation.raiden import landing_log
 from sglang_tpu.disaggregation.raiden.common import get_raiden_kv_caches
 from sglang_tpu.disaggregation.raiden.conn import RaidenKVManager
 from sglang_tpu.disaggregation.raiden.host_pool import (
@@ -38,6 +44,7 @@ from sglang_tpu.disaggregation.raiden.pool_transfer import (
     pool_manifest,
     warn_if_staging_exceeds_premapped,
 )
+from sglang_tpu.disaggregation.raiden.receiver import RaidenKVReceiver
 from sglang_tpu.disaggregation.raiden.serde import MessageTag, RoomFailed
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -236,6 +243,223 @@ def receive(rank=0, pp_size=8, full=(20, 21), swa=(30,)):
         sources={rank: metadata},
         deadline=time.monotonic() + 120,
     )
+
+
+class TestPipelinePollGroup(unittest.TestCase):
+    def setUp(self):
+        pipe = self.pipe = transfer(attn_tp_size=8)
+        mgr = self.mgr = RaidenKVManager.__new__(RaidenKVManager)
+        vars(mgr).update(vars(pipe.manager))
+        pipe.manager = mgr
+        mgr._pipeline = pipe
+        mgr.dram_offload_channel = None
+        mgr._completed_send, mgr._completed_recv, mgr._native_failed = (
+            set(),
+            set(),
+            set(),
+        )
+        mgr._swa_engine = mgr._draft_engine = mgr._state_engine = None
+        mgr.chunked_transfer = False
+        mgr._status_lock = threading.Lock()
+        mgr.request_status = {}
+        mgr.waiting_timeout = 120.0
+        mgr.last_announcement_age = lambda room: None
+        self.engine = Mock(return_value=_polled())
+        pipe.engine = SimpleNamespace(poll_stats_with_details=self.engine)
+        pipe.side = None
+        self.rs = []
+        for room in range(1, 5):
+            req = receive()
+            req.sources.clear()
+            pipe.receives[room] = req
+            mgr.request_status[room] = KVPoll.WaitingForInput
+            receiver = RaidenKVReceiver.__new__(RaidenKVReceiver)
+            receiver.kv_mgr = mgr
+            receiver.bootstrap_room = room
+            receiver.init_time = time.time()
+            receiver._started = False
+            receiver.conclude_state = None
+            self.rs.append(receiver)
+
+    def test_one_fresh_drain_per_nonterminal_group(self):
+        self.rs[0].conclude_state = KVPoll.Success
+        expected = [KVPoll.Success] + [KVPoll.WaitingForInput] * 3
+        self.mgr.dram_offload_channel = Mock()
+        with patch.object(landing_log, "COUNTERS", landing_log.LandingCounters()):
+            for count in (1, 2):
+                self.assertEqual(try_poll_batch(self.rs), expected)
+                self.assertEqual(self.engine.call_count, count)
+                self.assertEqual(landing_log.COUNTERS.shared_drain_count, 2 * count)
+                self.assertEqual(
+                    self.mgr.dram_offload_channel.drain_host_reads.call_count, count
+                )
+        for r in self.rs:
+            r.conclude_state = KVPoll.Success
+        self.assertEqual(try_poll_batch(self.rs), [KVPoll.Success] * 4)
+        self.assertEqual(self.engine.call_count, 2)
+
+    def test_no_shortcut_after_announcement_or_admission(self):
+        check = self.pipe.awaiting_first_source
+        self.assertTrue(check(2))
+        for key, value in (
+            ("ranks", set()),
+            ("sources", {0: {}}),
+            ("stage", {1: {}}),
+            ("aux_ranks", {1}),
+            ("parts", {0: {}}),
+            ("expected_parts", 0),
+            ("twins", {(): {}}),
+            ("rings", {(): {}}),
+            ("groups", {0: {}}),
+            ("accepted", True),
+            ("future", concurrent.futures.Future()),
+            ("armed_until", time.monotonic() + 1),
+            ("admitted_keys", {2}),
+        ):
+            with self.subTest(field=key):
+                req = self.pipe.receives[2]
+                original = getattr(req, key)
+                setattr(req, key, value)
+                self.assertFalse(check(2))
+                setattr(req, key, original)
+        for state in (self.pipe.failed, self.pipe.done_recv, self.pipe.cleared):
+            state.add(2)
+            self.assertFalse(check(2))
+            state.remove(2)
+        self.mgr._aborted[2] = time.time()
+        self.assertFalse(check(2))
+        self.assertFalse(check(99))
+
+    def test_arrival_after_snapshot_cannot_start_a_read(self):
+        original = self.pipe.awaiting_first_source
+
+        def announce(room):
+            waiting = original(room)
+            if room == 2:
+                self.pipe.receives[2].sources = receive().sources
+            return waiting
+
+        self.mgr.maybe_start_pull = Mock(return_value=False)
+        with patch.object(self.pipe, "awaiting_first_source", announce):
+            self.assertEqual(try_poll_batch(self.rs), [KVPoll.WaitingForInput] * 4)
+        self.mgr.maybe_start_pull.assert_called_once_with(1)
+        self.mgr.maybe_start_pull.reset_mock()
+        try_poll_batch(self.rs)
+        self.assertEqual(self.engine.call_count, 3)
+        self.assertEqual(
+            [call.args[0] for call in self.mgr.maybe_start_pull.call_args_list], [1, 2]
+        )
+
+    def test_fresh_drain_on_expiry_heartbeat_and_native_failure(self):
+        expired, lost, failed = self.rs[1:]
+        expired.init_time -= self.mgr.waiting_timeout + 1
+        expired._check_waiting_timeout = Mock(return_value=KVPoll.Failed)
+        self.mgr.request_status[3] = KVPoll.Failed
+        self.mgr._failed.add("4")
+        for r in (expired, lost, failed):
+            r._conclude_failed = Mock(return_value=KVPoll.Failed)
+        self.assertEqual(
+            try_poll_batch(self.rs), [KVPoll.WaitingForInput] + [KVPoll.Failed] * 3
+        )
+        self.assertEqual(self.engine.call_count, 4)
+        expired._check_waiting_timeout.assert_called_once()
+        expired._conclude_failed.assert_called_once_with()
+        lost._conclude_failed.assert_called_once_with(notify=False)
+        failed._conclude_failed.assert_called_once_with()
+
+    def test_gated_transfer_and_active_rooms(self):
+        self.rs[1]._started = True
+        self.mgr.request_status[2] = KVPoll.Transferring
+        self.rs[2].conclude_state = self.rs[3].conclude_state = KVPoll.Success
+
+        def gated(r, state):
+            return HiCacheRestoreGatedKVReceiver(
+                SimpleNamespace(kv_receiver=r, hicache_restore_status=state)
+            )
+
+        states = [HiCacheRestoreResult.READY] * 2 + [
+            HiCacheRestoreResult.PENDING,
+            HiCacheRestoreResult.FAILED,
+        ]
+        wrapped = [gated(r, s) for r, s in zip(self.rs, states)]
+        self.assertEqual(
+            try_poll_batch(wrapped),
+            [
+                KVPoll.WaitingForInput,
+                KVPoll.Transferring,
+                KVPoll.Transferring,
+                KVPoll.Failed,
+            ],
+        )
+        self.assertEqual(self.engine.call_count, 2)
+
+    def test_stale_timeout_check_cannot_beat_completed_io(self):
+        expired = self.rs[1]
+        expired.init_time -= self.mgr.waiting_timeout + 1
+        expired._check_waiting_timeout = Mock(side_effect=AssertionError)
+
+        def drain():
+            if self.engine.call_count == 2:
+                self.mgr._completed_recv.add("2")
+            return _polled()
+
+        self.engine.side_effect = drain
+        self.assertEqual(try_poll_batch(self.rs)[1], KVPoll.Success)
+        self.assertEqual(self.engine.call_count, 2)
+        expired._check_waiting_timeout.assert_not_called()
+
+    def test_no_skipped_handshake_and_nonbatch_restore(self):
+        self.rs[1].init_time = None
+        self.rs[1]._check_handshake_timeout = Mock(return_value=None)
+        try_poll_batch(self.rs)
+        self.assertEqual(self.engine.call_count, 2)
+        self.rs[1]._check_handshake_timeout.assert_called_once()
+        plain = SimpleNamespace(poll=Mock(return_value=KVPoll.Success))
+        wrapper = HiCacheRestoreGatedKVReceiver(
+            SimpleNamespace(
+                kv_receiver=plain, hicache_restore_status=HiCacheRestoreResult.PENDING
+            )
+        )
+        self.assertIsNone(try_poll_batch([wrapper, wrapper]))
+        plain.poll.assert_not_called()
+        self.assertEqual(wrapper.poll(), KVPoll.Transferring)
+
+    def test_bad_batch_does_not_silently_drop_a_room(self):
+        class Incomplete:
+            @staticmethod
+            def poll_batch(receivers):
+                return [KVPoll.WaitingForInput]
+
+        with self.assertRaisesRegex(RuntimeError, "one KV poll result"):
+            try_poll_batch([Incomplete(), Incomplete()])
+
+    def test_scalar_fallback_and_failure_injection(self):
+        class Other(RaidenKVReceiver):
+            pass
+
+        other = Other.__new__(Other)
+        for group in ([], self.rs[:1], [other] * 2, [self.rs[0], other], iter(self.rs)):
+            self.assertIsNone(try_poll_batch(group))
+        self.rs[1].kv_mgr = object()
+        self.assertIsNone(try_poll_batch(self.rs))
+        self.rs[1].kv_mgr = self.mgr
+        with patch.object(
+            utils.envs.SGLANG_TEST_DISAGG_FAILURE_PROB, "get", return_value=1.0
+        ):
+            self.assertEqual(
+                utils._poll_with_failure_injection(self.rs), [KVPoll.Failed] * 4
+            )
+        self.assertEqual(self.engine.call_count, 0)
+        with patch.object(
+            utils.envs.SGLANG_TEST_DISAGG_FAILURE_PROB, "get", return_value=0.0
+        ):
+            self.assertEqual(
+                utils._poll_with_failure_injection(self.rs),
+                [KVPoll.WaitingForInput] * 4,
+            )
+        self.assertEqual(self.engine.call_count, 1)
+        self.mgr._pipeline = None
+        self.assertIsNone(try_poll_batch(self.rs))
 
 
 class TestStorageLayout(unittest.TestCase):

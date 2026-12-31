@@ -147,6 +147,24 @@ class KVPoll:
     Success = 4
 
 
+def try_poll_batch(pollers) -> Optional[List[KVPoll]]:
+    """Let a homogeneous group share transport work within one poll.
+
+    Opt in on the concrete class only: a subclass that overrides poll() may
+    add a readiness gate of its own. Return None before doing any work when
+    ordered, per-object polling is required.
+    """
+    if not isinstance(pollers, (list, tuple)) or len(pollers) < 2:
+        return None
+    cls = type(pollers[0])
+    if "poll_batch" not in vars(cls) or any(type(p) is not cls for p in pollers):
+        return None
+    results = cls.poll_batch(pollers)
+    if results is not None and len(results) != len(pollers):
+        raise RuntimeError("Expected one KV poll result per request")
+    return results
+
+
 class BaseKVManager(ABC):
     """Base class for managing transfer states"""
 

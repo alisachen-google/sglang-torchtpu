@@ -31,6 +31,7 @@ import torch.distributed as dist
 
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width, is_deepseek_dsa
 from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.base.conn import try_poll_batch
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.parallel_state import GroupCoordinator
@@ -308,6 +309,9 @@ def _poll_with_failure_injection(pollers) -> List[int]:
             int(KVPoll.Failed) if random.random() < failure_prob else int(poller.poll())
             for poller in pollers
         ]
+    results = try_poll_batch(pollers)
+    if results is not None:
+        return [int(value) for value in results]
     return [int(poller.poll()) for poller in pollers]
 
 
