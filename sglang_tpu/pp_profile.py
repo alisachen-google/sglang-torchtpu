@@ -8,7 +8,11 @@ import torch
 from sglang.srt.layers.aux_hidden_states import AUX_HIDDEN_STATES_PROXY_KEY
 from sglang.srt.model_executor.forward_batch_info import ForwardMode, PPProxyTensors
 from sglang_tpu.envs import envs as tpu_envs
-from sglang_tpu.pp_wave import pp_aux_counts, pp_transfer_hidden_size
+from sglang_tpu.pp_wave import (
+    pp_aux_counts,
+    pp_transfer_hidden_size,
+    uses_merged_pp_stream,
+)
 
 
 @contextmanager
@@ -124,10 +128,9 @@ def set_profile_inputs(policy, batch, args, kwargs, tokens, prefix):
                 dtype=dtype,
             ).to(device)
 
-        proxy = {
-            "hidden_states": randn(transfer_size, transfer_dtype),
-            "residual": randn(transfer_size, transfer_dtype),
-        }
+        proxy = {"hidden_states": randn(transfer_size, transfer_dtype)}
+        if not (buffered and uses_merged_pp_stream(runner.model)):
+            proxy["residual"] = randn(transfer_size, transfer_dtype)
         # Serving hands the aux capture slots on with the activations, so
         # the profiled chunk must carry them too.
         num_aux, _ = pp_aux_counts(

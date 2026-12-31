@@ -504,6 +504,11 @@ def num_relayed_aux_slots(config: SpecAuxHiddenStateConfig, model: nn.Module) ->
     return len(layer_ids)
 
 
+def uses_merged_pp_stream(model: Any) -> bool:
+    """Whether a model takes the buffered stream without a separate zero residual."""
+    return getattr(model, "pp_merged_stream", False) is True
+
+
 def pp_aux_counts(
     config: SpecAuxHiddenStateConfig, model: nn.Module, *, buffered: bool
 ) -> tuple[int, int]:

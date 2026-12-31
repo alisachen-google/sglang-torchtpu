@@ -206,6 +206,7 @@ class TestProfileInputs(CustomTestCase):
             pp_transfer_dtype=torch.float32,
             relays_pp_aux_hidden_states=True,
             compact_buffered_dflash_relay=True,
+            pp_merged_stream=True,
             start_layer=5,
             end_layer=9,
         )
@@ -224,6 +225,7 @@ class TestProfileInputs(CustomTestCase):
                 policy, batch, (), {"pp_proxy_tensors": None}, 7, 12
             )
         tensors = kwargs["pp_proxy_tensors"].tensors
+        self.assertNotIn("residual", tensors)
         self.assertEqual(tensors[AUX_HIDDEN_STATES_PROXY_KEY].shape, (8, 16))
         self.assertEqual(tensors[AUX_HIDDEN_STATES_PROXY_KEY].dtype, torch.bfloat16)
 

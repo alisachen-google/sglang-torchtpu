@@ -17,8 +17,8 @@ to sglang's per-stage scheduler loops.
 
 What travels is what the wave carries: the hidden states plus any residual
 in the transfer dtype, plus the aux capture slots of Eagle3 or DFlash/DSpark
-in their own dtype. The next stage starts from that sum and a zero residual,
-one kept per padded row count.
+in their own dtype. Models that accept a merged stream start directly from
+that sum. Other models also receive a zero residual kept per padded row count.
 
 Every stage runs the same micro-batches in the same order, so a count of
 transfers kept by each process numbers them alike on every stage: the
@@ -189,6 +189,7 @@ def hbm_reserve_bytes(
     depth: int,
     zero_residual_rows: int,
     recv_aux: int | None = None,
+    merged_stream: bool = False,
     aux_hidden: int | None = None,
 ) -> int:
     """An upper bound on the device memory the buffered hand-off of stage
@@ -196,8 +197,8 @@ def hbm_reserve_bytes(
     to _MAX_RECEIVES posted receives. Outgoing: up to ``depth`` transfers
     queued for sending plus the one end_iteration builds while it waits for
     room. Each is one transfer of every carried tensor at ``max_rows`` rows.
-    Zero residuals: one per padded row count, ``zero_residual_rows`` rows in
-    all, the residual a forward takes next to what it received. The first
+    Models that take a separate residual use one zero tensor per padded row
+    count, ``zero_residual_rows`` rows in all. The first
     stage posts no receives, so it holds neither landing buffers nor zero
     residuals; the last stage sends nothing, so it holds no outgoing
     transfers. Each stage reserves its own bound: the KV capacity is the
@@ -219,7 +220,11 @@ def hbm_reserve_bytes(
     sends = rank < size - 1
     landing = _MAX_RECEIVES * transfer(recv_aux) if receives else 0
     outgoing = (depth + 1) * transfer(num_aux) if sends else 0
-    zero = zero_residual_rows * hidden * dtype.itemsize if receives else 0
+    zero = (
+        zero_residual_rows * hidden * dtype.itemsize
+        if receives and not merged_stream
+        else 0
+    )
     return landing + outgoing + zero
 
 
@@ -242,6 +247,7 @@ class PPBufferedHandoff:
         hidden: int,
         num_aux: int,
         recv_aux: int | None = None,
+        merged_stream: bool = False,
         dtype: torch.dtype,
         device: torch.device,
         aux_dtype: torch.dtype | None = None,
@@ -267,6 +273,7 @@ class PPBufferedHandoff:
         self.next = self.pp_ranks[self.rank + 1] if self.rank < self.last else None
         self.hidden = int(hidden)
         self.num_aux = int(num_aux)
+        self.merged_stream = merged_stream
         self.recv_aux = self.num_aux if recv_aux is None else int(recv_aux)
         if not 0 <= self.recv_aux <= self.num_aux:
             raise ValueError("invalid pipeline draft capture counts")
@@ -616,9 +623,10 @@ class PPBufferedHandoff:
     def unpack(
         self, received: tuple[torch.Tensor, ...], rows: int
     ) -> dict[str, torch.Tensor]:
-        """The forward's inputs: the sum arrives as the hidden states, the
-        residual is zero."""
-        tensors = {HIDDEN_STATES: received[0], RESIDUAL: self._zero_residual(rows)}
+        """The received hidden states already include the sender's residual."""
+        tensors = {HIDDEN_STATES: received[0]}
+        if not self.merged_stream:
+            tensors[RESIDUAL] = self._zero_residual(rows)
         if self.recv_aux:
             tensors[AUX_HIDDEN_STATES_PROXY_KEY] = received[1]
         return tensors
@@ -782,6 +790,7 @@ class PPBufferedHandoff:
             hidden=self.hidden,
             num_aux=self.num_aux,
             recv_aux=self.recv_aux,
+            merged_stream=self.merged_stream,
             dtype=self.dtype,
             aux_dtype=self.aux_dtype,
             depth=self.depth,
@@ -826,6 +835,7 @@ class PPBufferedHandoff:
                         (rows, self.hidden), dtype=self.dtype, device=self.device
                     )
                     for key in self.KEYS
+                    if not self.merged_stream or key != RESIDUAL
                 }
                 if self.num_aux:
                     zeros[AUX_HIDDEN_STATES_PROXY_KEY] = torch.zeros(
@@ -904,6 +914,7 @@ def build_pp_buffered_handoff(
     hidden: int,
     num_aux: int = 0,
     recv_aux: int | None = None,
+    merged_stream: bool = False,
     dtype: torch.dtype,
     aux_dtype: torch.dtype | None = None,
     aux_hidden: int | None = None,
@@ -921,6 +932,7 @@ def build_pp_buffered_handoff(
         hidden=hidden,
         num_aux=num_aux,
         recv_aux=recv_aux,
+        merged_stream=merged_stream,
         dtype=dtype,
         aux_dtype=aux_dtype,
         aux_hidden=aux_hidden,
@@ -940,7 +952,7 @@ def build_pp_buffered_handoff(
         )
     logger.info(
         "buffered hand-off stage %d/%d: point-to-point hand-off from %s to %s, "
-        "depth %d, receives widths %s, carries widths %s in %s, up to %d rows",
+        "depth %d, receives widths %s, carries widths %s in %s, up to %d rows, merged stream %s",
         rank,
         size,
         handoff.prev,
@@ -950,5 +962,6 @@ def build_pp_buffered_handoff(
         handoff.widths,
         handoff.dtypes,
         max_rows,
+        handoff.merged_stream,
     )
     return handoff

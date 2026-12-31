@@ -90,7 +90,11 @@ from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
 from sglang_tpu.host_padding import (
     ordinary_compiled_forward,
 )
-from sglang_tpu.pp_wave import pp_aux_counts, pp_transfer_hidden_size
+from sglang_tpu.pp_wave import (
+    pp_aux_counts,
+    pp_transfer_hidden_size,
+    uses_merged_pp_stream,
+)
 
 logger = get_logger(__name__)
 
@@ -259,7 +263,7 @@ def _materialize_out(out: Any, attn_backend: Any, token_to_kv_pool: Any) -> None
                 tensors.append(value)
 
     if isinstance(out, PPProxyTensors):
-        # A non-final pipeline stage returns its hidden states and residual.
+        # A non-final pipeline stage returns its hidden states and optional residual.
         tensors.extend(
             value for value in out.tensors.values() if isinstance(value, torch.Tensor)
         )
@@ -1161,7 +1165,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
     def _pp_warmup_kwargs(self, num_tokens: int) -> dict[str, Any]:
         """The ``pp_proxy_tensors`` kwarg a non-first pipeline stage warms up with.
 
-        The proxy carries the previous stage's hidden states and residual at the
+        The proxy carries the previous stage's hidden states and optional residual at the
         padded token bucket, in the model's PP dtype (or its compute dtype by
         default), on the device; the first stage gets no proxy.
         """
@@ -1190,14 +1194,15 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             )
             return buffer if buffered else buffer[: shape[0]]
 
-        proxy = {
-            "hidden_states": zeros((num_tokens, transfer_size), transfer_dtype),
-            "residual": zeros((num_tokens, transfer_size), transfer_dtype),
-        }
+        proxy = {"hidden_states": zeros((num_tokens, transfer_size), transfer_dtype)}
+        if not (buffered and uses_merged_pp_stream(self.model_runner.model)):
+            proxy["residual"] = zeros((num_tokens, transfer_size), transfer_dtype)
         # Serving hands the aux capture slots on with the activations, so
         # trace them too or the graph signature differs from the real one.
         num_aux, _ = pp_aux_counts(
-            self.model_runner.spec_aux_config, self.model_runner.model, buffered=buffered
+            self.model_runner.spec_aux_config,
+            self.model_runner.model,
+            buffered=buffered,
         )
         if num_aux:
             proxy[AUX_HIDDEN_STATES_PROXY_KEY] = zeros(
