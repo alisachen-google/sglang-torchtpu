@@ -27,6 +27,10 @@ How: the cache's entry points are wrapped once; with SGLANG_CACHE_WAIT_DIAG=1 (r
      not yet acked filled the window), no_copy_ahead, other (the walk reached it and
      queued no copy: no host room, a stale SWA window, or only component state was
      missing). Read from host-side tree and window state only. Nothing else changes.
+     Count reclaimed FULL host duplicates by device leaf status at release.
+     Match later backup commits by node, device-index identity and length.
+     The disjoint time buckets describe delay from reclaim to rewrite.
+     AFTER UnifiedTreeCore._release_full_host_duplicate / commit_backup.
      AROUND UnifiedRadixCache.evict / init_load_back / load_back / loading_check /
      check_hicache_events / writing_check(write_back=True) / backup_node_for_write_back
      and WriteBackCopyAhead.wait_for_acks / refill / _keep_copied. Installed after the copy-ahead hooks, so the
@@ -36,9 +40,11 @@ Remove when: the wait has a breakdown in the stage log itself.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import time
+import weakref
 
 logger = logging.getLogger(__name__)
 
@@ -225,6 +231,72 @@ def _timed(name: str, fn, *, only_if=None, tokens_of=None):
     return wrapper
 
 
+def _install_reclaim_diag(core_cls) -> None:
+    """Count FULL host duplicates and exact device-to-host rewrites.
+
+    Keep weak references only. A split can change the extent or replace the
+    device indices. Omit that ambiguous case instead of charging a new path
+    for an old reclaim. A commit marks logical traffic, not a completed DMA.
+    """
+    from sglang.srt.mem_cache.unified_cache.components import BASE_COMPONENT_TYPE
+
+    if getattr(core_cls, "_tpu_reclaim_diag", False):
+        return
+    release = getattr(core_cls, "_release_full_host_duplicate", None)
+    commit = getattr(core_cls, "commit_backup", None)
+    if release is None or commit is None:
+        return
+
+    reclaimed = weakref.WeakKeyDictionary()
+
+    @functools.wraps(release)
+    def observe_release(core, node, *args, **kwargs):
+        result = release(core, node, *args, **kwargs)
+        if _enabled():
+            try:
+                data = node.component_data[BASE_COMPONENT_TYPE]
+                if data.host_value is None and data.value is not None:
+                    tokens = len(data.value)
+                    kind = "leaf" if node in core.evictable_device_leaves else "other"
+                    reclaimed[node] = (
+                        weakref.ref(data.value),
+                        tokens,
+                        kind,
+                        time.monotonic(),
+                    )
+                    _STATS.add_tokens(f"reclaim_{kind}", tokens)
+            except Exception:  # a diagnostic must never affect a completed free
+                pass
+        return result
+
+    @functools.wraps(commit)
+    def observe_commit(core, node_id, host_indices, *args, **kwargs):
+        result = commit(core, node_id, host_indices, *args, **kwargs)
+        if _enabled():
+            try:
+                tokens = len(host_indices)
+                if tokens:
+                    node = core.node_by_id(node_id)
+                    prior = reclaimed.pop(node, None)
+                    if prior is not None:
+                        ref, size, kind, start = prior
+                        value = node.component_data[BASE_COMPONENT_TYPE].value
+                        if value is not None and value is ref() and size == tokens:
+                            _STATS.add_tokens(f"rewrite_{kind}", tokens)
+                            age = time.monotonic() - start
+                            bucket = (
+                                "lt1s" if age < 1 else "1to10s" if age < 10 else "ge10s"
+                            )
+                            _STATS.add_tokens(f"rewrite_{bucket}", tokens)
+            except Exception:  # log only
+                pass
+        return result
+
+    core_cls._release_full_host_duplicate = observe_release
+    core_cls.commit_backup = observe_commit
+    core_cls._tpu_reclaim_diag = True
+
+
 def install(cache_cls=None) -> None:
     if cache_cls is None:
         from sglang.srt.mem_cache.unified_radix_cache import (
@@ -232,6 +304,9 @@ def install(cache_cls=None) -> None:
         )
     if getattr(cache_cls, "_cache_wait_diag", False):
         return
+    from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
+
+    _install_reclaim_diag(UnifiedTreeCore)
     cache_cls._cache_wait_diag = True
     cache_cls.evict = _timed("evict", cache_cls.evict)
     # FULL tokens from a committed load. Auxiliary-only success counts as zero.
