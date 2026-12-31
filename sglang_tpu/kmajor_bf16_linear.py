@@ -5,12 +5,14 @@ The kernels stream a projection K-major (``[K, N]``, contraction rows first). Wi
 weight-only linears (``fp8_weight_linear.py``) they read ``fp8_w8k`` and ``fp8_scale``.
 A draft served at the precision it ships in keeps its bf16 weights: this module adds
 the same layout in bf16, ``kmajor_w`` with a ``kmajor_scale`` of ones, next to the
-weight. The layer's forward is untouched, so every call outside the fused kernels
-still runs ``F.linear`` on ``weight``.
+weight. A dedicated decode worker may use a transposed view of that storage
+for the frozen native weight. Unfused callers keep using ``F.linear``.
 """
 
-import torch
+from collections import Counter
+from itertools import chain
 
+import torch
 from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
@@ -59,6 +61,8 @@ def install_kmajor_bf16_linears(
         if isinstance(sub, LinearBase) and isinstance(
             sub.quant_method, UnquantizedLinearMethod
         ):
+            if isinstance(sub.quant_method, _SharedBF16LinearMethod):
+                continue
             _attach(sub)
             count += 1
     for parent in module.modules():
@@ -67,6 +71,86 @@ def install_kmajor_bf16_linears(
                 _attach(child)
                 count += 1
     return count
+
+
+class _SharedBF16LinearMethod(UnquantizedLinearMethod):
+    """Keep the original native GEMM layout if the draft block falls back."""
+
+    def apply(
+        self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        # The fused kernel reads kmajor_w directly. A transposed view can
+        # otherwise select a different reduction for ordinary F.linear.
+        return torch.nn.functional.linear(x, layer.weight.contiguous(), bias)
+
+
+def share_frozen_kmajor_weights(module: torch.nn.Module, names: tuple[str, ...]) -> int:
+    """Back ordinary linear reads with their installed BF16 kernel weights.
+
+    Run directly after installing the copies and before tracing either path.
+    Preserve the Parameter object, its logical shape and the state dict. Never
+    resize the old storage: an external reference can still own it. The return
+    value counts redirected bytes, not allocator savings.
+    """
+
+    def key(t: torch.Tensor) -> tuple[torch.device, int]:
+        return t.device, t.untyped_storage().data_ptr()
+
+    # Inspect both registrations and storage aliases, including tied weights
+    # exposed under more than one name.
+    owners = Counter(
+        key(t)
+        for _, t in chain(
+            module.named_parameters(remove_duplicate=False),
+            module.named_buffers(remove_duplicate=False),
+        )
+        if t.layout == torch.strided and not t.is_meta and t.numel()
+    )
+    shared = 0
+    for path, layer in module.named_modules():
+        if (
+            path.rsplit(".", 1)[-1] not in names
+            or not isinstance(layer, LinearBase)
+            or type(layer.quant_method) is not UnquantizedLinearMethod
+        ):
+            continue
+        wk = layer._buffers.get(KMAJOR_WEIGHT)
+        if wk is None or kernel_weight(layer) is not wk:
+            continue
+        weight = layer._parameters.get("weight")
+        if (
+            weight is None
+            or weight.requires_grad
+            or weight.grad is not None
+            or weight.is_meta
+            or weight.ndim != 2
+            or weight.dtype != torch.bfloat16
+            or weight.dtype != wk.dtype
+            or weight.device != wk.device
+            or weight.shape != wk.shape[::-1]
+            or not weight.is_contiguous()
+            or not wk.is_contiguous()
+            or not weight.numel()
+            or weight.storage_offset()
+            or weight.untyped_storage().nbytes() != weight.nbytes
+        ):
+            continue
+        original, packed = key(weight), key(wk)
+        if (
+            not original[1]
+            or not packed[1]
+            or owners[original] != 1
+            or owners[packed] != 1
+        ):
+            continue
+        view = wk.t()
+        # Backends that materialize a transpose keep the separate copies.
+        if key(view) != packed:
+            continue
+        weight.data = view
+        layer.quant_method = _SharedBF16LinearMethod()
+        shared += weight.nbytes
+    return shared
 
 
 def kernel_weight(layer: torch.nn.Module) -> torch.Tensor | None:

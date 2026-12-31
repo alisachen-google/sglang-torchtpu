@@ -201,16 +201,34 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
             tpu_envs.SGLANG_TPU_DFLASH_DRAFT_MEGAKERNEL.get()
             or tpu_envs.SGLANG_TPU_DFLASH_FUSED_KV_WRITER.get()
         ):
-            # The fused draft kernels stream K-major weights. A draft served at the
-            # precision it ships in gets bf16 copies in that layout; its forward
-            # keeps the weights it has.
-            from sglang_tpu.kmajor_bf16_linear import install_kmajor_bf16_linears
+            from sglang.srt.models.dflash import DFlash2DraftModel
+            from sglang.srt.runtime_context import get_exec, get_lora
+            from sglang_tpu.kmajor_bf16_linear import (
+                install_kmajor_bf16_linears,
+                share_frozen_kmajor_weights,
+            )
 
             num_bf16 = install_kmajor_bf16_linears(model, ("kernel_projection",))
+            shared = 0
+            if (
+                isinstance(model, DFlash2DraftModel)
+                and tpu_envs.SGLANG_TPU_DFLASH_DRAFT_MEGAKERNEL.get()
+                and get_disagg().disaggregation_mode == "decode"
+                and not get_disagg().enable_pd_role_switch
+                and not get_exec().features.enable_memory_saver
+                and not get_lora().enable_lora
+                and not tpu_envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.get()
+            ):
+                # The cache appender also reads QKV and fc weights directly.
+                # Restrict sharing to draft-block projections.
+                shared = share_frozen_kmajor_weights(
+                    model, ("kernel_projection", "o_proj", "gate_up_proj", "down_proj")
+                )
             logger.info(
-                "[spec compile policy] DFLASH draft: %d linears with a K-major bf16 "
-                "copy for the fused draft kernels.",
+                "[spec compile policy] DFLASH draft: %d K-major bf16 linears, "
+                "%.2f MiB shared with native weights.",
                 num_bf16,
+                shared / (1 << 20),
             )
         from sglang.srt.runtime_context import get_parallel
         from sglang_tpu.twoshot_all_reduce import install_twoshot_all_reduce
