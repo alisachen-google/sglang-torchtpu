@@ -227,6 +227,57 @@ class TestLandingAndRecall(unittest.TestCase):
                 self.assertIsNone(store.match("other", prompt))
                 self.assertEqual(hashed.call_count, 2)
 
+    def test_missing_page_stops_the_walk_but_not_a_later_reservation(self):
+        store = StageLayoutStore(page_size=PAGE, pages=8)
+        _land(store, "s", _tokens(1))
+        prompt = array("q", _tokens(1, 2, 3, 4))
+        visited = []
+        generate = store_module._page_digests
+
+        def counted(*args):
+            for digest in generate(*args):
+                visited.append(digest)
+                yield digest
+
+        with patch.object(store_module, "_page_digests", counted):
+            self.assertEqual(store.match("s", prompt).num_pages, 1)
+            self.assertEqual(store.explain("s", prompt)["stored_pages"], 1)
+            self.assertEqual(len(visited), 2)
+            self.assertFalse(store.holds("s", prompt))
+            _land(store, "s", prompt)
+            self.assertEqual(store.match("s", prompt).num_pages, 4)
+            self.assertEqual(len(visited), 4)
+        self.assertTrue(store.holds("s", list(prompt)))
+        _check(self, store)
+
+    def test_explain_walks_beyond_an_ongoing_landing(self):
+        store = StageLayoutStore(page_size=PAGE, pages=8)
+        _land(store, "s", _tokens(1))
+        pending = store.reserve("s", _tokens(1, 2, 3))
+        prompt = array("q", _tokens(1, 2, 3, 4))
+        self.assertEqual(store.match("s", prompt).num_pages, 1)
+        self.assertEqual(store.explain("s", prompt)["landing_pages"], 2)
+        store.commit(pending)
+        self.assertEqual(store.match("s", prompt).num_pages, 3)
+        self.assertEqual(store.explain("s", prompt)["landing_pages"], 0)
+        _check(self, store)
+
+    def test_page_names_match_packed_whole_pages(self):
+        import hashlib
+        import struct
+
+        values = [-(2**63), -1, 0, 2**63 - 1, 9, 8, 7, 6, 5]
+        digest = store_module._root_digest("s")
+        expected = []
+        for pos in (0, PAGE):
+            block = struct.pack("<4q", *values[pos : pos + PAGE])
+            digest = hashlib.blake2b(digest + block, digest_size=16).digest()
+            expected.append(digest)
+        for prompt in (values, tuple(values), array("q", values)):
+            self.assertEqual(
+                list(store_module._page_digests("s", prompt, PAGE)), expected
+            )
+
     def test_partial_pages_are_refused(self):
         store = StageLayoutStore(page_size=PAGE, pages=4)
         with self.assertRaises(ValueError):
