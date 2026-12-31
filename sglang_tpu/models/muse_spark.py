@@ -67,6 +67,7 @@ from sglang_tpu.moe.router_topk_tpu import (
     register_router_topk_op,
     sigmoid_router_topk,
 )
+from sglang_tpu.pp_aux_relay import AuxRelay
 from sglang_tpu.quantization.moe import TpuFp8MoEMethod, TpuUnquantizedFusedMoEMethod
 
 logger = logging.getLogger(__name__)
@@ -765,6 +766,7 @@ class MuseSparkTextModel(nn.Module):
     # Set once an EP megakernel has taken over the dense weights (see
     # free_native_weights_replaced_by_ep_megakernel): this decoder cannot run then.
     native_weights_freed = False
+    _buffered_relay: AuxRelay | None = None
 
     def __init__(
         self,
@@ -820,6 +822,11 @@ class MuseSparkTextModel(nn.Module):
             if self.start_layer <= layer_id < self.end_layer:
                 slots_by_layer.setdefault(layer_id, []).append(slot)
         self._capture_slots_by_layer = slots_by_layer
+        self._buffered_relay = (
+            AuxRelay.for_stage(layer_ids, self.start_layer, self.end_layer)
+            if tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get()
+            else None
+        )
 
     def _relay_aux_hidden_states(
         self,
@@ -827,8 +834,10 @@ class MuseSparkTextModel(nn.Module):
         captured_by_slot: dict[int, torch.Tensor],
         num_tokens: int,
         device: torch.device,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | None:
         hidden = self.config.hidden_size
+        if self._buffered_relay is not None:
+            return self._buffered_relay.pack(incoming, captured_by_slot, hidden)
         if incoming is None:
             unfilled = torch.zeros(
                 (num_tokens, hidden), dtype=torch.bfloat16, device=device
@@ -887,9 +896,11 @@ class MuseSparkTextModel(nn.Module):
                 "residual": torch.zeros_like(stream),
             }
             if self.layers_to_capture:
-                proxy[AUX_HIDDEN_STATES_PROXY_KEY] = self._relay_aux_hidden_states(
+                aux = self._relay_aux_hidden_states(
                     aux_buffer, captured_by_slot, stream.shape[0], stream.device
                 )
+                if aux is not None:
+                    proxy[AUX_HIDDEN_STATES_PROXY_KEY] = aux
             return PPProxyTensors(proxy)
 
         hidden = self.norm(stream.to(torch.bfloat16))
@@ -962,6 +973,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
     # Norm-preserving gated residuals accumulate in fp32 across stage boundaries.
     pp_transfer_dtype = torch.float32
     relays_pp_aux_hidden_states = True
+    compact_buffered_dflash_relay = True
 
     def __init__(
         self,
@@ -1162,11 +1174,11 @@ class MuseSparkForConditionalGeneration(nn.Module):
         if not self.pp_group.is_last_rank:
             proxy = {"hidden_states": stream, "residual": torch.zeros_like(stream)}
             if self.model.layers_to_capture:
-                proxy[AUX_HIDDEN_STATES_PROXY_KEY] = (
-                    self.model._relay_aux_hidden_states(
-                        aux_buffer, captured_by_slot, stream.shape[0], stream.device
-                    )
+                aux = self.model._relay_aux_hidden_states(
+                    aux_buffer, captured_by_slot, stream.shape[0], stream.device
                 )
+                if aux is not None:
+                    proxy[AUX_HIDDEN_STATES_PROXY_KEY] = aux
             return PPProxyTensors(proxy)
 
         hidden = self.model.norm(stream.to(torch.bfloat16))

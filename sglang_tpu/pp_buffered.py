@@ -188,6 +188,7 @@ def hbm_reserve_bytes(
     aux_dtype: torch.dtype,
     depth: int,
     zero_residual_rows: int,
+    recv_aux: int | None = None,
     aux_hidden: int | None = None,
 ) -> int:
     """An upper bound on the device memory the buffered hand-off of stage
@@ -206,13 +207,18 @@ def hbm_reserve_bytes(
     if not 0 <= rank < size:
         raise ValueError(f"stage {rank} is not one of {size} pipeline stages")
     aux_hidden = hidden if aux_hidden is None else aux_hidden
-    transfer = max_rows * (
-        hidden * dtype.itemsize + num_aux * aux_hidden * aux_dtype.itemsize
-    )
+    # Capture layers on this stage add slots to the outgoing payload only.
+    recv_aux = num_aux if recv_aux is None else recv_aux
+
+    def transfer(slots: int) -> int:
+        return max_rows * (
+            hidden * dtype.itemsize + slots * aux_hidden * aux_dtype.itemsize
+        )
+
     receives = rank > 0
     sends = rank < size - 1
-    landing = _MAX_RECEIVES * transfer if receives else 0
-    outgoing = (depth + 1) * transfer if sends else 0
+    landing = _MAX_RECEIVES * transfer(recv_aux) if receives else 0
+    outgoing = (depth + 1) * transfer(num_aux) if sends else 0
     zero = zero_residual_rows * hidden * dtype.itemsize if receives else 0
     return landing + outgoing + zero
 
@@ -235,6 +241,7 @@ class PPBufferedHandoff:
         pp_ranks: tuple[int, ...],
         hidden: int,
         num_aux: int,
+        recv_aux: int | None = None,
         dtype: torch.dtype,
         device: torch.device,
         aux_dtype: torch.dtype | None = None,
@@ -260,6 +267,9 @@ class PPBufferedHandoff:
         self.next = self.pp_ranks[self.rank + 1] if self.rank < self.last else None
         self.hidden = int(hidden)
         self.num_aux = int(num_aux)
+        self.recv_aux = self.num_aux if recv_aux is None else int(recv_aux)
+        if not 0 <= self.recv_aux <= self.num_aux:
+            raise ValueError("invalid pipeline draft capture counts")
         # One aux capture slot is a layer's hidden state, narrower than the
         # activations for a model that hands on several mHC streams (PPAuxWave).
         self.aux_hidden = int(aux_hidden) if aux_hidden is not None else self.hidden
@@ -272,6 +282,10 @@ class PPBufferedHandoff:
         self.aux_dtype = aux_dtype if aux_dtype is not None else dtype
         # Dtypes of the carried tensors, in the order of widths.
         self.dtypes = (self.dtype,) + ((self.aux_dtype,) if self.num_aux else ())
+        self.recv_widths = (self.hidden,) + (
+            (self.aux_hidden * self.recv_aux,) if self.recv_aux else ()
+        )
+        self.recv_dtypes = (self.dtype,) + ((self.aux_dtype,) if self.recv_aux else ())
         self.device = device
         self.max_rows = int(max_rows)
         self.depth = int(depth)
@@ -410,7 +424,7 @@ class PPBufferedHandoff:
             self._transport.landing_buffer(
                 self._wire_shape(rows, width), dtype, self.device
             )
-            for width, dtype in zip(self.widths, self.dtypes)
+            for width, dtype in zip(self.recv_widths, self.recv_dtypes)
         ]
         # The work does not wait for the data; the forward that reads the
         # tensors runs after they land.
@@ -542,7 +556,7 @@ class PPBufferedHandoff:
             return self.unpack(
                 tuple(
                     self._from_wire(x, rows, width)
-                    for x, width in zip(received, self.widths)
+                    for x, width in zip(received, self.recv_widths)
                 ),
                 rows,
             )
@@ -605,7 +619,7 @@ class PPBufferedHandoff:
         """The forward's inputs: the sum arrives as the hidden states, the
         residual is zero."""
         tensors = {HIDDEN_STATES: received[0], RESIDUAL: self._zero_residual(rows)}
-        if self.num_aux:
+        if self.recv_aux:
             tensors[AUX_HIDDEN_STATES_PROXY_KEY] = received[1]
         return tensors
 
@@ -767,6 +781,7 @@ class PPBufferedHandoff:
             max_rows=self.max_rows,
             hidden=self.hidden,
             num_aux=self.num_aux,
+            recv_aux=self.recv_aux,
             dtype=self.dtype,
             aux_dtype=self.aux_dtype,
             depth=self.depth,
@@ -818,7 +833,7 @@ class PPBufferedHandoff:
                     )
                 programs.extend(self._to_wire(x) for x in self.merge(zeros))
             if self.rank > 0:
-                for width, dtype in zip(self.widths, self.dtypes):
+                for width, dtype in zip(self.recv_widths, self.recv_dtypes):
                     wire = self._transport.landing_buffer(
                         self._wire_shape(rows, width), dtype, self.device
                     )
@@ -868,7 +883,7 @@ class PPBufferedHandoff:
                     list(sent), dst=self.next, tag=self._tag(self.transfers)
                 ).wait()
             ok = True
-            for x, width, dtype in zip(received, self.widths, self.dtypes):
+            for x, width, dtype in zip(received, self.recv_widths, self.recv_dtypes):
                 self._transport.wait_landed(x)
                 want = self._probe_pattern(self.prev, rows, width, dtype)
                 got = self._from_wire(x, rows, width).cpu()
@@ -888,6 +903,7 @@ def build_pp_buffered_handoff(
     max_rows: int,
     hidden: int,
     num_aux: int = 0,
+    recv_aux: int | None = None,
     dtype: torch.dtype,
     aux_dtype: torch.dtype | None = None,
     aux_hidden: int | None = None,
@@ -904,6 +920,7 @@ def build_pp_buffered_handoff(
         pp_ranks=tuple(pp_group.ranks),
         hidden=hidden,
         num_aux=num_aux,
+        recv_aux=recv_aux,
         dtype=dtype,
         aux_dtype=aux_dtype,
         aux_hidden=aux_hidden,
@@ -923,12 +940,13 @@ def build_pp_buffered_handoff(
         )
     logger.info(
         "buffered hand-off stage %d/%d: point-to-point hand-off from %s to %s, "
-        "depth %d, carries widths %s in %s, up to %d rows",
+        "depth %d, receives widths %s, carries widths %s in %s, up to %d rows",
         rank,
         size,
         handoff.prev,
         handoff.next,
         depth,
+        handoff.recv_widths,
         handoff.widths,
         handoff.dtypes,
         max_rows,

@@ -143,13 +143,23 @@ class FakeTransport(Transport):
 
 
 def make_handoff(
-    rank, size, net, *, num_aux=0, depth=2, max_rows=64, aux_dtype=None, **kw
+    rank,
+    size,
+    net,
+    *,
+    num_aux=0,
+    recv_aux=None,
+    depth=2,
+    max_rows=64,
+    aux_dtype=None,
+    **kw,
 ):
     return PPBufferedHandoff(
         rank=rank,
         size=size,
         pp_ranks=tuple(range(10, 10 + size)),
         hidden=HIDDEN,
+        recv_aux=recv_aux,
         num_aux=num_aux,
         dtype=torch.float32,
         aux_dtype=aux_dtype,
@@ -221,6 +231,54 @@ class TestPPBufferedHandoffPipeline(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(net.posted, {}, "receives left unmatched")
         return handoffs, received, net
+
+    def test_live_slots_change_at_capture_boundaries(self):
+        net = FakeNet()
+        live = [0, 1, 1, 2, 3, 3, 4, 5]
+        stages = [
+            make_handoff(
+                i,
+                len(live),
+                net,
+                recv_aux=live[i - 1] if i else 0,
+                num_aux=count,
+                aux_dtype=torch.bfloat16,
+            )
+            for i, count in enumerate(live)
+        ]
+        schedule = [16, None, 64, 8]
+        errors = []
+        received = [[] for _ in live]
+        threads = []
+        for i, stage in enumerate(stages):
+            stage.warmup_merge([16, 64, 8])
+            if i:
+                self.assertEqual(stage.recv_widths, stages[i - 1].widths)
+            landing = _MAX_RECEIVES * (4 + 2 * stage.recv_aux) if i else 0
+            queued = 3 * (4 + 2 * live[i]) if i < len(live) - 1 else 0
+            self.assertEqual(stage.reserve_bytes(0), (landing + queued) * 64 * HIDDEN)
+            threads.append(
+                threading.Thread(
+                    target=run_stage,
+                    args=(stage, schedule, live[i], received[i], errors),
+                )
+            )
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertFalse(any(t.is_alive() for t in threads))
+        self.assertEqual(errors, [])
+        self.assertFalse(net.posted)
+        for i, payloads in enumerate(received[1:], 1):
+            self.assertEqual(len(payloads), 3)
+            for step, payload in payloads:
+                if not live[i - 1]:
+                    self.assertNotIn(AUX_HIDDEN_STATES_PROXY_KEY, payload)
+                    continue
+                aux = payload[AUX_HIDDEN_STATES_PROXY_KEY]
+                self.assertEqual(aux.shape, (schedule[step], HIDDEN * live[i - 1]))
+                self.assertTrue(torch.all(aux == -(100 * (i - 1) + step)))
 
     def test_each_stage_gets_the_previous_stage_output(self):
         schedule = [16, None, 64, 8, None, None, 32, 16, 16, 64, 8]
@@ -1155,6 +1213,28 @@ class TestBufferedHandoffWiring(unittest.TestCase):
         # The wave trims its full-height buffer instead.
         trimmed = _fit_pp_proxy_rows(proxy, torch.zeros(8), None)
         self.assertEqual(trimmed.tensors["hidden_states"].shape[0], 8)
+
+    def test_compilation_uses_incoming_slots_only_for_buffered_dflash(self):
+        _, policy = self._scheduler()
+        runner = policy.model_runner
+        runner.model = SimpleNamespace(
+            relays_pp_aux_hidden_states=True,
+            compact_buffered_dflash_relay=True,
+            start_layer=3,
+            end_layer=8,
+        )
+        runner.spec_aux_config = SpecAuxHiddenStateConfig(
+            dflash_use_aux_hidden_state=True, dflash_target_layer_ids=[6, 1, 4, 1, 9]
+        )
+        with tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True):
+            proxy = policy._pp_warmup_kwargs(64)["pp_proxy_tensors"]
+            self.assertEqual(proxy[AUX_HIDDEN_STATES_PROXY_KEY].shape, (64, 2 * 16))
+            runner.model.start_layer = 1
+            proxy = policy._pp_warmup_kwargs(64)["pp_proxy_tensors"]
+            self.assertNotIn(AUX_HIDDEN_STATES_PROXY_KEY, proxy.tensors)
+        with tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(False):
+            proxy = policy._pp_warmup_kwargs(64)["pp_proxy_tensors"]
+            self.assertEqual(proxy[AUX_HIDDEN_STATES_PROXY_KEY].shape, (64, 5 * 16))
 
     def test_warmup_proxies_are_whole_tensors_under_the_buffered_handoff(self):
         _, policy = self._scheduler()

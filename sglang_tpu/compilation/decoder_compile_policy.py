@@ -90,7 +90,7 @@ from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
 from sglang_tpu.host_padding import (
     ordinary_compiled_forward,
 )
-from sglang_tpu.pp_wave import num_relayed_aux_slots, pp_transfer_hidden_size
+from sglang_tpu.pp_wave import pp_aux_counts, pp_transfer_hidden_size
 
 logger = get_logger(__name__)
 
@@ -1196,8 +1196,8 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         }
         # Serving hands the aux capture slots on with the activations, so
         # trace them too or the graph signature differs from the real one.
-        num_aux = num_relayed_aux_slots(
-            self.model_runner.spec_aux_config, self.model_runner.model
+        num_aux, _ = pp_aux_counts(
+            self.model_runner.spec_aux_config, self.model_runner.model, buffered=buffered
         )
         if num_aux:
             proxy[AUX_HIDDEN_STATES_PROXY_KEY] = zeros(
