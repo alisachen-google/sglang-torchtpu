@@ -96,13 +96,22 @@ class StageBallot:
 
     def cast(self, votes: Votes) -> None:
         """Replace the standing votes; only what changed is published."""
-        ballot = {name: int(_companion(name) in votes.any_of) for name in votes.all_of}
-        for name, value in ballot.items():
+        self.extend(votes)
+        for name in self._cast.keys() - votes.all_of:
+            self._store.pop(name)
+            del self._cast[name]
+
+    def extend(self, votes: Votes) -> None:
+        """Publish additional facts without withdrawing unrelated votes.
+
+        The next regular cast still replaces the entire ballot. In particular,
+        the same value in that cast needs no second store update.
+        """
+        for name in votes.all_of:
+            value = int(_companion(name) in votes.any_of)
             if self._cast.get(name) != value:
                 self._store[name] = value
-        for name in self._cast.keys() - ballot.keys():
-            self._store.pop(name)
-        self._cast = ballot
+                self._cast[name] = value
 
     def decide(self) -> Dict[str, bool]:
         """Stage zero: the votes every stage holds, as marked entries; True if

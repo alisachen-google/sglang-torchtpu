@@ -590,7 +590,9 @@ def _get_prefill_transferred_ids(upstream: Callable, scheduler: Any) -> Any:
     consensus = upstream(scheduler) or {}
     if extension.ballot.decides:
         consensus = {**consensus, **extension.ballot.decide()}
-    extension.workers.apply(Verdict.of(consensus))
+    evaluated = extension.workers.apply(Verdict.of(consensus))
+    if evaluated is not None:
+        extension.ballot.extend(evaluated)
     _log_stage_counters(extension)
     return consensus
 
