@@ -195,6 +195,36 @@ class TestDisabledUnifiedRadixCache(DisabledUnifiedRadixCacheFixtures, CustomTes
             UnifiedRadixCache(params=self._params(disable=False))
 
 
+class TestSWADropDiagnostics(CustomTestCase):
+    def test_drop_reports_the_live_full_copy_without_changing_eviction(self):
+        cfg = CacheConfig(
+            components=(ComponentType.FULL, ComponentType.SWA), sliding_window_size=4
+        )
+        with envs.SGLANG_SWA_DROP_DIAG.override(True):
+            cache, allocator, _ = build_fixture(cfg, tree_core_backend="python")
+        tokens = array("q", range(1, 9))
+        values = allocator.alloc(len(tokens))
+        cache.insert(InsertParams(key=RadixKey(tokens), value=values))
+        leaf = match_prefix(cache, tokens).last_device_node
+        full = node_device_value(cache, leaf, ComponentType.FULL).clone()
+        swa = node_device_value(cache, leaf, ComponentType.SWA)
+        logger = "sglang.srt.mem_cache.unified_cache.components.swa"
+        with self.assertLogs(logger, level="INFO") as logs:
+            result = cache.tree_core.evict_component(
+                leaf, ComponentType.SWA, EvictLayer.DEVICE
+            )
+        cache._free_values(result.device_frees, result.host_frees)
+        self.assertEqual(len(logs.records), 1)
+        line = logs.records[0].getMessage()
+        self.assertIn("SWA drop diag: node=", line)
+        self.assertIn(f"full=D freed_dev={len(swa)} freed_host=0", line)
+        self.assertIn(" via=", line)
+        self.assertIsNone(node_device_value(cache, leaf, ComponentType.SWA))
+        self.assertTrue(
+            torch.equal(node_device_value(cache, leaf, ComponentType.FULL), full)
+        )
+
+
 class TestUnifiedTreeNodeGetPrefixHashValues(CustomTestCase):
     def test_get_prefix_hash_values_not_shared_across_calls(self):
         """Cached prefix hash lists must not be mutated by callers."""
