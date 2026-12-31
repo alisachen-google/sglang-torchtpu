@@ -123,6 +123,15 @@ class TestHostDuplicateFit(CustomTestCase):
             nodes.append(node)
         return core, nodes
 
+    def _drive(self, core, tokens):
+        result = core.drive_host_eviction(ComponentType.FULL, tokens)
+        # _duplicates installs synthetic host indices without a host pool.
+        # Consume those frees here instead of handing them to a controller.
+        self.addCleanup(lambda: result.host_frees.clear())
+        self.assertFalse(result.device_frees)
+        self.assertFalse(result.cache_actions)
+        return result
+
     def test_last_reclaim_prefers_a_closer_fit(self):
         core, nodes = self._duplicates([2, 16, 5])
         retained = []
@@ -132,7 +141,7 @@ class TestHostDuplicateFit(CustomTestCase):
             retained.append(original(*args, **kwargs))
 
         with mock.patch.object(core, "_reclaim_full_host_duplicates", observe):
-            result = core.drive_host_eviction(ComponentType.FULL, 6)
+            result = self._drive(core, 6)
         self.assertEqual(retained, [11])
         self.assertEqual(result.tracker[ComponentType.FULL], 7)
         self.assertEqual([core.is_backuped(n) for n in nodes], [False, True, False])
@@ -141,11 +150,9 @@ class TestHostDuplicateFit(CustomTestCase):
         for other in (2, 8, 12):
             with self.subTest(other=other):
                 core, nodes = self._duplicates([8, other])
-                result = core.drive_host_eviction(ComponentType.FULL, 4)
+                result = self._drive(core, 4)
                 self.assertEqual(result.tracker[ComponentType.FULL], 8)
-                self.assertEqual(
-                    [core.is_backuped(n) for n in nodes], [False, True]
-                )
+                self.assertEqual([core.is_backuped(n) for n in nodes], [False, True])
 
     def test_do_not_trade_an_internal_copy_for_an_imminent_demotion(self):
         core, nodes = self._duplicates([16, 4])
@@ -153,7 +160,7 @@ class TestHostDuplicateFit(CustomTestCase):
         try:
             # The first copy has an active device user. The second is the
             # next eligible device victim, so keep it through the first pass.
-            result = core.drive_host_eviction(ComponentType.FULL, 4)
+            result = self._drive(core, 4)
             self.assertEqual(result.tracker[ComponentType.FULL], 16)
             self.assertTrue(core.is_backuped(nodes[1]))
         finally:
@@ -163,27 +170,101 @@ class TestHostDuplicateFit(CustomTestCase):
         core, nodes = self._duplicates([16, 4])
         core.mark_write_through_pending([nodes[1]], nodes[1])
         try:
-            result = core.drive_host_eviction(ComponentType.FULL, 4)
+            result = self._drive(core, 4)
             self.assertEqual(result.tracker[ComponentType.FULL], 16)
             self.assertTrue(core.is_backuped(nodes[1]))
         finally:
             core.finish_write_through([nodes[1]], nodes[1])
 
-    def test_lookahead_stops_after_one_neighbor(self):
+    def test_earlier_victim_is_still_first_for_later_pressure(self):
         core, nodes = self._duplicates([16, 5, 4])
-        result = core.drive_host_eviction(ComponentType.FULL, 4)
-        self.assertEqual(result.tracker[ComponentType.FULL], 5)
-        self.assertEqual([core.is_backuped(n) for n in nodes], [True, False, True])
-        # The earlier candidate stays first when no subsequent fit suffices.
-        result = core.drive_host_eviction(ComponentType.FULL, 6)
+        result = self._drive(core, 4)
+        self.assertEqual(result.tracker[ComponentType.FULL], 4)
+        self.assertEqual([core.is_backuped(n) for n in nodes], [True, True, False])
+        result = self._drive(core, 6)
         self.assertEqual(result.tracker[ComponentType.FULL], 16)
-        self.assertTrue(core.is_backuped(nodes[2]))
+        self.assertTrue(core.is_backuped(nodes[1]))
+
+    def test_bound_counts_even_ineligible_entries(self):
+        from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
+            _RECLAIM_LOOKAHEAD,
+        )
+
+        core, nodes = self._duplicates([16] + [4] * (_RECLAIM_LOOKAHEAD + 1))
+        receipts = [(n, core.inc_host_lock_ref(n).to_dec_params()) for n in nodes[1:-1]]
+        try:
+            result = self._drive(core, 4)
+            self.assertEqual(result.tracker[ComponentType.FULL], 16)
+            self.assertTrue(all(core.is_backuped(n) for n in nodes[1:]))
+        finally:
+            for n, receipt in receipts:
+                core.dec_host_lock_ref(n, receipt)
+
+    def test_pair_closes_only_the_remainder_in_order(self):
+        core, nodes = self._duplicates([1, 16, 6, 2, 3, 3])
+        original = core._reclaim_full_host_duplicates
+        retained = []
+
+        def observe(*args, **kwargs):
+            retained.append(original(*args, **kwargs))
+
+        with mock.patch.object(core, "_reclaim_full_host_duplicates", observe):
+            result = self._drive(core, 6)
+        self.assertEqual(retained, [11])
+        self.assertEqual(result.tracker[ComponentType.FULL], 6)
+        self.assertEqual(
+            [core.is_backuped(n) for n in nodes],
+            [False, True, True, False, False, True],
+        )
+        self.assertEqual(
+            [len(x) for x in result.host_frees[ComponentType.FULL]], [1, 2, 3]
+        )
+        self.assertFalse(any(result.device_frees.values()))
+        self.assertEqual(
+            list(core.full_host_duplicates), [nodes[i] for i in (1, 2, 5)]
+        )
+
+    def test_one_copy_beats_an_equal_pair(self):
+        for sizes, idx in (([16, 2, 3, 5, 5], 3), ([6, 3, 3, 8], 0)):
+            with self.subTest(sizes=sizes):
+                core, nodes = self._duplicates(sizes)
+                result = self._drive(core, 5)
+                self.assertEqual(result.tracker[ComponentType.FULL], sizes[idx])
+                self.assertEqual(
+                    [core.is_backuped(n) for n in nodes],
+                    [j != idx for j in range(len(nodes))],
+                )
+
+    def test_pair_rejects_pending_and_locked_copies(self):
+        core, nodes = self._duplicates([16, 2, 3, 3, 4])
+        receipt = core.inc_host_lock_ref(nodes[2]).to_dec_params()
+        core.mark_write_through_pending([nodes[3]], nodes[3])
+        try:
+            result = self._drive(core, 5)
+            self.assertEqual(result.tracker[ComponentType.FULL], 6)
+            self.assertEqual(
+                [core.is_backuped(n) for n in nodes], [True, False, True, True, False]
+            )
+        finally:
+            core.finish_write_through([nodes[3]], nodes[3])
+            core.dec_host_lock_ref(nodes[2], receipt)
+
+    def test_pair_respects_both_passes(self):
+        core, nodes = self._duplicates([16, 2, 3])
+        receipts = [(n, core.inc_lock_ref(n).to_dec_params()) for n in nodes[:2]]
+        try:
+            result = self._drive(core, 5)
+            self.assertEqual(result.tracker[ComponentType.FULL], 16)
+            self.assertTrue(all(core.is_backuped(n) for n in nodes[1:]))
+        finally:
+            for n, receipt in receipts:
+                core.dec_lock_ref(n, receipt)
 
     def test_do_not_take_a_locked_alternative(self):
         core, nodes = self._duplicates([16, 4])
         receipt = core.inc_host_lock_ref(nodes[1]).to_dec_params()
         try:
-            result = core.drive_host_eviction(ComponentType.FULL, 4)
+            result = self._drive(core, 4)
             self.assertEqual(result.tracker[ComponentType.FULL], 16)
             self.assertTrue(core.is_backuped(nodes[1]))
         finally:

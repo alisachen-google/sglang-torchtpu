@@ -22,7 +22,16 @@ import sys
 from array import array
 from collections import defaultdict
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional, Sequence
+from itertools import islice
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Iterator,
+    NamedTuple,
+    Optional,
+    Sequence,
+)
 
 import msgspec
 import torch
@@ -105,6 +114,10 @@ logger = logging.getLogger(__name__)
 # overflows int64 with plain (non-wrapping) arithmetic in the Rust port, and
 # the TP consistency check can still all_reduce [digest, -digest] in int64.
 _RECLAIM_DIGEST_MASK = (1 << 42) - 1
+
+# Only at the last oversized duplicate. Bound both the number of live
+# eligibility checks (including stale entries) and the pair comparisons.
+_RECLAIM_LOOKAHEAD = 8
 
 
 class StorageBackupSpec(NamedTuple):
@@ -2502,34 +2515,71 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     continue
                 if not self._can_reclaim_full_host_duplicate(node):
                     continue
-                # Only the last victim can overfill the request. Compare
-                # one neighbor if it too would finish this pass. A bounded
-                # lookahead preserves backup order on ties and avoids a
-                # second scan of the duplicate table for a small shortfall.
                 remaining = num_tokens - tracker[BASE_COMPONENT_TYPE]
                 current_size = len(cd.host_value)
+                victims = (node,)
                 if current_size > remaining:
-                    other = next(candidates, None)
-                    if (
-                        other is not None
-                        and self._can_reclaim_full_host_duplicate(other)
-                        and not (
-                            spare_imminent_demotes
-                            and self._is_device_walk_candidate(other)
-                        )
-                    ):
-                        value = other.component_data[BASE_COMPONENT_TYPE].host_value
-                        if remaining <= len(value) < current_size:
-                            retained = current_size - len(value)
-                            node = other
-                self._release_full_host_duplicate(
-                    node, tracker, device_frees, host_frees, cache_actions=cache_actions
-                )
-                swept_ids.append(node.id)  # released -> no longer a duplicate
+                    victims, retained = self._fit_full_host_tail(
+                        node,
+                        current_size,
+                        remaining,
+                        candidates,
+                        spare_imminent_demotes,
+                    )
+                for victim in victims:
+                    self._release_full_host_duplicate(
+                        victim,
+                        tracker,
+                        device_frees,
+                        host_frees,
+                        cache_actions=cache_actions,
+                    )
+                    swept_ids.append(victim.id)
+                if current_size >= remaining:
+                    # Lookahead may have advanced the iterator. The returned
+                    # set always covers the entire residual demand.
+                    break
         # Sweep after the walk: the dict must not be mutated mid-iteration.
         for nid in swept_ids:
             self.full_host_duplicates.pop(nid, None)
         return retained
+
+    def _fit_full_host_tail(
+        self,
+        node: UnifiedTreeNode,
+        current_size: int,
+        remaining: int,
+        candidates: Iterator[UnifiedTreeNode],
+        spare_imminent_demotes: bool,
+    ) -> tuple[tuple[UnifiedTreeNode, ...], int]:
+        """Finish this pass with one or two settled copies, without splitting.
+
+        Visit in backup order, preserving the first fit on equal sizes.
+        Prefer one copy over a pair on ties. Neither member of a pair
+        suffices alone. All choices stay in the current eviction pass.
+        """
+        best, released = (node,), current_size
+        small = []
+        for other in islice(candidates, _RECLAIM_LOOKAHEAD):
+            if not self._can_reclaim_full_host_duplicate(other):
+                continue
+            if spare_imminent_demotes and self._is_device_walk_candidate(other):
+                continue
+            size = len(other.component_data[BASE_COMPONENT_TYPE].host_value)
+            if size < remaining:
+                small.append((size, other))
+            elif size < released:
+                best, released = (other,), size
+                if size == remaining:
+                    return best, current_size - released
+
+        for i, (a, first) in enumerate(small):
+            for b, second in small[i + 1 :]:
+                if remaining <= a + b < released:
+                    best, released = (first, second), a + b
+                    if released == remaining:
+                        return best, current_size - released
+        return best, current_size - released
 
     def _can_reclaim_full_host_duplicate(self, node: UnifiedTreeNode) -> bool:
         """Full on both tiers, no in-flight DMA, no Full host lock; checked
