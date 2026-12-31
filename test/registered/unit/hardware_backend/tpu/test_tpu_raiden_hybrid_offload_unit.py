@@ -40,6 +40,7 @@ from sglang.srt.mem_cache.l2_transfer import L2TransferEngine
 from sglang.srt.mem_cache.pool_host.group import HostPoolGroup, PoolEntry
 from sglang.srt.platforms import current_platform
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu import cache_wait_diag as diag
 from sglang_tpu.kv_free_fence import KVFreeFence, fence_hicache_backups
 from sglang_tpu.kv_pool_host import (
     TPU_DMA_LAYOUT,
@@ -194,6 +195,62 @@ class TestPlainKvController(CustomTestCase):
         counter.wait()
         self.assertTrue(event.synchronized)
         device_pool.register_layer_transfer_counter.assert_called_once_with(counter)
+
+
+class TestCacheVolume(CustomTestCase):
+    def test_committed_count_and_legacy_indices(self):
+        # Exercise the timer itself: exceptions in its diagnostic callback
+        # would otherwise silently remove the metric from the log.
+        stats = diag._Stats()
+        load = diag._timed(
+            "init_load_back", lambda r: r, tokens_of=diag._loaded_tokens
+        )
+        with patch.object(diag, "_ENABLED", True), patch.object(diag, "_STATS", stats):
+            for result, total in (
+                (None, 0),
+                ((0, 1), 0),
+                ((31, 3), 31),
+                ((torch.arange(5), 4), 36),
+            ):
+                self.assertIs(load(result), result)
+                self.assertEqual(stats.tokens["init_load_back"], total)
+
+    def test_controller_counts_both_directions_without_waiting(self):
+        ctrl = _make_controller()
+        stats = diag._Stats()
+        with patch.object(diag, "_ENABLED", True), patch.object(diag, "_STATS", stats):
+            ctrl.write_queue.append(_op(8, 4))
+            ctrl.start_writing()
+            ctrl.load_queue.extend([_op(4, 4), _op(8, 4)])
+            ctrl.start_loading()
+            ctrl.start_loading()
+            self.assertEqual(stats.dma["d2h_ops"], 1)
+            self.assertEqual(stats.dma["h2d_ops"], 1)
+            self.assertEqual(stats.dma["d2h_bytes"], 24)
+            self.assertEqual(stats.dma["h2d_bytes"], 40)
+            self.assertEqual(stats.dma[f"h2d_tokens_{PoolName.KV}"], 12)
+            self.assertEqual(stats.dma[f"h2d_tokens_{PoolName.SWA}"], 8)
+            self.assertFalse(ctrl.ack_load_queue[0].finish_event.query())
+            with patch.object(diag, "_INTERVAL_S", 0), self.assertLogs(
+                diag.logger, level="INFO"
+            ) as logs:
+                stats.maybe_log()
+            self.assertIn("h2d_bytes=40", " ".join(logs.output))
+            self.assertFalse(stats.dma)
+
+    def test_window_without_full_does_not_charge_anchor_bytes(self):
+        ctrl = _make_controller()
+        stats = diag._Stats()
+        with patch.object(diag, "_ENABLED", True), patch.object(diag, "_STATS", stats):
+            ctrl.load_queue.append(_op(0, 4))
+            ctrl.start_loading()
+            self.assertEqual(stats.dma["h2d_bytes"], 8)
+            self.assertEqual(stats.dma[f"h2d_tokens_{PoolName.KV}"], 0)
+            self.assertEqual(stats.dma[f"h2d_tokens_{PoolName.SWA}"], 4)
+
+    def test_disabled_does_not_touch_ack(self):
+        with patch.object(diag, "_ENABLED", False):
+            diag.record_dma("h2d", None)
 
 
 class TestHybridWrite(CustomTestCase):
@@ -898,6 +955,19 @@ class TestDraftSidecar(CustomTestCase):
             )
         )
         return op
+
+    def test_sidecar_contributes_bytes_once_and_no_extra_tokens(self):
+        ctrl, draft = self._controller_with_draft()
+        op = self._op_with_draft()
+        op.pool_transfers[-1].indices_from_pool = PoolName.KV
+        stats = diag._Stats()
+        with patch.object(diag, "_ENABLED", True), patch.object(diag, "_STATS", stats):
+            ctrl.write_queue.append(op)
+            ctrl.start_writing()
+        self.assertEqual(len(draft.host_pool.backups), 1)
+        self.assertEqual(stats.dma["d2h_bytes"], 2 * (8 + 4 + 8))
+        self.assertEqual(stats.dma[f"d2h_tokens_{PoolName.KV}"], 8)
+        self.assertNotIn(f"d2h_tokens_{PoolName.DRAFT}", stats.dma)
 
     def test_write_piggybacks_draft_pool(self):
         # Guards the draft rejection this path used to raise: a spec-decoding

@@ -12,7 +12,13 @@ How: the cache's entry points are wrapped once; with SGLANG_CACHE_WAIT_DIAG=1 (r
      hooks, a wait on the ack queue (ack_wait), which those hooks also call directly: read
      ack_wait as the whole time blocked on device-to-host copies. "tokens:" gives the
      Full-KV tokens behind the copies (backup_sync, backup_async) and the load-backs, so a
-     wait can be read as tokens per second; "stages ms:" the scheduler's own exclusive
+     wait can be read as tokens per second. "Cache DMA queued" counts merged
+     operations submitted to the hybrid controller, their per-pool token counts
+     and estimated payload bytes (including draft sidecars). A write may still
+     be behind a fence. These are logical counts, not wire traffic or completion
+     timestamps. Tokens for sidecars using another pool's indices are included
+     in bytes only.
+     "stages ms:" the scheduler's own exclusive
      stage clock where the tree has one (scheduler_stage_metrics). "sync backups:" says
      why each victim backed up synchronously (backup_sync) had no window copy, as
      count / Full-KV tokens: past_window (the eviction went past the copy-ahead
@@ -57,6 +63,7 @@ class _Stats:
         self.count = {n: 0 for n in _NAMES}
         self.seconds = {n: 0.0 for n in _NAMES}
         self.tokens = {}
+        self.dma: dict[str, int] = {}
         self.stages = {}
         # reason -> [victims, Full-KV tokens] of synchronous write_back backups
         self.sync_reasons = {}
@@ -82,6 +89,12 @@ class _Stats:
         span = now - self.since
         if span < _INTERVAL_S:
             return
+        if self.dma:
+            logger.info(
+                "Cache DMA queued over %.0fs: %s",
+                span,
+                " ".join(f"{k}={v}" for k, v in sorted(self.dma.items())),
+            )
         logger.info(
             "Cache wait diag over %.0fs: %s; tokens: %s; stages ms: %s; "
             "sync backups: %s",
@@ -164,6 +177,30 @@ def _count_sync_backup_reasons(cache, action) -> None:
         _STATS.add_sync_reason(reason, tokens)
 
 
+def record_dma(direction: str, ack) -> None:
+    """Count a merged submission using existing metadata, without a device sync."""
+    if not _enabled():
+        return
+    counts = _STATS.dma
+
+    def add(field: str, amount: int):
+        key = f"{direction}_{field}"
+        counts[key] = counts.get(key, 0) + amount
+
+    add("ops", 1)
+    add("bytes", ack.num_bytes)
+    for name, tokens in (ack.num_tokens_by_pool or {}).items():
+        add(f"tokens_{name}", tokens)
+
+
+def _loaded_tokens(result) -> int:
+    """The unified cache returns a count. Older caches returned token indices."""
+    if result is None:
+        return 0
+    count = result[0]
+    return count if isinstance(count, int) else len(count)
+
+
 def _timed(name: str, fn, *, only_if=None, tokens_of=None):
     def wrapper(*args, **kwargs):
         if not _enabled() or (
@@ -197,11 +234,11 @@ def install(cache_cls=None) -> None:
         return
     cache_cls._cache_wait_diag = True
     cache_cls.evict = _timed("evict", cache_cls.evict)
-    # tokens brought back: the device indices of a load that was committed
+    # FULL tokens from a committed load. Auxiliary-only success counts as zero.
     cache_cls.init_load_back = _timed(
         "init_load_back",
         cache_cls.init_load_back,
-        tokens_of=lambda r: 0 if r is None else len(r[0]),
+        tokens_of=_loaded_tokens,
     )
     cache_cls.load_back = _timed("load_back", cache_cls.load_back)
     cache_cls.loading_check = _timed("loading_check", cache_cls.loading_check)

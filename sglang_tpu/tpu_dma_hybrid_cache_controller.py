@@ -38,6 +38,7 @@ from sglang.srt.mem_cache.l2_transfer import (
     TransferCompletion,
 )
 from sglang.srt.mem_cache.pool_host.base import uses_shared_host_layout
+from sglang_tpu import cache_wait_diag
 from sglang_tpu.allocator_tpu import TpuPagedTokenToKVPoolAllocator
 from sglang_tpu.kv_free_fence import (
     KVFreeFence,
@@ -434,16 +435,16 @@ class TpuDMAHybridCacheController(HybridCacheController):
             lambda: CombinedFutureEvent(self._issue_pool_dmas(op, load=False)),
             write_horizon,
         )
-        self.ack_write_queue.append(
-            HiCacheAck(
-                start_event=NOOP_EVENT,
-                finish_event=finish_event,
-                node_ids=op.node_ids,
-                num_tokens=len(op.device_indices),
-                num_tokens_by_pool=self._num_tokens_by_pool(op),
-                num_bytes=self._transfer_num_bytes(op),
-            )
+        ack = HiCacheAck(
+            start_event=NOOP_EVENT,
+            finish_event=finish_event,
+            node_ids=op.node_ids,
+            num_tokens=len(op.device_indices),
+            num_tokens_by_pool=self._num_tokens_by_pool(op),
+            num_bytes=self._transfer_num_bytes(op),
         )
+        self.ack_write_queue.append(ack)
+        cache_wait_diag.record_dma("d2h", ack)
 
     def start_loading(self) -> int:
         if not self.load_queue:
@@ -464,16 +465,16 @@ class TpuDMAHybridCacheController(HybridCacheController):
         # DMAs overlap whatever the scheduler runs before that forward.
         finish_event = CombinedFutureEvent(self._issue_pool_dmas(op, load=True))
         self.layer_done_counter.set_event(producer_id, finish_event)
-        self.ack_load_queue.append(
-            HiCacheAck(
-                start_event=NOOP_EVENT,
-                finish_event=finish_event,
-                node_ids=op.node_ids,
-                num_tokens=len(op.device_indices),
-                num_tokens_by_pool=self._num_tokens_by_pool(op),
-                num_bytes=self._transfer_num_bytes(op),
-            )
+        ack = HiCacheAck(
+            start_event=NOOP_EVENT,
+            finish_event=finish_event,
+            node_ids=op.node_ids,
+            num_tokens=len(op.device_indices),
+            num_tokens_by_pool=self._num_tokens_by_pool(op),
+            num_bytes=self._transfer_num_bytes(op),
         )
+        self.ack_load_queue.append(ack)
+        cache_wait_diag.record_dma("h2d", ack)
         return producer_id
 
     def is_load_back_event_done(
