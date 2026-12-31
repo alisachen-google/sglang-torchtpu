@@ -836,6 +836,34 @@ def _global_u6_chunk_plan(n_ch, p_lo, cpt_shift: int, u_main: int = _GLOBAL_U6_U
     return n_full, k_main, n_main_end
 
 
+def _run_global_d2_tail(start, n_ch, carry, wait, step):
+    """Pair the remaining depth-two global iterations without regrouping sums.
+
+    At PV index i, QK consumes chunk i + 2. Two adjacent iterations touch
+    four distinct probability banks and four distinct slots in the KV ring.
+    Both refills have already issued, so the second wait can move before the
+    first PV. Only the final QK can have a partial chunk.
+    """
+    end = n_ch - 2
+    pairs = jax.lax.shift_right_logical(end - start, 1)
+
+    def pair(i, state):
+        pv = start + jax.lax.shift_left(i, 1)
+        first = wait(pv + 2)
+        second = wait(pv + 3)
+        state = step(pv, first, state, masked=False)
+        return step(pv + 1, second, state, masked=True)
+
+    carry = jax.lax.fori_loop(0, pairs, pair, carry)
+    last = start + jax.lax.shift_left(pairs, 1)
+    return jax.lax.cond(
+        last < end,
+        lambda state: step(last, wait(last + 2), state, masked=True),
+        lambda state: state,
+        carry,
+    )
+
+
 def _global_refill_page_entries(
     v_r,
     n_ch,
@@ -7256,27 +7284,31 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
         ls0_d2 = w2_ls[pl.ds(0, qg), pl.ds(0, LANE)]
         ls1_d2 = w2_ls[pl.ds(0, qg), pl.ds(LANE, LANE)]
 
-        def _step_d2_pv_first(n_pv, carry):
+        def _wait_qk(chunk):
+            slot = _kv_slot(chunk)
+            wait_chunk(geo, slot)
+            return slot
+
+        def _step_d2_pv_first(n_pv, sl_qk, carry, *, masked):
             ac, ls0, ls1 = carry
             sl_pv = _kv_slot(n_pv)
-            sl_qk = _kv_slot(n_pv + 2)
             rel = n_pv - p_base_post
             p_pv_col = jax.lax.shift_left(jnp.bitwise_and(rel, p_slot_mask), cpt_shift)
             p_qk_col = jax.lax.shift_left(
                 jnp.bitwise_and(rel + 2, p_slot_mask), cpt_shift
             )
-            wait_chunk(geo, sl_qk)
             ac = _pv_chunk(sl_pv, p_pv_col, ac)
             ls0_c, ls1_c = _qk_chunk_reg(
-                sl_qk, n_pv + 2, p_qk_col, neg0_d2, neg1_d2, None, None, masked=True
+                sl_qk, n_pv + 2, p_qk_col, neg0_d2, neg1_d2, None, None, masked=masked
             )
             return ac, ls0 + ls0_c, ls1 + ls1_c
 
-        acc_pk, ls0_d2, ls1_d2 = jax.lax.fori_loop(
+        acc_pk, ls0_d2, ls1_d2 = _run_global_d2_tail(
             n_tail_start,
-            n_ch - 2,
-            _step_d2_pv_first,
+            n_ch,
             (acc_pk, ls0_d2, ls1_d2),
+            _wait_qk,
+            _step_d2_pv_first,
         )
         # Straight-line fused hot tail: issue PV(n_ch - 2) and PV(n_ch - 1) on
         # MXU immediately, overlap own_rows (disjoint S["kb_s"]/S["vb_s"]) with

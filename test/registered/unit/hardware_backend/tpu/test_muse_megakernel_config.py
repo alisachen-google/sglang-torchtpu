@@ -2378,6 +2378,59 @@ def test_compact_g1_ring_layout_and_vmem(n_req: int):
         assert len(tiles) == 30
 
 
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("dispatched", [False, True])
+def test_global_d2_tail_ring_and_order(partial, dispatched):
+    """A paired wait must consume the same live chunks and preserve PV order."""
+    import jax
+    import jax.numpy as jnp
+
+    from sglang_tpu.megakernels.muse_megakernel.decode.tp.attn import (
+        _global_u6_chunk_plan,
+        _run_global_d2_tail,
+    )
+
+    # Exercise both loop shapes, every residue and wrapping KV and P banks.
+    with jax.disable_jit():
+        for n in (*range(2, 17), 31, 32, 33, 64, 65, 1023, 1024):
+            p_lo = n * 1024 - int(partial)
+            if dispatched:
+                _, _, start = _global_u6_chunk_plan(jnp.int32(n), jnp.int32(p_lo), 10)
+                base = int(start)
+            else:
+                start = jnp.int32(max(n - 3, 0) // 4 * 4)
+                base = 0
+
+            seen, ready, masks = [], [], []
+            banks = {(i - base) % 4: i for i in range(int(start), int(start) + 2)}
+
+            def wait(chunk):
+                slot = (31 + int(chunk)) % 32
+                assert slot not in ready
+                ready.append(slot)
+                return slot
+
+            def step(i, slot, state, *, masked):
+                i = int(i)
+                assert slot == ready.pop(0) == (31 + i + 2) % 32
+                assert banks.pop((i - base) % 4) == i
+                dst = (i + 2 - base) % 4
+                assert dst not in banks
+                banks[dst] = i + 2
+                if not masked:
+                    assert (i + 3) * 1024 <= p_lo
+                masks.append(masked)
+                seen.append(i)
+                return state + i + 1
+
+            actual = _run_global_d2_tail(start, jnp.int32(n), 0, wait, step)
+            assert seen == list(range(int(start), n - 2))
+            assert not ready
+            assert sorted(banks.values()) == [n - 2, n - 1]
+            assert sum(masks) == (len(seen) + 1) // 2
+            assert int(actual) == sum(i + 1 for i in seen)
+
+
 @pytest.mark.parametrize("use_pair_tn", [False, True])
 @pytest.mark.parametrize("multi_req", [False, True])
 @pytest.mark.parametrize(
