@@ -103,7 +103,6 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     EvictResult,
     IncLockRefResult,
 )
-from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.kv.plan import TREE_STATE
 from sglang.srt.mem_cache.unified_cache.cache_action import BackupKV
 from sglang.srt.mem_cache.unified_cache.components import (
@@ -609,9 +608,7 @@ class WriteBackCopyAhead:
             len(n.component_data[ComponentType.SWA].value)
             for n in swa._collect_unbacked_swa_nodes(node)
         )
-        pool = cache.host_pool_group.get_pool(PoolName.SWA)
-        if needed and pool is not None and pool.available_size() < needed:
-            cache.evict_host(num_tokens=needed, component_type=ComponentType.SWA)
+        swa.reserve_host_backup(needed)
         return needed
 
 
