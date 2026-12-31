@@ -592,6 +592,38 @@ class TestWriteBackCopyAhead(CustomTestCase):
         self.assertEqual(stats.tokens["reclaim_leaf"], 16)
         self.assertEqual(stats.tokens["rewrite_leaf"], 8)
 
+    def test_window_eviction_attributes_the_full_leaf_to_window_pressure(self):
+        from sglang_tpu import cache_wait_diag as diag
+
+        cache, allocator = _build_swa_cache(sliding_window_size=8)
+        ctrl = _attach_write_back(
+            cache, host_capacity=64, swa_host_capacity=16, copy_ahead_tokens=0
+        )
+        for k in (1, 2):
+            _insert(cache, allocator, [k] * 4)
+            cache.evict(EvictParams(num_tokens=4))
+            cache.check_hicache_events()
+        core = type(cache.tree_core)
+        observe = diag._observe_host_eviction(core.drive_host_eviction)
+        self.assertIs(diag._observe_host_eviction(observe), observe)
+        stats = diag._Stats()
+        with (
+            patch.object(diag, "_STATS", stats),
+            patch.object(diag, "_ENABLED", True),
+            patch.object(core, "drive_host_eviction", observe),
+        ):
+            self.assertEqual(cache.evict_host(2, SWA), 4)
+            self.assertEqual(ctrl.swa_host.available_size(), 12)
+            self.assertEqual(stats.tokens["host_window_asked"], 2)
+            self.assertEqual(stats.tokens["host_window_freed_window"], 4)
+            self.assertEqual(stats.tokens["host_window_freed_full"], 4)
+            self.assertEqual(cache.evict_host(6, FULL), 4)
+            self.assertEqual(stats.tokens["host_full_asked"], 6)
+            self.assertEqual(stats.tokens["host_full_freed_full"], 4)
+            self.assertEqual(stats.tokens["host_full_freed_window"], 4)
+            self.assertEqual(ctrl.swa_host.available_size(), 16)
+            cache.sanity_check()
+
     def test_host_pressure_does_not_reclaim_the_window_copies(self):
         """With the host full, a new window copy must not make room by reclaiming
         an earlier window copy; otherwise the two victims trade places every step
