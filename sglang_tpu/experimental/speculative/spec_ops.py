@@ -197,10 +197,16 @@ def _plan_rows(
 ) -> tuple[VerifyRows, ...]:
     """Active rows of each slot map packed in TpuSpecVerifyInput.verify_plan."""
     span = (verify_plan.shape[1] - 1) // plan_maps
-    committed_lens = verify_plan[:, -1]
+    base = verify_plan[:, -1]
+    # Relative plans are consecutive throughout the entire checked window.
+    # Rebase at the device length and select from column zero. Absolute
+    # maps and all-zero padding keep their original gather and addresses.
+    relative = base == -1
+    shift = torch.where(relative, seq_lens, 0)
+    committed_lens = torch.where(relative, seq_lens, base)
     return tuple(
         _select_rows(
-            verify_plan[:, i * span : (i + 1) * span],
+            verify_plan[:, i * span : (i + 1) * span] + shift[:, None],
             committed_lens,
             seq_lens,
             num_rows,

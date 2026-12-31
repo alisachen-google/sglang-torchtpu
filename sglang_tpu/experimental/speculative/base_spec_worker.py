@@ -142,6 +142,7 @@ from sglang_tpu.experimental.speculative.spec_types import (
     map_carry,
 )
 from sglang_tpu.experimental.speculative.spec_utils import (
+    BlockVerifyPlanCache,
     overridden_fields,
     pad_rows,
     padded_h2d,
@@ -304,6 +305,7 @@ class TpuSpecWorker(BaseSpecWorker):
     supports_draft_step_schedule = False
     # Draft steps by running requests (adaptive_steps); None drafts num_drafts every step.
     _step_schedule: DraftStepSchedule | None = None
+    _block_plan_cache: BlockVerifyPlanCache | None = None
     verifier = ChainVerifier()
 
     def __init__(
@@ -1377,6 +1379,7 @@ class TpuSpecWorker(BaseSpecWorker):
             padded_bs,
             swa_slot_map=self.verify_swa_slot_map(),
             extra_candidates=self.verify_extra_candidates(batch),
+            block_plan_cache=self._block_plan_cache,
         )
         bucket = self._bucket_state(batch, padded_bs, verify_input)
         committed, logits_output, accept = self.step(
