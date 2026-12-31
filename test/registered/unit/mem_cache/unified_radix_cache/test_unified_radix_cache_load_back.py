@@ -95,6 +95,93 @@ class TestHostDuplicateReclaimGate(CustomTestCase):
         self.assertFalse(self.evict(keeps=False, override=True))
 
 
+class TestHostDuplicateFit(CustomTestCase):
+    """FULL pressure should prefer the closer fit among two safe copies."""
+
+    def _duplicates(self, sizes):
+        cfg = CacheConfig(page_size=1, components=(ComponentType.FULL,))
+        with mock.patch(
+            "sglang.test.kits.unified_radix_cache.fixtures.get_device",
+            return_value="cpu",
+        ):
+            cache, allocator, _ = build_fixture(cfg, tree_core_backend="python")
+        core = cache.tree_core
+        core.set_hicache_enabled()
+        core.is_write_back = True
+        nodes = []
+        for key, size in enumerate(sizes, start=1):
+            tokens = [key] * size
+            cache.insert(
+                InsertParams(
+                    key=RadixKey(array("q", tokens)), value=allocator.alloc(size)
+                )
+            )
+            node = match_prefix(cache, tokens).last_device_node
+            core.commit_backup(node, torch.arange(size, dtype=torch.int64), {})
+            core.mark_write_through_pending([node], node)
+            core.finish_write_through([node], node)
+            nodes.append(node)
+        return core, nodes
+
+    def test_last_reclaim_prefers_a_closer_fit(self):
+        core, nodes = self._duplicates([2, 16, 5])
+        result = core.drive_host_eviction(ComponentType.FULL, 6)
+        self.assertEqual(result.tracker[ComponentType.FULL], 7)
+        self.assertEqual([core.is_backuped(n) for n in nodes], [False, True, False])
+
+    def test_keep_order_for_ties_and_insufficient_neighbors(self):
+        for other in (2, 8, 12):
+            with self.subTest(other=other):
+                core, nodes = self._duplicates([8, other])
+                result = core.drive_host_eviction(ComponentType.FULL, 4)
+                self.assertEqual(result.tracker[ComponentType.FULL], 8)
+                self.assertEqual(
+                    [core.is_backuped(n) for n in nodes], [False, True]
+                )
+
+    def test_do_not_trade_an_internal_copy_for_an_imminent_demotion(self):
+        core, nodes = self._duplicates([16, 4])
+        receipt = core.inc_lock_ref(nodes[0]).to_dec_params()
+        try:
+            # The first copy has an active device user. The second is the
+            # next eligible device victim, so keep it through the first pass.
+            result = core.drive_host_eviction(ComponentType.FULL, 4)
+            self.assertEqual(result.tracker[ComponentType.FULL], 16)
+            self.assertTrue(core.is_backuped(nodes[1]))
+        finally:
+            core.dec_lock_ref(nodes[0], receipt)
+
+    def test_skip_a_neighbor_with_pending_dma(self):
+        core, nodes = self._duplicates([16, 4])
+        core.mark_write_through_pending([nodes[1]], nodes[1])
+        try:
+            result = core.drive_host_eviction(ComponentType.FULL, 4)
+            self.assertEqual(result.tracker[ComponentType.FULL], 16)
+            self.assertTrue(core.is_backuped(nodes[1]))
+        finally:
+            core.finish_write_through([nodes[1]], nodes[1])
+
+    def test_lookahead_stops_after_one_neighbor(self):
+        core, nodes = self._duplicates([16, 5, 4])
+        result = core.drive_host_eviction(ComponentType.FULL, 4)
+        self.assertEqual(result.tracker[ComponentType.FULL], 5)
+        self.assertEqual([core.is_backuped(n) for n in nodes], [True, False, True])
+        # The earlier candidate stays first when no subsequent fit suffices.
+        result = core.drive_host_eviction(ComponentType.FULL, 6)
+        self.assertEqual(result.tracker[ComponentType.FULL], 16)
+        self.assertTrue(core.is_backuped(nodes[2]))
+
+    def test_do_not_take_a_locked_alternative(self):
+        core, nodes = self._duplicates([16, 4])
+        receipt = core.inc_host_lock_ref(nodes[1]).to_dec_params()
+        try:
+            result = core.drive_host_eviction(ComponentType.FULL, 4)
+            self.assertEqual(result.tracker[ComponentType.FULL], 16)
+            self.assertTrue(core.is_backuped(nodes[1]))
+        finally:
+            core.dec_host_lock_ref(nodes[1], receipt)
+
+
 class TestUnifiedTreeCoreLoadBackPending(
     UnifiedTreeCoreLoadBackPendingFixtures, CustomTestCase
 ):

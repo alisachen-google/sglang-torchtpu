@@ -2485,7 +2485,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         for spare_imminent_demotes in (True, False):
             if tracker[BASE_COMPONENT_TYPE] >= num_tokens:
                 break
-            for node in self.full_host_duplicates.values():
+            candidates = iter(self.full_host_duplicates.values())
+            for node in candidates:
                 if tracker[BASE_COMPONENT_TYPE] >= num_tokens:
                     break
                 cd = node.component_data[BASE_COMPONENT_TYPE]
@@ -2497,6 +2498,25 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     continue
                 if not self._can_reclaim_full_host_duplicate(node):
                     continue
+                # Only the last victim can overfill the request. Compare
+                # one neighbor if it too would finish this pass. A bounded
+                # lookahead preserves backup order on ties and avoids a
+                # second scan of the duplicate table for a small shortfall.
+                remaining = num_tokens - tracker[BASE_COMPONENT_TYPE]
+                current_size = len(cd.host_value)
+                if current_size > remaining:
+                    other = next(candidates, None)
+                    if (
+                        other is not None
+                        and self._can_reclaim_full_host_duplicate(other)
+                        and not (
+                            spare_imminent_demotes
+                            and self._is_device_walk_candidate(other)
+                        )
+                    ):
+                        value = other.component_data[BASE_COMPONENT_TYPE].host_value
+                        if remaining <= len(value) < current_size:
+                            node = other
                 self._release_full_host_duplicate(
                     node, tracker, device_frees, host_frees, cache_actions=cache_actions
                 )
