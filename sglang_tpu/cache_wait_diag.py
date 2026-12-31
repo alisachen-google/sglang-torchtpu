@@ -231,6 +231,50 @@ def _timed(name: str, fn, *, only_if=None, tokens_of=None):
     return wrapper
 
 
+def _observe_host_eviction(evict):
+    """Attribute both sides of an atomic host eviction to its trigger.
+
+    A window victim can drop a much longer FULL prefix. Count component
+    tokens separately. The tracker already accounts for leaf rounding and
+    cascading removals. No traversal, synchronization or additional locks.
+    """
+    from sglang.srt.mem_cache.unified_cache.components import (
+        BASE_COMPONENT_TYPE,
+        SWAComponent,
+    )
+
+    if getattr(evict, "_tpu_host_eviction_diag", False):
+        return evict
+
+    @functools.wraps(evict)
+    def observe(core, component_type, num_tokens):
+        result = evict(core, component_type, num_tokens)
+        if _enabled():
+            try:
+                components = core.components_by_type
+                if component_type == BASE_COMPONENT_TYPE:
+                    trigger = "full"
+                elif isinstance(components.get(component_type), SWAComponent):
+                    trigger = "window"
+                else:
+                    return result
+                full = result.tracker.get(BASE_COMPONENT_TYPE, 0)
+                window = sum(
+                    freed
+                    for slot, freed in result.tracker.items()
+                    if isinstance(components.get(slot), SWAComponent)
+                )
+                _STATS.add_tokens(f"host_{trigger}_asked", num_tokens)
+                _STATS.add_tokens(f"host_{trigger}_freed_full", full)
+                _STATS.add_tokens(f"host_{trigger}_freed_window", window)
+            except Exception:  # a diagnostic cannot invalidate a completed eviction
+                pass
+        return result
+
+    observe._tpu_host_eviction_diag = True
+    return observe
+
+
 def _install_reclaim_diag(core_cls) -> None:
     """Count FULL host duplicates and exact device-to-host rewrites.
 
@@ -307,6 +351,9 @@ def install(cache_cls=None) -> None:
     from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
 
     _install_reclaim_diag(UnifiedTreeCore)
+    UnifiedTreeCore.drive_host_eviction = _observe_host_eviction(
+        UnifiedTreeCore.drive_host_eviction
+    )
     cache_cls._cache_wait_diag = True
     cache_cls.evict = _timed("evict", cache_cls.evict)
     # FULL tokens from a committed load. Auxiliary-only success counts as zero.
