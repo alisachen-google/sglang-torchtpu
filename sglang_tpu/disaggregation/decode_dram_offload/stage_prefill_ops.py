@@ -5,8 +5,8 @@ Kept thin: every decision is in stage_prefill_workers.py, which runs without
 torch. A method named there as "from the tree alone" must read nothing that
 differs between stages at the same micro-batch slot.
 
-A recall normally reads the whole offered prefix. If every stage has all
-FULL pages, a missing trailing SWA window can be repaired separately.
+A recall skips a completed FULL host prefix agreed on by all stages.
+With complete FULL coverage the trailing SWA window can travel alone.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from array import array
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import msgspec
+import torch
 
 from sglang.srt.mem_cache.base_prefix_cache import InsertResult, MatchPrefixParams
 from sglang.srt.mem_cache.unified_cache.cache_action import BackupKV
@@ -35,6 +36,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.prefill_dram_victim_pusher im
 from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
     attach_window_to_path,
     covered_pages,
+    host_backed_prefix,
     host_page_ids,
     host_pages,
     insert_host_prefix,
@@ -1279,6 +1281,11 @@ class _Pull(msgspec.Struct):
     blocks: List[int]
     swa_blocks: List[int]
     window_only: bool = False
+    first_page: int = 0
+    # Borrowed host token indices, in path order. Only the new landing
+    # (indices) may be returned to the pool by a failed pull.
+    borrowed: List[torch.Tensor] = msgspec.field(default_factory=list)
+    locks: List[Any] = msgspec.field(default_factory=list)
     indices: Any = None
     swa_indices: Any = None
     asked_at: float = 0.0
@@ -1318,6 +1325,7 @@ class StageRecallOps:
         self._pull_time = PullTime()
         self._window_time = PullTime()
         self._repairable: set[int] = set()
+        self._reusable_pages: Dict[int, int] = {}
         # With a trace: room -> (started, slow) of its last traced vote.
         self._traced_votes: dict[int, tuple[bool, bool]] = {}
         self._tracer = ctx.tracer
@@ -1340,6 +1348,9 @@ class StageRecallOps:
                 "window_repairs",
                 "window_stale",
                 "saved_full_pages",
+                "suffix_pulls",
+                "suffix_saved_pages",
+                "suffix_stale",
                 "no_memory",
                 "refused",
                 "ready_timeout",
@@ -1455,6 +1466,9 @@ class StageRecallOps:
             return 0
         return len(blocks)
 
+    def reusable_pages(self, room: int) -> int:
+        return self._reusable_pages.get(room, 0)
+
     def can_repair_window(self, room: int) -> bool:
         return room in self._repairable
 
@@ -1475,6 +1489,15 @@ class StageRecallOps:
             and self._ctx.channel.supports_window_only(room)
         ):
             self._repairable.add(room)
+        self._reusable_pages.pop(room, None)
+        if 0 < match.full_kv_hit_length < tokens:
+            # Device-only and pending write-back pages cannot anchor a host
+            # append. Reuse the tensor-parallel puller's completed-path check.
+            _, have, _ = host_backed_prefix(
+                self._ctx.cache, key, tokens, self._ctx.page_size
+            )
+            if 0 < have < tokens:
+                self._reusable_pages[room] = have // self._ctx.page_size
         if self._tracer is not None:
             self._tracer.emit(
                 "recall_eval",
@@ -1490,6 +1513,7 @@ class StageRecallOps:
                     room=room,
                     full=match.full_kv_hit_length,
                     window_only=self.can_repair_window(room),
+                    reusable_pages=self.reusable_pages(room),
                 )
         self._limit_s[room] = (
             self._recompute_s(own, tokens - own) if own < tokens else None
@@ -1505,7 +1529,7 @@ class StageRecallOps:
             if self.can_repair_window(room):
                 seconds = self._window_time.seconds(min(pages, self._window_pages))
             else:
-                seconds = self._pull_time.seconds(pages)
+                seconds = self._pull_time.seconds(pages - self.reusable_pages(room))
         else:
             pull = self._pulls.get(room)
             waiting = pull is not None and pull.landed_at is None
@@ -1572,7 +1596,14 @@ class StageRecallOps:
         if self._tracer is not None:
             self._tracer.emit("recall_failed_here", room=room, reason=reason)
 
-    def start(self, room: int, pages: int, *, window_only: bool = False) -> bool:
+    def start(
+        self,
+        room: int,
+        pages: int,
+        *,
+        window_only: bool = False,
+        first_page: int = 0,
+    ) -> bool:
         ctx = self._ctx
         req = self._req(room)
         offered = self._offered.pop(room, None)
@@ -1589,12 +1620,36 @@ class StageRecallOps:
         if not window_only:
             self._repairable.discard(room)
         pull = _Pull(
-            req=req, blocks=offered[0], swa_blocks=offered[1], window_only=window_only
+            req=req,
+            blocks=offered[0],
+            swa_blocks=offered[1],
+            window_only=window_only,
+            first_page=first_page,
         )
         self._pulls[room] = pull
         page = ctx.page_size
+        if first_page:
+            # The vote captured a length, never a page pointer. Validate again
+            # before evicting for the landing and keep every segment pinned.
+            if (
+                window_only
+                or first_page != self.reusable_pages(room)
+                or not 0 < first_page < pages
+            ):
+                self._failed(room, "invalid_suffix")
+                return False
+            target = first_page * page
+            key = prefix_radix_key(req=req, num_tokens=target)
+            node, have, segments = host_backed_prefix(ctx.cache, key, target, page)
+            if have != target:
+                self.stats["suffix_stale"] += 1
+                self._failed(room, "prefix_changed")
+                return False
+            pull.locks = lock_host_path(ctx.cache, node)
+            pull.borrowed = segments
+        full_tokens = 0 if window_only else (pages - first_page) * page
         for pool, tokens, component in (
-            (ctx.host_pool, 0 if window_only else pages * page, ComponentType.FULL),
+            (ctx.host_pool, full_tokens, ComponentType.FULL),
             (ctx.swa_host_pool, len(pull.swa_blocks) * page, ComponentType.SWA),
         ):
             if not tokens:
@@ -1613,7 +1668,11 @@ class StageRecallOps:
                 pull.swa_indices = indices
         pull.asked_at = time.monotonic()
         return ctx.channel.ask_stage_prefix_pull(
-            room, 0, pages, stage=self._stage, window_only=window_only
+            room,
+            first_page,
+            pages - first_page,
+            stage=self._stage,
+            window_only=window_only,
         )
 
     def outcome(self, room: int) -> Optional[bool]:
@@ -1663,7 +1722,7 @@ class StageRecallOps:
         if pull.window_only:
             self._window_time.landed(len(pull.swa_blocks), took)
         else:
-            self._pull_time.landed(len(pull.blocks), took)
+            self._pull_time.landed(len(pull.blocks) - pull.first_page, took)
             self._publish_pull_time()
         if self._tracer is not None:
             self._tracer.emit(
@@ -1672,6 +1731,13 @@ class StageRecallOps:
                 pages=len(pull.blocks),
                 took=round(took, 3),
             )
+            if pull.first_page:
+                self._tracer.emit(
+                    "recall_suffix_landed",
+                    room=room,
+                    skipped_pages=pull.first_page,
+                    received_pages=len(pull.blocks) - pull.first_page,
+                )
             if pull.window_only:
                 self._tracer.emit(
                     "recall_window_landed",
@@ -1697,7 +1763,7 @@ class StageRecallOps:
                     False,
                     ready.uuid,
                     ready.endpoint,
-                    pull.blocks,
+                    pull.blocks[pull.first_page :],
                     ctx.host_pool,
                     pull.indices,
                 )
@@ -1744,6 +1810,8 @@ class StageRecallOps:
         return True
 
     def _free(self, pull: _Pull) -> None:
+        if pull.locks:
+            unlock_host_path(self._ctx.cache, pull.locks)
         if pull.indices is not None:
             self._ctx.host_pool.free(pull.indices)
         if pull.swa_indices is not None:
@@ -1816,14 +1884,27 @@ class StageRecallOps:
             self.stats["window_repairs"] += 1
             self.stats["saved_full_pages"] += len(pull.blocks)
         else:
-            node, _ = insert_host_prefix(
-                ctx.cache,
-                key,
-                pull.indices,
-                ctx.page_size,
-                swa_indices=pull.swa_indices,
-                stats=self.stats,
-            )
+            try:
+                indices = (
+                    torch.cat([*pull.borrowed, pull.indices])
+                    if pull.first_page
+                    else pull.indices
+                )
+                node, _ = insert_host_prefix(
+                    ctx.cache,
+                    key,
+                    indices,
+                    ctx.page_size,
+                    swa_indices=pull.swa_indices,
+                    reused_tokens=pull.first_page * ctx.page_size,
+                    stats=self.stats,
+                )
+            finally:
+                if pull.locks:
+                    unlock_host_path(ctx.cache, pull.locks)
+            if pull.first_page and node is not None:
+                self.stats["suffix_pulls"] += 1
+                self.stats["suffix_saved_pages"] += pull.first_page
         if node is not None:
             receipt = ctx.cache.inc_host_lock_ref(node).to_dec_params()
             self._pins[room] = (pull.req, node, receipt)
@@ -1841,6 +1922,7 @@ class StageRecallOps:
 
     def resolve(self, room: int) -> None:
         self._repairable.discard(room)
+        self._reusable_pages.pop(room, None)
         self._offered.pop(room, None)
         self._ctx.channel.resolve_prefix_pull(room)
 
@@ -1875,6 +1957,7 @@ class StageRecallOps:
             raise RuntimeError("stage recalls are in flight; the engine is not idle")
         self._offered.clear()
         self._repairable.clear()
+        self._reusable_pages.clear()
         for room in self._covered_pages:
             self._ctx.channel.forget_covered_prefix(room)
         self._covered_pages.clear()

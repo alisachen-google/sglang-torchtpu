@@ -128,8 +128,11 @@ class _Ops:
     def can_repair_window(self, room):
         return False
 
-    def start(self, room, pages, *, window_only=False):
-        assert not window_only
+    def reusable_pages(self, room):
+        return 0
+
+    def start(self, room, pages, *, window_only=False, first_page=0):
+        assert not window_only and not first_page
         self._did("start", room, pages)
         return self.start_ok
 
