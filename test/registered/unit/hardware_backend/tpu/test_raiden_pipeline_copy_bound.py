@@ -229,6 +229,42 @@ def test_a_room_keeps_one_transfer_in_flight(monkeypatch):
         assert len(d.admission) == 0 and d.admission.waiting is None
 
 
+def test_repeated_polls_classify_only_relevant_cuts(monkeypatch):
+    """Many small pieces, including one already landed and one pending."""
+    w = bounded_world(monkeypatch, cap=1)
+    src, dst = list(range(1, 17)), list(range(31, 15, -1))
+    ask(w, dst)
+    close(w, src)
+    step(w)
+    assert [k for k, _ in w.calls] == part_ids(15)[:1]
+    for d in w.decodes:
+        d.maybe_start_pull(ROOM)
+    assert [k for k, _ in w.calls] == part_ids(15)[:2]
+    classify = pl.RaidenPoolTransfer._is_cut
+    visits = []
+
+    def observe(part):
+        visits.append(part)
+        return classify(part)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pl.RaidenPoolTransfer, "_is_cut", staticmethod(observe))
+        for d in w.decodes:
+            visits.clear()
+            assert not d.maybe_start_pull(ROOM)
+            # The active part, the next ready part, and the closing check.
+            assert 0 < len(visits) <= 3
+            assert all(not part["done"] for part in visits)
+            assert len(d.admission) == 1
+    assert [k for k, _ in w.calls] == part_ids(15)[:2]
+    run(w, rounds=24)
+    assert [k for k, _ in w.calls] == part_ids(15)
+    assert_landed(w, list(zip(src, dst)))
+    for d in w.decodes:
+        assert str(ROOM) in d.manager._completed_recv
+        assert not d.admission
+
+
 def test_fewer_slots_than_parts_still_progresses(monkeypatch):
     """Staging for one transfer, taken by another room at first: the room's
     first part waits in line, then every piece moves and gives its slot back."""
