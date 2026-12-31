@@ -1141,6 +1141,39 @@ class SessionAffinityPolicy:
         spill = self._least_loaded_passing(pool=pool, samples=spill_targets)
         if spill is None:
             raise self._overloaded(pool=pool, samples=spill_targets or references)
+        if (
+            rejection == "primary:load"
+            and pool is self._decode_pool
+            and self._decode_uses_resident_kv
+            and self.loads.prealloc_ready(spill.url)
+            and self.loads.prealloc_ready(pinned) == 0
+        ):
+            # Moving an existing session to a backlogged peer can require
+            # transferring its entire prefix before the first decode step.
+            # Keep the healthy pin unless another empty queue also clears
+            # the original load threshold and guardrails.
+            available = tuple(
+                s for s in spill_targets if self.loads.prealloc_ready(s.url) == 0
+            )
+            peer = self._least_loaded_passing(pool=pool, samples=available)
+            if (
+                peer is None
+                or self._gate_rejection(pool=pool, pinned=pinned, references=(peer,))
+                is None
+            ):
+                logger.info(
+                    "[MiniLB] Kept decode pin instead of spilling into a preallocation backlog"
+                )
+                return self._decision(
+                    pool=pool,
+                    engine=pinned,
+                    policy=POLICY_STICKY,
+                    references=references,
+                )
+            spill = peer
+            logger.info(
+                "[MiniLB] Redirected decode spill away from a preallocation backlog"
+            )
         return self._decision(
             pool=pool,
             engine=spill.url,

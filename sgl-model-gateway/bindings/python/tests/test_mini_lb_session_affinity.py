@@ -946,6 +946,95 @@ def test_decode_queue_does_not_change_unkeyed_no_affinity_or_failover_selection(
     assert _select(policy, "pinned")[1].engine == D1
 
 
+def _pinned_decode_policy(first=0, second=1, **options):
+    policy = _prealloc_policy(**options)
+    assert _select(policy, "s", decode_urls=(D1,))[1].engine == D1
+    policy.loads.update(
+        D1,
+        {"num_used_tokens": 1_800_000, "num_running_reqs": 2},
+        prealloc_ready=first,
+    )
+    policy.loads.update(
+        D2,
+        {"num_used_tokens": 400_000, "num_running_reqs": 1},
+        prealloc_ready=second,
+    )
+    return policy
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("keep_pin", [False, True])
+def test_soft_spill_keeps_an_empty_decode_pin_once_per_poll(keep_pin):
+    policy = _pinned_decode_policy(keep_pin_on_spill=keep_pin)
+    pinned = _select(policy, "s")[1]
+    assert (pinned.engine, pinned.policy, pinned.rejection) == (D1, POLICY_STICKY, None)
+    # A dispatch invalidates the empty reading, even for the same session.
+    spill = _select(policy, "s")[1]
+    assert (spill.engine, spill.policy, spill.rejection) == (
+        D2,
+        POLICY_OVERLOADED,
+        "primary:load",
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("first,second", [(None, 1), (0, None), (1, 1), (0, 0), (1, 0)])
+def test_soft_spill_needs_opposite_known_queue_states(first, second):
+    policy = _pinned_decode_policy(first, second)
+    spill = _select(policy, "s")[1]
+    assert (spill.engine, spill.policy) == (D2, POLICY_OVERLOADED)
+
+
+@pytest.mark.unit
+def test_decode_queue_never_overrides_hard_limit_or_failover():
+    policy = _pinned_decode_policy(guardrails=(("num_running_reqs", 1),))
+    spill = _select(policy, "s")[1]
+    assert (spill.engine, spill.policy, spill.rejection) == (
+        D2,
+        POLICY_OVERLOADED,
+        "guardrail:num_running_reqs",
+    )
+    policy = _pinned_decode_policy()
+    policy.loads.mark_unreachable(D1)
+    assert _select(policy, "s")[1].engine == D2
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "tokens, running, expected_pin",
+    [
+        (800_000, 1, False),  # A second peer clears the original load gate.
+        (1_400_000, 1, True),  # Not enough load difference.
+        (800_000, 4, True),  # The alternate peer exceeds a hard limit.
+    ],
+)
+def test_decode_spill_rechecks_gate_before_choosing_another_peer(
+    tokens, running, expected_pin
+):
+    policy = _pinned_decode_policy(
+        num_reference_engines=3, guardrails=(("num_running_reqs", 3),)
+    )
+    third = "http://d3:30000"
+    policy.loads.update(
+        third,
+        {"num_used_tokens": tokens, "num_running_reqs": running},
+        prealloc_ready=0,
+    )
+    chosen = _select(policy, "s", decode_urls=(D1, D2, third))[1]
+    assert (chosen.engine, chosen.policy) == (
+        (D1, POLICY_STICKY) if expected_pin else (third, POLICY_OVERLOADED)
+    )
+
+
+@pytest.mark.unit
+def test_nonresident_load_metric_ignores_decode_queues_on_spill():
+    policy = _pinned_decode_policy(
+        load_metric="num_running_reqs", spillover_gate=SpilloverGate(1.25, 1, 1)
+    )
+    spill = _select(policy, "s")[1]
+    assert (spill.engine, spill.policy) == (D2, POLICY_OVERLOADED)
+
+
 @pytest.mark.unit
 def test_dispatch_during_poll_fences_an_empty_preallocation_queue():
     policy = _prealloc_policy()
