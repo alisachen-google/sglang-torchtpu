@@ -96,6 +96,13 @@ class SpilloverGate(NamedTuple):
     min_load: float
     min_delta: float = 0.0
 
+    def exceeded(self, pinned: float, peer: float) -> bool:
+        return (
+            pinned >= self.min_load
+            and pinned > self.multiplier * peer
+            and pinned - peer >= self.min_delta
+        )
+
 
 class PoolConfig(NamedTuple):
     """Placement rules for one engine pool."""
@@ -987,6 +994,7 @@ class SessionAffinityPolicy:
             rehome_times=self._decode_rehome_times,
             urls=decode_urls,
             routing_key=routing_key,
+            est_tokens=est_tokens,
         )
         # Update pins, working-set footprints, migration credits, and re-home
         # cooldowns only after both pools accept the request (so 429s mutate
@@ -1065,6 +1073,7 @@ class SessionAffinityPolicy:
         rehome_times: OrderedDict[str, float],
         urls: List[str],
         routing_key: Optional[str],
+        est_tokens: float = 0.0,
     ) -> PoolDecision:
         candidates = self._eligible(
             pool=pool,
@@ -1085,6 +1094,7 @@ class SessionAffinityPolicy:
             references=references,
             routing_key=routing_key,
             rehome_times=rehome_times,
+            est_tokens=est_tokens,
         )
         if rejection is None:
             return self._decision(
@@ -1162,6 +1172,7 @@ class SessionAffinityPolicy:
         references: Tuple[EngineSample, ...],
         routing_key: Optional[str] = None,
         rehome_times: Optional[OrderedDict[str, float]] = None,
+        est_tokens: float = 0.0,
     ) -> Optional[str]:
         violation = self._guardrail_violation(pool=pool, url=pinned)
         if violation is not None:
@@ -1191,14 +1202,28 @@ class SessionAffinityPolicy:
         ]
         if not passing_peers:
             return None
-        least_reference_load = min(passing_peers)
+        peer_load = min(passing_peers)
+        if not gate.exceeded(pinned_load, peer_load):
+            return None
+
+        # A sticky dispatch charges only growth, while rehoming charges the
+        # whole prompt. Price that difference before moving the session.
+        # The decayed footprint estimates reuse. It cannot certify a KV hit.
         if (
-            pinned_load >= gate.min_load
-            and pinned_load > gate.multiplier * least_reference_load
-            and (pinned_load - least_reference_load) >= gate.min_delta
+            pool is self._decode_pool
+            and self._decode_uses_resident_kv
+            and not pool.keep_pin_on_spill
+            and routing_key is not None
+            and math.isfinite(est_tokens)
+            and est_tokens > 0
         ):
-            return "primary:load"
-        return None
+            owner, prior = self.loads.get_session_footprint(routing_key)
+            if owner == pinned and math.isfinite(prior) and prior > 0:
+                reuse = min(est_tokens, prior)
+                if not gate.exceeded(pinned_load, peer_load + reuse):
+                    logger.info("[MiniLB] Kept decode pin after pricing prefix reuse")
+                    return None
+        return "primary:load"
 
     def _least_loaded_passing(
         self, *, pool: PoolConfig, samples: Tuple[EngineSample, ...]
