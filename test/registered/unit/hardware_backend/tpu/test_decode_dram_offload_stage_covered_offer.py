@@ -722,6 +722,93 @@ class TestAHybridModel(_PairCase):
         self.assertEqual((len(fields["offer"]), len(fields["offer_window"])), (4, 2))
         return pair, leaves
 
+    def test_a_full_window_pool_does_not_cost_an_unrelated_full_path(self):
+        pair, _ = self._stored_and_returning()
+        keep = list(range(5000, 5000 + 4 * self.PAGE))
+        for stage in pair.stages:
+            stage.cache.evict_host(4 * self.PAGE, FULL)
+            # Outstanding allocations own every window page. An unrelated
+            # prefix is the only evictable host entry in the FULL pool.
+            self.assertEqual(stage.swa_host.used, 0)
+            stage.swa_host.alloc(stage.swa_host.available_size())
+            stage.host.alloc(stage.host.available_size() - len(keep))
+            node, _ = radix_host_ops.insert_host_prefix(
+                stage.cache,
+                RadixKey(array("q", keep)),
+                stage.host.alloc(len(keep)),
+                self.PAGE,
+            )
+            self.assertIsNotNone(node)
+            self.assertEqual(stage.host.available_size(), 0)
+        self._asks(pair, 7, pair.stages)
+        pair.ring_step(4 * LAG + 8, ready={"rid-7"})
+        for stage in pair.stages:
+            ops = stage.extension.recall
+            self.assertEqual(ops.stats["no_memory"], 1)
+            self.assertNotIn(7, ops._pulls)
+            self.assertFalse(stage.host.transfer.reads)
+            self.assertFalse(stage.swa_host.transfer.reads)
+            self.assertEqual(stage.host.available_size(), 0)
+            self.assertEqual(stage.swa_host.available_size(), 0)
+            self.assertEqual(ops.stats["window_denied_full_pages"], 4)
+            self.assertEqual(stage.cache.evict_host(len(keep), FULL), len(keep))
+        self._left_bootstrap(pair)
+
+    def test_window_claim_released_after_full_allocation_failure(self):
+        pair, _ = self._stored_and_returning()
+        for stage in pair.stages:
+            stage.cache.evict_host(4 * self.PAGE, FULL)
+            # One unrelated backed window can be reclaimed. The other
+            # FULL allocations belong to transfers and cannot be evicted.
+            radix_host_ops.insert_host_prefix(
+                stage.cache,
+                RadixKey(array("q", range(5000, 5000 + self.WINDOW))),
+                stage.host.alloc(self.WINDOW),
+                self.PAGE,
+                swa_indices=stage.swa_host.alloc(self.WINDOW),
+            )
+            stage.host.alloc(stage.host.available_size())
+            stage.swa_host.alloc(stage.swa_host.available_size())
+        self._asks(pair, 7, pair.stages)
+        pair.ring_step(4 * LAG + 8, ready={"rid-7"})
+        for stage in pair.stages:
+            ops = stage.extension.recall
+            self.assertEqual(ops.stats["window_first"], 1)
+            self.assertEqual(ops.stats["no_memory"], 1)
+            self.assertNotIn(7, ops._pulls)
+            self.assertFalse(stage.host.transfer.reads)
+            self.assertFalse(stage.swa_host.transfer.reads)
+            self.assertEqual(stage.swa_host.available_size(), self.WINDOW)
+        self._left_bootstrap(pair)
+
+    def test_reclaimable_window_still_allows_the_full_pull(self):
+        pair, _ = self._stored_and_returning()
+        for stage in pair.stages:
+            stage.cache.evict_host(4 * self.PAGE, FULL)
+            stage.swa_host.alloc(stage.swa_host.available_size() - self.WINDOW)
+            radix_host_ops.insert_host_prefix(
+                stage.cache,
+                RadixKey(array("q", range(5000, 5000 + self.WINDOW))),
+                stage.host.alloc(self.WINDOW),
+                self.PAGE,
+                swa_indices=stage.swa_host.alloc(self.WINDOW),
+            )
+        self._asks(pair, 7, pair.stages)
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for stage in pair.stages:
+            self.assertEqual(stage.extension.recall.stats["window_first"], 1)
+            self.assertEqual(len(stage.host.transfer.reads), 1)
+            self.assertEqual(len(stage.swa_host.transfer.reads), 1)
+        pair.stage_transfers("received")
+        pair.decode_transfers("sent")
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for stage in pair.stages:
+            self.assertEqual(
+                host_hit(stage.cache, list(range(4 * self.PAGE))), 4 * self.PAGE
+            )
+            self.assertEqual(stage.swa_host.available_size(), 0)
+        self._left_bootstrap(pair)
+
     def test_a_covered_offer_with_its_window_is_dropped(self):
         pair, _ = self._stored_and_returning()
         landing = pair.decode.extension.landing

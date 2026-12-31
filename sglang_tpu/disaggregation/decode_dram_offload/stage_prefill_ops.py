@@ -1355,6 +1355,8 @@ class StageRecallOps:
                 "suffix_stale",
                 "vote_pinned_pages",
                 "vote_unprotected_pages",
+                "window_first",
+                "window_denied_full_pages",
                 "no_memory",
                 "refused",
                 "ready_timeout",
@@ -1668,9 +1670,20 @@ class StageRecallOps:
             pull.locks = lock_host_path(ctx.cache, node)
             pull.borrowed = segments
         full_tokens = 0 if window_only else (pages - first_page) * page
+        window_tokens = len(pull.swa_blocks) * page
+        full = (ctx.host_pool, full_tokens, ComponentType.FULL)
+        window = (ctx.swa_host_pool, window_tokens, ComponentType.SWA)
+        # An unfillable window invalidates the whole landing. When its
+        # pool is under pressure, claim the window before evicting FULL
+        # paths for an unusable offer. Keep normal and single-pool order.
+        window_first = (
+            full_tokens > 0
+            and window_tokens > 0
+            and ctx.swa_host_pool.available_size() < window_tokens
+        )
+        self.stats["window_first"] += window_first
         for pool, tokens, component in (
-            (ctx.host_pool, full_tokens, ComponentType.FULL),
-            (ctx.swa_host_pool, len(pull.swa_blocks) * page, ComponentType.SWA),
+            (window, full) if window_first else (full, window)
         ):
             if not tokens:
                 continue
@@ -1680,6 +1693,8 @@ class StageRecallOps:
             indices = pool.alloc(tokens)
             if indices is None:
                 self.stats["no_memory"] += 1
+                if window_first and component == ComponentType.SWA:
+                    self.stats["window_denied_full_pages"] += full_tokens // page
                 self._failed(room, f"no_host_memory_{component.name.lower()}")
                 return False
             if component == ComponentType.FULL:
