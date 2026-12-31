@@ -247,6 +247,7 @@ class StageRecallCore:
         self.stats = dict.fromkeys(
             (
                 "offers",
+                "early_evals",
                 "pulls",
                 "pulled_pages",
                 "held",
@@ -285,22 +286,25 @@ class StageRecallCore:
             if pages:
                 votes.all_of.add(f"recall?{room}:{pages}")
         for room, recall in self._recalls.items():
-            if not recall.late:
-                votes.all_of.add(f"recall@{room}")
-                if self._ops.too_slow(room, recall.pages, recall.phase == "pull"):
-                    votes.any_of.add(f"recall~{room}")
-            if recall.phase == "eval":
-                votes.all_of.add(f"recall={room}")
-                if recall.lacks_here:
-                    votes.any_of.add(f"recall+{room}")
-                continue
-            outcome = False if recall.failed_here else self._ops.outcome(room)
-            if outcome is not None:
-                votes.all_of.add(f"recall!{room}")
-                if not outcome:
-                    votes.any_of.add(f"recall-{room}")
+            self._vote_recall(votes, room, recall)
 
-    def settle(self, verdict: Verdict) -> None:
+    def _vote_recall(self, votes: Votes, room: int, recall: _Recall) -> None:
+        if not recall.late:
+            votes.all_of.add(f"recall@{room}")
+            if self._ops.too_slow(room, recall.pages, recall.phase == "pull"):
+                votes.any_of.add(f"recall~{room}")
+        if recall.phase == "eval":
+            votes.all_of.add(f"recall={room}")
+            if recall.lacks_here:
+                votes.any_of.add(f"recall+{room}")
+            return
+        outcome = False if recall.failed_here else self._ops.outcome(room)
+        if outcome is not None:
+            votes.all_of.add(f"recall!{room}")
+            if not outcome:
+                votes.any_of.add(f"recall-{room}")
+
+    def settle(self, verdict: Verdict) -> Votes | None:
         for room in sorted(self._recalls):
             recall = self._recalls[room]
             timed = f"recall@{room}" in verdict.all_of
@@ -337,6 +341,7 @@ class StageRecallCore:
                 if self._tracer is not None:
                     self._tracer.emit("recall_late", room=room, pages=recall.pages)
                 self._ops.resolve(room)
+        evaluated = None
         for name in sorted(verdict.all_of):
             if not name.startswith("recall?") or not self._done.first_time(name):
                 continue
@@ -347,6 +352,15 @@ class StageRecallCore:
             self._recalls[room] = _Recall(
                 pages=pages, phase="eval", lacks_here=bool(self._ops.lacks(room, pages))
             )
+
+            # The same verdict just let every stage inspect the tree. Send
+            # these results while the rest of the pipeline advances. A pull
+            # still needs a later unanimous evaluation and timing verdict.
+            if evaluated is None:
+                evaluated = Votes()
+            self._vote_recall(evaluated, room, self._recalls[room])
+            self.stats["early_evals"] += 1
+        return evaluated
 
     def _decide_pull(
         self, room: int, recall: _Recall, lacking: bool, slow: bool
@@ -405,9 +419,10 @@ class StagePrefillWorkers:
         self.push.votes(votes)
         return votes
 
-    def apply(self, verdict: Verdict) -> None:
-        self.recall.settle(verdict)
+    def apply(self, verdict: Verdict) -> Votes | None:
+        evaluated = self.recall.settle(verdict)
         self.push.settle(verdict)
+        return evaluated
 
     def busy(self) -> bool:
         return self.push.has_pushes_in_flight() or self.recall.has_recalls_in_flight()

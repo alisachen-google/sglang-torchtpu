@@ -167,15 +167,17 @@ class _Ring:
             for s in range(stages)
         ]
 
-    def step(self, n=1):
+    def step(self, n=1, *, publish_evaluated=True):
         for _ in range(n):
             for stage, ballot in zip(self.stages, self._ballots):
                 ballot.cast(stage.cast(self.rooms))
             # The verdict travels beside the vote ids of concluded transfers.
             consensus = {3: False, 4: True, **self._ballots[0].decide()}
             verdict = agreement.Verdict.of(consensus)
-            for stage in self.stages:
-                stage.apply(verdict)
+            for stage, ballot in zip(self.stages, self._ballots):
+                evaluated = stage.apply(verdict)
+                if publish_evaluated and evaluated is not None:
+                    ballot.extend(evaluated)
             self._stores.step()
             self.slot += 1
 
@@ -230,6 +232,25 @@ class TestBallot(unittest.TestCase):
         second.cast(agreement.Votes())
         stores.step()
         self.assertEqual(first.decide(), {})
+
+    def test_extension_keeps_existing_votes_until_the_next_regular_cast(self):
+        stores, ballots = self._ballots(lag=1)
+        held = agreement.Votes(all_of={"push?a", "recall!7"}, any_of={"recall-7"})
+        new = agreement.Votes(all_of={"recall=8", "recall@8"}, any_of={"recall+8"})
+        for ballot in ballots:
+            ballot.cast(held)
+            ballot.extend(new)
+            ballot.extend(new)
+        stores.step()
+        verdict = agreement.Verdict.of(ballots[0].decide())
+        self.assertEqual(verdict.all_of, held.all_of | new.all_of)
+        self.assertEqual(verdict.any_of, held.any_of | new.any_of)
+        for ballot in ballots:
+            ballot.cast(held)
+        stores.step()
+        verdict = agreement.Verdict.of(ballots[0].decide())
+        self.assertEqual(verdict.all_of, held.all_of)
+        self.assertEqual(verdict.any_of, held.any_of)
 
 
 class TestPush(unittest.TestCase):
@@ -422,6 +443,48 @@ class TestRecall(unittest.TestCase):
     def _offer(self, ring, pages=5, stages=None):
         for ops in ring.ops if stages is None else [ring.ops[s] for s in stages]:
             ops.offers[self.ROOM] = pages
+
+    def test_eval_advances_one_slot_but_still_waits_for_the_last_stage(self):
+        for lag in (1, 3, 7):
+            starts = []
+            for publish in (False, True):
+                ring = _Ring(stages=8, lag=lag)
+                self._offer(ring)
+                ring.ops[-1].lacking.add(self.ROOM)
+                ring.step(2 * lag + 5, publish_evaluated=publish)
+                seen = ring.same_on_every_stage(self, "lacks", "start")
+                self.assertEqual([row[1] for row in seen], ["lacks", "start"])
+                self.assertEqual(seen[0][0], lag)
+                starts.append(seen[1][0])
+            self.assertEqual(starts, [2 * lag + 1, 2 * lag])
+
+    def test_last_stage_can_veto_an_early_evaluation(self):
+        ring = _Ring(stages=8, lag=3)
+        self._offer(ring)
+        ring.ops[0].lacking.add(self.ROOM)
+        ring.ops[-1].slow = True
+        ring.step(12)
+        self.assertEqual(ring.same_on_every_stage(self, "start"), [])
+        self.assertEqual(len(ring.same_on_every_stage(self, "skipped")), 1)
+        self.assertEqual(len(ring.same_on_every_stage(self, "resolve")), 1)
+
+    def test_multiple_new_votes_do_not_override_the_inflight_page_limit(self):
+        ring = _Ring(stages=8, lag=2, max_inflight_pages=6)
+        ring.rooms.append(self.ROOM + 1)
+        for ops in ring.ops:
+            for room in ring.rooms:
+                ops.lacking.add(room)
+                ops.offers[room] = 5
+        ring.step(10)
+        started = ring.same_on_every_stage(self, "start")
+        self.assertEqual(len(started), 1)
+        for ops in ring.ops:
+            ops.read_outcomes[started[0][2]] = True
+        ring.step(10)
+        self.assertEqual(len(ring.same_on_every_stage(self, "commit")), 1)
+        self.assertEqual(len(ring.same_on_every_stage(self, "start")), 2)
+        for stage in ring.stages:
+            self.assertEqual(stage.recall.stats["early_evals"], 2)
 
     def test_every_stage_pulls_when_any_stage_lacks_the_prefix(self):
         ring = _Ring()

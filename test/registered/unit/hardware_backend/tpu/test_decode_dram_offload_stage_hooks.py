@@ -79,7 +79,7 @@ class TestOwnedRooms(unittest.TestCase):
 
 
 class TestReleaseConsensusStep(unittest.TestCase):
-    def _step(self, received, *, decides=False, verdict=None):
+    def _step(self, received, *, decides=False, verdict=None, evaluated=None):
         extension = hooks.PipelinePrefillOffloadExtension(
             workers=MagicMock(**{"counters.return_value": {}}),
             push=SimpleNamespace(stats={}),
@@ -92,9 +92,24 @@ class TestReleaseConsensusStep(unittest.TestCase):
             tree_cache=None,
             disagg_prefill_bootstrap_queue=SimpleNamespace(queue=[]),
         )
+        extension.workers.apply.return_value = evaluated
         with patch.object(hooks, "_extension", return_value=extension):
             out = hooks._get_prefill_transferred_ids(lambda _: received, scheduler)
+        extension.ballot.cast.assert_called_once()
+        if evaluated is None:
+            extension.ballot.extend.assert_not_called()
+        else:
+            extension.ballot.extend.assert_called_once_with(evaluated)
         return out, extension.workers.apply.call_args.args[0]
+
+    def test_new_evaluation_is_published_but_cannot_change_this_verdict(self):
+        from sglang_tpu.disaggregation.decode_dram_offload.stage_agreement import Votes
+
+        received = {7: True, MARK + "recall?12:3": False}
+        new = Votes(all_of={"recall@12", "recall=12"}, any_of={"recall+12"})
+        out, verdict = self._step(dict(received), evaluated=new)
+        self.assertEqual(out, received)
+        self.assertEqual(verdict.all_of, {"recall?12:3"})
 
     def test_a_later_stage_takes_an_empty_consensus(self):
         received = _received_empty()
