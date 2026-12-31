@@ -1499,3 +1499,114 @@ def test_refresh_retries_one_waiter_at_a_time():
         assert not loads._waiters
 
     asyncio.run(run())
+
+
+def _reuse_policy(*, keep_pin=False, metric=METRIC_DECODE_RESIDENT_KV):
+    clock = _ManualClock()
+    pool = PoolConfig(
+        name="decode",
+        load_metric=metric,
+        num_reference_engines=8,
+        guardrails=(("num_waiting_reqs", 10),),
+        spillover_gate=SpilloverGate(multiplier=1.25, min_load=1000, min_delta=500),
+        keep_pin_on_spill=keep_pin,
+    )
+    policy = SessionAffinityPolicy(
+        decode_pool=pool,
+        loads=EngineLoads(
+            clock=clock, req_token_weight=0, ws_weight=0, ws_half_life_secs=60
+        ),
+        rng=random.Random(10),
+    )
+    _set_load(policy, D1, num_used_tokens=0)
+    _set_load(policy, D2, num_used_tokens=1000, num_running_reqs=1000)
+    assert _reuse_turn(policy, 200).engine == D1
+    return policy, clock
+
+
+def _reuse_turn(policy, size, *, key="session", workers=(D1, D2)):
+    return policy.select(
+        prefill_urls=[P1],
+        decode_urls=list(workers),
+        routing_key=key,
+        est_tokens=size,
+    )[1]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "own,peer,seconds,size,expected",
+    [
+        (1650, 1000, 0, 250, D1),  # Moving would need an extra 200.
+        (1650, 1000, 60, 250, D2),  # Half of the estimate has decayed.
+        (1650, 1000, 0, 150, D2),  # Delta exactly meets the threshold.
+        (1650, 1000, 0, 151, D1),
+        (1700, 1000, 0, 10000, D2),  # Prior length caps reuse.
+        (4000, 3000, 0, 250, D1),  # Ratio equality does not spill.
+        (4001, 3000, 0, 250, D2),
+        (1650, 1000, 0, 0, D2),
+        (1650, 1000, 0, -1, D2),
+    ],
+)
+def test_decode_reuse_prices_only_the_extra_prompt(own, peer, seconds, size, expected):
+    policy, clock = _reuse_policy()
+    clock.advance(seconds)
+    _set_load(policy, D1, num_used_tokens=own)
+    _set_load(policy, D2, num_used_tokens=peer)
+    d = _reuse_turn(policy, size)
+    assert d.engine == expected
+    assert d.policy == (POLICY_STICKY if expected == D1 else POLICY_OVERLOADED)
+
+
+@pytest.mark.unit
+def test_decode_reuse_keeps_pending_accounting_and_credit():
+    policy, _ = _reuse_policy()
+    _set_load(policy, D1, num_used_tokens=1650)
+    _set_load(policy, D2, num_used_tokens=1000)
+    d = _reuse_turn(policy, 250)
+    assert d.engine == D1
+    assert policy.loads.get_effective(D1, METRIC_DECODE_RESIDENT_KV) == 1700
+    assert policy.loads.get_effective(D2, METRIC_DECODE_RESIDENT_KV) == 1000
+    assert policy.loads.get_session_footprint("session") == (D1, 250)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "reason", ["guardrail", "unreachable", "other_pin", "new_key", "keep_pin"]
+)
+def test_decode_reuse_cannot_override_fallback_or_other_pins(reason):
+    policy, _ = _reuse_policy(keep_pin=reason == "keep_pin")
+    _set_load(
+        policy,
+        D1,
+        num_used_tokens=1650,
+        num_waiting_reqs=11 if reason == "guardrail" else 0,
+    )
+    _set_load(policy, D2, num_used_tokens=1000)
+    if reason == "other_pin":
+        policy.loads.record_session_footprint("session", D2, 200)
+    d = _reuse_turn(
+        policy,
+        250,
+        key="fresh" if reason == "new_key" else "session",
+        workers=(D2,) if reason == "unreachable" else (D1, D2),
+    )
+    assert d.engine == D2
+
+
+@pytest.mark.unit
+def test_decode_reuse_compares_only_guardrail_passing_peers():
+    policy, _ = _reuse_policy()
+    _set_load(policy, D1, num_used_tokens=1650)
+    _set_load(policy, D2, num_used_tokens=1000)
+    d3 = "http://d3:30000"
+    _set_load(policy, d3, num_used_tokens=0, num_waiting_reqs=11)
+    assert _reuse_turn(policy, 250, workers=(D1, D2, d3)).engine == D1
+
+
+@pytest.mark.unit
+def test_decode_reuse_does_not_change_request_count_comparisons():
+    policy, _ = _reuse_policy(metric=METRIC_TOTAL_REQS)
+    _set_load(policy, D1, num_running_reqs=1650)
+    _set_load(policy, D2, num_running_reqs=1000)
+    assert _reuse_turn(policy, 250).engine == D2
