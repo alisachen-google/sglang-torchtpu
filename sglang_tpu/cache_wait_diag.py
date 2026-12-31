@@ -118,6 +118,20 @@ def _enabled() -> bool:
     return _ENABLED
 
 
+def start_load_timer() -> float | None:
+    return time.perf_counter() if _enabled() else None
+
+
+def record_load_interval(
+    name: str, start: float | None, full_tokens: int = 0
+) -> None:
+    """Measure host time only. A launch lead need not be a reduction in wait."""
+    if start is not None:
+        _STATS.add(name, time.perf_counter() - start)
+        if full_tokens:
+            _STATS.add_tokens(name, full_tokens)
+
+
 # Node ids the copy-ahead walks reached on the last refill, and of those the ones
 # left without a copy, with why. Filled only while the diag is on.
 _WINDOW_SEEN: set = set()
