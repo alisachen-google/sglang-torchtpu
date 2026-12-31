@@ -202,6 +202,7 @@ class _Recall:
     phase: str
     lacks_here: bool = False
     window_only: bool = False
+    first_page: int = 0
     failed_here: bool = False
     # Decided to pull, waiting for landing room.
     waited: bool = False
@@ -226,7 +227,8 @@ class StageRecallCore:
         offered prefix; from the tree alone.
     can_repair_window(room) -> bool: this stage has FULL to the exact end
         and its peers can register the trailing window alone.
-    start(room, pages, *, window_only) -> bool: reserve and ask the hosting decode
+    reusable_pages(room) -> int: the completed, contiguous FULL host prefix.
+    start(room, pages, *, window_only, first_page): reserve and ask the hosting decode
         rank for this stage's share; False if it could not.
     outcome(room) -> Optional[bool]: None until this stage's read settled or
         was refused; then whether the pages arrived. Drives the read.
@@ -298,6 +300,8 @@ class StageRecallCore:
                     votes.any_of.add(f"recall+{room}")
                     if self._ops.can_repair_window(room):
                         votes.all_of.add(f"recall_window:{room}")
+                    elif first := self._ops.reusable_pages(room):
+                        votes.all_of.add(f"recall_from:{room}:{first}")
                 continue
             outcome = False if recall.failed_here else self._ops.outcome(room)
             if outcome is not None:
@@ -315,6 +319,11 @@ class StageRecallCore:
                     # Only unanimous coverage may omit FULL. Keep the ordinary
                     # logical page budget even for the smaller landing.
                     recall.window_only = f"recall_window:{room}" in verdict.all_of
+                    # Each stage must see the same completed host span. Any
+                    # disagreement falls back to the complete offered prefix.
+                    first = self._ops.reusable_pages(room)
+                    agreed = f"recall_from:{room}:{first}" in verdict.all_of
+                    recall.first_page = first if agreed else 0
                     self._decide_pull(
                         room, recall, f"recall+{room}" in verdict.any_of, slow
                     )
@@ -331,7 +340,7 @@ class StageRecallCore:
                 else:
                     self.stats["pulls"] += 1
                     if not recall.window_only:
-                        self.stats["pulled_pages"] += recall.pages
+                        self.stats["pulled_pages"] += recall.pages - recall.first_page
                     self._ops.commit(room)
                 if self._tracer is not None:
                     self._tracer.emit(
@@ -392,7 +401,10 @@ class StageRecallCore:
         if decision == "pull":
             recall.phase = "pull"
             recall.failed_here = not self._ops.start(
-                room, recall.pages, window_only=recall.window_only
+                room,
+                recall.pages,
+                window_only=recall.window_only,
+                first_page=recall.first_page,
             )
             return
         self.stats[decision] += 1

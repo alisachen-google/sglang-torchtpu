@@ -1299,6 +1299,46 @@ class TestHybridModelWithAWindowedDraftBehindEightRanks(CustomTestCase):
         self.assertEqual(landing.stats["held"], 1)
         self.assertEqual(pair.holds(), ([False] * self.STAGES, False))
 
+    def test_partial_host_prefix_still_waits_for_the_whole_window_and_draft(self):
+        pair = self._pair()
+        self._announce(pair)
+        self._push(pair)
+        self._store(pair)
+        kept = 3 * self.PAGE
+        for stage in pair.stages:
+            stage.cache.evict_host(len(self.SESSION), ComponentType.FULL)
+            radix_host_ops.insert_host_prefix(
+                stage.cache,
+                RadixKey(array("q", self.SESSION[:kept])),
+                stage.host.alloc(kept),
+                self.PAGE,
+            )
+        tokens = self.SESSION + list(range(1000, 1000 + self.PAGE))
+        reqs = pair.request(7, tokens)
+        pair.decode.queue.queue.append(SimpleNamespace(req=reqs[0]))
+        pair.decode_offers(7, self.SESSION)
+        pair.decode_asks_for(7)
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for index, stage in enumerate(pair.stages):
+            (full,) = stage.host.transfer.reads.values()
+            (swa,) = stage.swa_host.transfer.reads.values()
+            self.assertEqual(len(full["remote_block_ids"]), 1)
+            self.assertEqual(len(swa["remote_block_ids"]), 2)
+            stage.host.transfer.complete("received")
+            stage.swa_host.transfer.complete("received")
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        self.assertNotIn((0, ["rid-7"]), pair.popped)
+        last = pair.stages[self.LAST]
+        (draft,) = last.draft_swa.transfer.reads.values()
+        self.assertEqual(draft["remote_block_ids"], swa["remote_block_ids"])
+        last.draft_swa.transfer.complete("received")
+        pair.decode_transfers("sent")
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for index, stage in enumerate(pair.stages):
+            self.assertEqual(host_hit(stage.cache, self.SESSION), len(self.SESSION))
+            self.assertEqual(stage.extension.recall.stats["suffix_saved_pages"], 3)
+            self.assertIn((index, ["rid-7"]), pair.popped)
+
     def _window_repair(self):
         pair = self._pair()
         self._announce(pair)

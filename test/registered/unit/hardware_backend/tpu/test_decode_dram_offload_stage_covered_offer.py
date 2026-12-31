@@ -484,6 +484,109 @@ class TestAnOfferThatAddsPagesIsStillRecalled(_PairCase):
                 self.assertEqual(self._held(pair), [True, True])
                 self._recalled(pair, len(SESSION))
 
+    def _held_host_prefix(self, depth=8):
+        pair = _Pair(self)
+        self._stored_on_the_decode(pair)
+        for stage in pair.stages:
+            stage.cache.evict_host(len(SESSION), FULL)
+            radix_host_ops.insert_host_prefix(
+                stage.cache,
+                RadixKey(array("q", SESSION[:depth])),
+                stage.host.alloc(depth),
+                1,
+            )
+            self.assertEqual(host_hit(stage.cache, SESSION), depth)
+        self._returns(pair)
+        self._asks(pair, 7, pair.stages)
+        return pair
+
+    def test_only_the_missing_suffix_is_registered_and_allocated(self):
+        pair = self._held_host_prefix()
+        for stage in pair.stages:
+            # Enough for the completed path, too small for another whole copy.
+            stage.host.capacity = len(SESSION)
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for index, stage in enumerate(pair.stages):
+            (read,) = stage.host.transfer.reads.values()
+            (registration,) = pair.decode_pool(index).registrations.values()
+            self.assertEqual(registration[1], list(range(8, 16)))
+            self.assertEqual(read["remote_block_ids"], registration[1])
+            self.assertEqual(read["local_block_ids"], list(range(8, 16)))
+            stage.cache.evict_host(len(SESSION), FULL)
+            self.assertEqual(host_hit(stage.cache, SESSION), 8)
+        pair.stage_transfers("received")
+        pair.decode_transfers("sent")
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for stage in pair.stages:
+            self.assertEqual(stage.extension.recall.stats["suffix_saved_pages"], 8)
+            self.assertEqual(stage.extension.workers.recall.stats["pulled_pages"], 8)
+            self.assertEqual(stage.host.used, len(SESSION))
+            self.assertEqual(host_hit(stage.cache, SESSION), len(SESSION))
+        self._left_bootstrap(pair)
+
+    def test_failed_suffix_read_unlocks_and_keeps_the_borrowed_span(self):
+        pair = self._held_host_prefix(5)
+        # Isolate the recall's locks from the independent background push
+        # that can pick up the same short leaf as soon as bootstrap ends.
+        push_cls = type(pair.stages[0].extension.push)
+        with patch.object(push_cls, "pick", return_value=[]):
+            pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+            pair.stage_transfers("received")
+            pair.stages[-1].host.transfer.complete("failed")
+            pair.decode_transfers("sent")
+            pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for stage in pair.stages:
+            self.assertEqual(stage.extension.workers.recall.stats["failed"], 1)
+            self.assertEqual(host_hit(stage.cache, SESSION), 5)
+            self.assertEqual(stage.host.used, 5)
+            stage.cache.evict_host(5, FULL)
+            self.assertEqual(stage.host.used, 0)
+            self.assertFalse(stage.extension.recall._reusable_pages)
+        self._left_bootstrap(pair)
+
+    def test_revalidate_after_vote_before_landing(self):
+        pair = self._held_host_prefix()
+        last = pair.stages[-1]
+        ops = last.extension.recall
+        start = ops.start
+
+        def evict_then_start(room, pages, **kwargs):
+            self.assertEqual(kwargs["first_page"], 8)
+            last.cache.evict_host(8, FULL)
+            self.assertEqual(last.host.used, 0)
+            return start(room, pages, **kwargs)
+
+        push_cls = type(pair.stages[0].extension.push)
+        with patch.object(push_cls, "pick", return_value=[]), patch.object(
+            ops, "start", side_effect=evict_then_start
+        ):
+            pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+            self.assertFalse(last.host.transfer.reads)
+            pair.stage_transfers("received")
+            pair.decode_transfers("sent")
+            pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        self.assertEqual(ops.stats["suffix_stale"], 1)
+        for stage in pair.stages:
+            self.assertEqual(stage.extension.workers.recall.stats["failed"], 1)
+            self.assertEqual(stage.host.used, 0 if stage is last else 8)
+            self.assertNotIn(7, stage.extension.recall._pins)
+        self._left_bootstrap(pair)
+
+    def test_different_completed_spans_fall_back_to_full_on_all_stages(self):
+        pair = self._held_host_prefix()
+        pair.stages[-1].cache.evict_host(len(SESSION), FULL)
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for stage in pair.stages:
+            (read,) = stage.host.transfer.reads.values()
+            self.assertEqual(read["remote_block_ids"], list(range(16)))
+        pair.stage_transfers("received")
+        pair.decode_transfers("sent")
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for stage in pair.stages:
+            self.assertEqual(stage.extension.recall.stats["suffix_saved_pages"], 0)
+            self.assertEqual(host_hit(stage.cache, SESSION), len(SESSION))
+        self._left_bootstrap(pair)
+
     def test_a_prefix_the_prefill_holds_half_of_is_pulled(self):
         """Covered to page 8, offered 16: the offer adds pages, so it goes
         through the votes as before the filter."""
@@ -600,6 +703,36 @@ class TestAHybridModel(_PairCase):
         pair.ring_step(1)
         self.assertEqual([s.channel._covered_pages[7] for s in pair.stages], [0, 0])
         return pair
+
+    def test_a_one_page_suffix_keeps_the_complete_two_page_window(self):
+        pair, _ = self._stored_and_returning()
+        for stage in pair.stages:
+            stage.cache.evict_host(4 * self.PAGE, FULL)
+            depth = 3 * self.PAGE
+            radix_host_ops.insert_host_prefix(
+                stage.cache,
+                RadixKey(array("q", range(depth))),
+                stage.host.alloc(depth),
+                self.PAGE,
+            )
+        self._asks(pair, 7, pair.stages)
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for stage in pair.stages:
+            (full,) = stage.host.transfer.reads.values()
+            (window,) = stage.swa_host.transfer.reads.values()
+            self.assertEqual(full["remote_block_ids"], [3])
+            self.assertEqual(window["remote_block_ids"], [0, 1])
+        pair.stage_transfers("received")
+        pair.decode_transfers("sent")
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for stage in pair.stages:
+            self.assertEqual(stage.extension.recall.stats["suffix_saved_pages"], 3)
+            self.assertEqual(
+                host_hit(stage.cache, list(range(4 * self.PAGE))), 4 * self.PAGE
+            )
+            self.assertEqual(stage.swa_host.used, self.WINDOW)
+            self.assertEqual(stage.host.used, 4 * self.PAGE)
+        self._left_bootstrap(pair)
 
     def test_full_pages_without_a_window_recall_only_the_window(self):
         pair = self._missing_window()
