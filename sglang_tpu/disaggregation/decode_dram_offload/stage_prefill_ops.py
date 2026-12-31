@@ -111,15 +111,30 @@ class PageByteCheck:
         return names[len(names) - count :] if count else []
 
     def record(
-        self, scope: Any, tokens: List[int], pool: Any, pages: List[int], kind: str
+        self,
+        scope: Any,
+        tokens: List[int],
+        pool: Any,
+        pages: List[int],
+        kind: str,
+        *,
+        positions: Optional[List[int]] = None,
     ) -> None:
-        """At a push: ``pages`` hold the last ``len(pages)`` pages of ``tokens``."""
+        """Name every pushed page by its branch position, defaulting to a tail."""
         contents = self._content(pool, pages)
         if contents is None:
             return
-        for name, content in zip(
-            self._names(scope, tokens, kind, len(pages)), contents
-        ):
+        if positions is None:
+            names = self._names(scope, tokens, kind, len(pages))
+        else:
+            branch = _page_digests((scope, kind), tokens, self._page_size)
+            if len(positions) != len(pages) or any(
+                page < 0 or page >= len(branch) for page in positions
+            ):
+                logger.warning("[dram-offload] invalid window offsets for byte check")
+                return
+            names = [branch[page] for page in positions]
+        for name, content in zip(names, contents):
             self._pushed.setdefault(name, set()).add(content)
             self._pushed.move_to_end(name)
         while len(self._pushed) > _VERIFY_RECORDS:
@@ -154,7 +169,9 @@ class PageByteCheck:
         return mismatched
 
 
-def _lay_out_windows(windows: List[Tuple[int, List[int]]]) -> List[int]:
+def _lay_out_windows(
+    windows: List[Tuple[int, List[int]]], *, positions: Optional[List[int]] = None
+) -> List[int]:
     """The SWA host pages of a push that brings ``windows``, each (pages of
     the branch it ends after, its pages): the window page of every page of
     the branch that a window covers, in the order of the branch and each
@@ -164,7 +181,12 @@ def _lay_out_windows(windows: List[Tuple[int, List[int]]]) -> List[int]:
     for end, pages in windows:
         for page, host_page in zip(range(end - len(pages), end), pages):
             by_page.setdefault(page, host_page)
-    return [by_page[page] for page in sorted(by_page)]
+    ordered = sorted(by_page)
+    if positions is not None:
+        # The verifier must name each physical page by the same logical offset
+        # as the transfer. Interior windows can have gaps and share pages.
+        positions.extend(ordered)
+    return [by_page[page] for page in ordered]
 
 
 def _with_windows(key: str, ends: Tuple[int, ...]) -> str:
@@ -1121,7 +1143,10 @@ class StagePushOps:
         path, pages, swa_pages = self._pages_of(node)
         # The windows that end inside the branch, and the one at its end.
         inside = self._windows_inside(node) if swa_pages else []
-        windows = _lay_out_windows(inside + [(len(pages), swa_pages)])
+        positions: Optional[List[int]] = [] if self._byte_check is not None else None
+        windows = _lay_out_windows(
+            inside + [(len(pages), swa_pages)], positions=positions
+        )
         window_ends = [end for end, _ in inside] + [len(pages)] if inside else []
         # Not again at this length, stored or not.
         self._pushed_len[node] = len(path)
@@ -1183,12 +1208,22 @@ class StagePushOps:
                 self._byte_check.record(scope, path, self._draft_pool, pages, "draft")
             if swa_pages and self._draft_swa_pool is not None:
                 self._byte_check.record(
-                    scope, path, self._draft_swa_pool, swa_pages, "draft window"
+                    scope,
+                    path,
+                    self._draft_swa_pool,
+                    windows,
+                    "draft window",
+                    positions=positions,
                 )
             self._byte_check.record(scope, path, ctx.host_pool, pages, "full")
             if swa_pages:
                 self._byte_check.record(
-                    scope, path, ctx.swa_host_pool, swa_pages, "window"
+                    scope,
+                    path,
+                    ctx.swa_host_pool,
+                    windows,
+                    "window",
+                    positions=positions,
                 )
         sent = ctx.channel.send_stage_push(
             peers=candidate.fork_peers or self._routes[node],
