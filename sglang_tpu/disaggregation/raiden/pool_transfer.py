@@ -2316,8 +2316,9 @@ class RaidenPoolTransfer:
                 return True
             if time.monotonic() < request.next_attempt:
                 return False
-            if not all(
-                part["done"] for part in request.parts.values() if self._is_cut(part)
+            if any(
+                not part["done"] and self._is_cut(part)
+                for part in request.parts.values()
             ):
                 # The parts cut from the closing transfer land before it,
                 # _ROOM_TRANSFERS_IN_FLIGHT at a time.
@@ -2496,10 +2497,14 @@ class RaidenPoolTransfer:
         _ROOM_TRANSFERS_IN_FLIGHT at a time, a later one waiting for one in
         flight to land. False only when staging admission has to be retried."""
         mgr = self.manager
+        if not request.parts:
+            return True
+        # A long room can have many announced pieces. Only live ones
+        # count against its limit. Inspect source metadata only for those.
         in_flight = sum(
-            self._in_flight(part)
+            self._is_cut(part)
             for part in request.parts.values()
-            if self._is_cut(part)
+            if self._in_flight(part)
         )
         for index in sorted(request.parts):
             part = request.parts[index]
@@ -2511,7 +2516,8 @@ class RaidenPoolTransfer:
                 continue
             if set(part["sources"]) != request.ranks:
                 continue
-            if self._is_cut(part) and in_flight >= _ROOM_TRANSFERS_IN_FLIGHT:
+            cut = self._is_cut(part)
+            if cut and in_flight >= _ROOM_TRANSFERS_IN_FLIGHT:
                 # Cut parts follow the early ones, so every later part waits too.
                 break
             if time.monotonic() < part["next_attempt"]:
@@ -2526,7 +2532,7 @@ class RaidenPoolTransfer:
             start, count = geometries.pop()
             if not self._admit(room, request, ("p", index)):
                 return False
-            in_flight += self._is_cut(part)
+            in_flight += cut
             if mgr.attn_tp_rank != 0:
                 part["accepted"] = True
                 continue
