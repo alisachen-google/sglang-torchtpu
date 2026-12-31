@@ -31,7 +31,7 @@ from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeTransfer
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs as srt_envs
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-from sglang_tpu.disaggregation.decode_dram_offload import offload_trace
+from sglang_tpu.disaggregation.decode_dram_offload import offload_trace, stage_service
 from sglang_tpu.disaggregation.decode_dram_offload.decode_dram_prefix_offerer import (
     DecodeDramPrefixOfferer,
 )
@@ -145,6 +145,7 @@ class PipelinePrefillOffloadExtension(msgspec.Struct, frozen=True):
     push: Any
     recall: Any
     ballot: StageBallot
+    service: Optional[stage_service.DecodeService] = None
 
 
 DramOffloadExtension = Union[
@@ -309,6 +310,9 @@ def _pipeline_prefill_extension(
         ),
         push=push,
         recall=recall,
+        service=stage_service.DecodeService(manager.pp_size)
+        if manager.pp_rank == 0
+        else None,
         ballot=StageBallot(
             _stage_votes(manager), stage=manager.pp_rank, stages=manager.pp_size
         ),
@@ -460,6 +464,8 @@ def _release_all(extension: DramOffloadExtension) -> None:
         extension.recall.release_all()
         if isinstance(extension, PipelinePrefillOffloadExtension):
             extension.workers.push.reset()
+            if extension.service is not None:
+                extension.service.reset()
     else:
         extension.landing.release_all()
         extension.source.release_all()
@@ -566,8 +572,45 @@ def _move_bootstrapped_on_a_stage(
         extension.push.note_decode_of(
             req, recalled=req.bootstrap_room in extension.recall.recalled
         )
+        if extension.service is not None:
+            extension.service.bootstrap(req)
     extension.recall.drop_departed(queue.queue)
     return bootstrapped
+
+
+def _choose_prefill_head(scheduler, extension, consensus):
+    from sglang.srt.managers.schedule_policy import (
+        CacheAgnosticPolicy,
+        longest_prompt_key,
+    )
+    from sglang.srt.runtime_context import get_schedule
+
+    policy = getattr(scheduler, "policy", None)
+    if policy is None or policy.policy != CacheAgnosticPolicy.LPF:
+        return
+    if extension.service is not None:
+        key = extension.service.propose(
+            scheduler.waiting_queue,
+            longest_prompt_key,
+            get_schedule().lpf_yield_tokens_per_arrival,
+        )
+        if key is not None:
+            consensus[key] = False
+    # A missed admission (e.g. no free row) expires on the next iteration.
+    policy._pd_lpf_order = stage_service.receive(consensus)
+
+
+def _calc_priority(upstream, policy, *args, **kwargs):
+    order = upstream(policy, *args, **kwargs)
+    pair = getattr(policy, "_pd_lpf_order", None)
+    if pair is not None:
+        policy._pd_lpf_order = None
+        if stage_service.apply(order, pair):
+            count = getattr(policy, "_pd_lpf_served", 0) + 1
+            policy._pd_lpf_served = count
+            if count == 1 or count % 64 == 0:
+                logger.info("PP prefill LPF queue adjustments: %d", count)
+    return order
 
 
 def _get_prefill_transferred_ids(upstream: Callable, scheduler: Any) -> Any:
@@ -591,6 +634,7 @@ def _get_prefill_transferred_ids(upstream: Callable, scheduler: Any) -> Any:
     if extension.ballot.decides:
         consensus = {**consensus, **extension.ballot.decide()}
     extension.workers.apply(Verdict.of(consensus))
+    _choose_prefill_head(scheduler, extension, consensus)
     _log_stage_counters(extension)
     return consensus
 
@@ -779,6 +823,8 @@ def _checkpoint(upstream, cache, req, **kwargs):
         extension.push.track_host_leaf(req)
         if isinstance(extension, PipelinePrefillOffloadExtension):
             extension.recall.note_admitted(req)
+            if extension.service is not None:
+                extension.service.checkpoint(req)
         tracer = extension.push._tracer
         if isinstance(tracer, offload_trace.Tracer) and not getattr(
             req, "_pd_offload_admit_traced", False
@@ -889,11 +935,13 @@ def _patch_targets() -> tuple[tuple[Any, str, Callable], ...]:
     from sglang.srt.disaggregation.prefill import PrefillBootstrapQueue
     from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
     from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.managers.schedule_policy import SchedulePolicy
     from sglang.srt.managers.scheduler_components.weight_updater import (
         SchedulerWeightUpdaterManager,
     )
 
     return (
+        (SchedulePolicy, "calc_priority", _calc_priority),
         (UnifiedRadixCache, "reset", _reset_cache),
         (UnifiedRadixCache, "checkpoint", _checkpoint),
         (UnifiedRadixCache, "_evict_device_leaf", _evict_device_leaf),
