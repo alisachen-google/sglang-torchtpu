@@ -610,6 +610,7 @@ def _fp4_qblock_w2_stage_f32_8row(
     block: int,
     *,
     compute_amax: bool = False,
+    first_tiles: list[jax.Array] | None = None,
 ) -> jax.Array | None:
     """Stream 8-row QBLOCK W2 (``He == 4096``, ``len(hs) == 2``) as exact f32 into four ``[8, 1024]`` VMEM refs.
 
@@ -618,7 +619,10 @@ def _fp4_qblock_w2_stage_f32_8row(
     producing output bit-identical to ``_fp4_qblock_w2_tiles``.
 
     Args:
-        hs: Two ``[8, block]`` bf16 intermediate activation strips (``Il == 2 * block``).
+        hs: Two bf16 strips of width ``block`` with eight rows, or four with first_tiles.
+        first_tiles: Optional four f32 output quarters of a preceding four-row
+            expert. Stack corresponding quarters to pack both experts together.
+            No reduction or scale is shared across rows.
         w2, s2: Packed NVFP4 W2 weights ``[Il // 8, He]`` and QBLOCK scale slab.
         b_refs: Sequence of 4 ``[8, He // 4]`` f32 VMEM refs receiving quarters ``0..3``.
         He, Il, block: Static expert hidden width (4096), local inter width (512), qblock (256).
@@ -628,6 +632,8 @@ def _fp4_qblock_w2_stage_f32_8row(
         ``[8, LANE]`` f32 per-lane absmax when ``compute_amax`` is True, else None.
     """
     q_w = He // 4
+    if first_tiles is not None:
+        assert len(first_tiles) == 4 and hs[0].shape[0] == 4
     amax = None
     for q in range(4):
         n0 = q * q_w
@@ -635,6 +641,8 @@ def _fp4_qblock_w2_stage_f32_8row(
         yq = qblock_dot(
             hs[0], w2, s2, 0, block, n0, q_w, block, scale_override=s0
         ) + qblock_dot(hs[1], w2, s2, block, block, n0, q_w, block, scale_override=s1)
+        if first_tiles is not None:
+            yq = jnp.concatenate((first_tiles[q], yq), axis=0)
         b_refs[q][:, :] = yq
         if compute_amax:
             aq = _lane_amax_tree(yq)

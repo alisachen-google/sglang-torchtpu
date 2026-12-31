@@ -3377,7 +3377,8 @@ def test_load_qblock_scale_pair_disjoint_2row_bit_exact(layout, g_pair, nrows):
 
 
 @pytest.mark.parametrize("y_quant", [0, 1])
-def test_w2_8row_and_stage_f32_pack_bit_exact(y_quant):
+@pytest.mark.parametrize("packed_scales", [False, True])
+def test_w2_8row_and_stage_f32_pack_bit_exact(y_quant, packed_scales):
     """8-row stacked W2 + pack and f32-staged W2 + pack match _fp4_qblock_w2_tiles bit-for-bit."""
     from unittest.mock import patch
 
@@ -3388,11 +3389,13 @@ def test_w2_8row_and_stage_f32_pack_bit_exact(y_quant):
 
     from sglang_tpu.megakernels.muse_megakernel.common.dots import (
         _fp4_qblock_w2_stage_f32,
+        _fp4_qblock_w2_stage_f32_8row,
         _fp4_qblock_w2_tiles,
         _fp4_qblock_w2_tiles_8row,
     )
     from sglang_tpu.megakernels.muse_megakernel.common.packing import (
         _pack_y_staged_f32,
+        _pack_y_staged_f32_pair,
         _pack_y_tiles,
         _pack_y_tiles_8row,
     )
@@ -3478,7 +3481,7 @@ def test_w2_8row_and_stage_f32_pack_bit_exact(y_quant):
         )
 
     He, Il, block = 4096, 512, 256
-    rng = np.random.default_rng(1000 + y_quant)
+    rng = np.random.default_rng(1000 + y_quant + 2 * packed_scales)
     h0 = rng.standard_normal((4, block)).astype(np.float32)
     h1 = rng.standard_normal((4, block)).astype(np.float32)
     # Zero row 2 to exercise the amax == 0 guard.
@@ -3489,6 +3492,14 @@ def test_w2_8row_and_stage_f32_pack_bit_exact(y_quant):
     s2_bf16 = jnp.array(
         rng.uniform(0.1, 2.0, size=(1, 8, He)).astype(np.float32)
     ).astype(jnp.bfloat16)
+
+    def slab(raw):
+        if not packed_scales:
+            return raw
+        bits = jax.lax.bitcast_convert_type(raw[0, :2], jnp.uint16).astype(jnp.uint32)
+        return bits[:1] | (bits[1:] << jnp.uint32(16))
+
+    s_a = slab(s2_bf16)
     cfg = SimpleNamespace(y_quant=y_quant, expert_hidden=He)
 
     with (
@@ -3497,12 +3508,12 @@ def test_w2_8row_and_stage_f32_pack_bit_exact(y_quant):
         patch.object(pltpu, "pack_elementwise", _fake_pack_elementwise),
     ):
         tiles_ref, amax_ref = _fp4_qblock_w2_tiles(
-            hs, _Ref(w2_u32), _Ref(s2_bf16), He, Il, block, compute_amax=bool(y_quant)
+            hs, _Ref(w2_u32), _Ref(s_a), He, Il, block, compute_amax=bool(y_quant)
         )
         yp_ref = _pack_y_tiles(tiles_ref, amax_ref, cfg)
 
         y01, y23, amax_8r = _fp4_qblock_w2_tiles_8row(
-            hs, _Ref(w2_u32), _Ref(s2_bf16), He, Il, block, compute_amax=bool(y_quant)
+            hs, _Ref(w2_u32), _Ref(s_a), He, Il, block, compute_amax=bool(y_quant)
         )
         yp_8r = _pack_y_tiles_8row(y01, y23, He, amax_8r, cfg)
 
@@ -3511,7 +3522,7 @@ def test_w2_8row_and_stage_f32_pack_bit_exact(y_quant):
         amax_st = _fp4_qblock_w2_stage_f32(
             hs,
             _Ref(w2_u32),
-            _Ref(s2_bf16),
+            _Ref(s_a),
             b01,
             b23,
             He,
@@ -3520,6 +3531,38 @@ def test_w2_8row_and_stage_f32_pack_bit_exact(y_quant):
             compute_amax=bool(y_quant),
         )
         yp_st = _pack_y_staged_f32(b01, b23, He, amax_st, cfg)
+
+        # Independent weights, scales and row order catch cross-expert
+        # reductions, mismatched quarters and leakage from a zero row.
+        hs_b = [jnp.flip(x, axis=0) for x in hs]
+        w_b = jnp.flip(w2_u32, axis=1)
+        s_b = slab(s2_bf16 * jnp.bfloat16(0.125))
+        tiles_b, max_b = _fp4_qblock_w2_tiles(
+            hs_b, _Ref(w_b), _Ref(s_b), He, Il, block, compute_amax=bool(y_quant)
+        )
+        expected_b = _pack_y_tiles(tiles_b, max_b, cfg)
+        first, _ = _fp4_qblock_w2_tiles(hs, _Ref(w2_u32), _Ref(s_a), He, Il, block)
+        quarters = [_Ref(jnp.zeros((8, He // 4), jnp.float32)) for _ in range(4)]
+        max_pair = _fp4_qblock_w2_stage_f32_8row(
+            hs_b,
+            _Ref(w_b),
+            _Ref(s_b),
+            quarters,
+            He,
+            Il,
+            block,
+            compute_amax=bool(y_quant),
+            first_tiles=first,
+        )
+        pair = _pack_y_staged_f32_pair(quarters, He, max_pair, cfg)
+        for ref, a, b in zip(quarters, tiles_ref, tiles_b, strict=True):
+            np.testing.assert_array_equal(
+                np.asarray(ref.arr).view(np.uint32),
+                np.asarray(jnp.concatenate((a, b))).view(np.uint32),
+            )
+        if y_quant:
+            np.testing.assert_array_equal(max_pair, jnp.concatenate((amax_ref, max_b)))
+        np.testing.assert_array_equal(pair, jnp.concatenate((yp_ref, expected_b)))
 
     if y_quant:
         np.testing.assert_array_equal(np.asarray(amax_8r), np.asarray(amax_ref))
