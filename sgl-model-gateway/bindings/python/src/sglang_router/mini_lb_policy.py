@@ -506,6 +506,7 @@ class EngineLoads:
         clock: Callable[[], float] = time.monotonic,
     ):
         self._metrics: Dict[str, Dict[str, float]] = {}
+        self._prealloc_ready: Dict[str, int] = {}
         self._waiters: Dict[str, Dict[asyncio.Future, None]] = {}
         # Generation-fenced pending dispatches per engine URL:
         # list of (dispatch_seq, req_count, est_tokens).
@@ -555,7 +556,8 @@ class EngineLoads:
 
     def begin_poll(self, url: str) -> int:
         """Capture the dispatch generation before starting a /v1/loads GET."""
-        del url
+        # Do not steer a new session on an old empty queue if the poll fails.
+        self._prealloc_ready.pop(url, None)
         return self._dispatch_seq
 
     def update(
@@ -564,8 +566,13 @@ class EngineLoads:
         metrics: Dict[str, float],
         *,
         poll_seq: Optional[int] = None,
+        prealloc_ready: Optional[int] = None,
     ) -> None:
         self._metrics[url] = metrics
+        if prealloc_ready is None:
+            self._prealloc_ready.pop(url, None)
+        else:
+            self._prealloc_ready[url] = prealloc_ready
         if poll_seq is None:
             self._pending_entries.pop(url, None)
         else:
@@ -663,6 +670,15 @@ class EngineLoads:
             self._inflight_reqs.get(url, 0.0),
             self._inflight_tokens.get(url, 0.0),
         )
+
+    def prealloc_ready(self, url: str) -> Optional[int]:
+        """Requests ready for allocation on Decode, if reliably sampled."""
+        ready = self._prealloc_ready.get(url)
+        # A dispatch after this poll began may already have taken the free
+        # capacity. Do not move a burst of new pins on one empty reading.
+        if ready == 0 and self._pending_entries.get(url):
+            return None
+        return ready
 
     def _pending_totals(self, url: str) -> Tuple[float, float]:
         entries = self._pending_entries.get(url)
@@ -769,6 +785,22 @@ def _sum_over_dp_ranks(payload: dict, metric_names: FrozenSet[str]) -> Dict[str,
     return totals
 
 
+def _prealloc_ready(payload: dict) -> Optional[int]:
+    """Read the optional queue signal only if all DP ranks reported it."""
+    if not payload["loads"]:
+        return None
+    total = 0
+    for rank in payload["loads"]:
+        queues = rank.get("queues")
+        if not isinstance(queues, dict):
+            return None
+        value = queues.get("prealloc_ready")
+        if type(value) is not int or value < 0:
+            return None
+        total += value
+    return total
+
+
 class LoadPoller:
     """Polls every engine's /v1/loads once per interval into an EngineLoads.
 
@@ -854,7 +886,9 @@ class LoadPoller:
         if not self._loads.is_reachable(url):
             logger.info("[MiniLB] engine %s is reachable again", url)
         self._malformed_engines.discard(url)
-        self._loads.update(url, metrics, poll_seq=poll_seq)
+        self._loads.update(
+            url, metrics, poll_seq=poll_seq, prealloc_ready=_prealloc_ready(payload)
+        )
 
     def _warn_malformed(self, url: str, error: Exception) -> None:
         if url not in self._malformed_engines:
@@ -1076,7 +1110,17 @@ class SessionAffinityPolicy:
         if routing_key is not None and pool.spillover_gate is not None:
             pinned = sessions.lookup(routing_key)
         if pinned is None or pinned not in candidates:
-            return self._select_by_load(pool=pool, candidates=candidates)
+            return self._select_by_load(
+                pool=pool,
+                candidates=candidates,
+                new_decode_pin=(
+                    pinned is None
+                    and routing_key is not None
+                    and pool is self._decode_pool
+                    and pool.spillover_gate is not None
+                    and self._decode_uses_resident_kv
+                ),
+            )
 
         references = self._sample(pool=pool, candidates=candidates)
         rejection = self._gate_rejection(
@@ -1106,12 +1150,26 @@ class SessionAffinityPolicy:
         )
 
     def _select_by_load(
-        self, *, pool: PoolConfig, candidates: List[str]
+        self, *, pool: PoolConfig, candidates: List[str], new_decode_pin: bool = False
     ) -> PoolDecision:
         samples = self._sample(pool=pool, candidates=candidates)
         choice = self._least_loaded_passing(pool=pool, samples=samples)
         if choice is None:
             raise self._overloaded(pool=pool, samples=samples)
+        if new_decode_pin and self.loads.prealloc_ready(choice.url):
+            # Resident KV can be low on a worker with no request slots left.
+            # A new session has no KV to move. Prefer an empty preallocation
+            # queue only when its worker would also keep the resulting pin.
+            available = tuple(
+                s for s in samples if self.loads.prealloc_ready(s.url) == 0
+            )
+            peer = self._least_loaded_passing(pool=pool, samples=available)
+            if (
+                peer is not None
+                and self._gate_rejection(pool=pool, pinned=peer.url, references=samples)
+                is None
+            ):
+                choice = peer
         return self._decision(
             pool=pool, engine=choice.url, policy=POLICY_NO_AFFINITY, references=samples
         )

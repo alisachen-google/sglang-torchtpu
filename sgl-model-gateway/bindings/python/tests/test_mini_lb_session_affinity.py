@@ -875,6 +875,125 @@ def test_decode_resident_kv_rejects_invalid_env_knobs(monkeypatch, bad_env):
         build_engine_loads_from_env()
 
 
+def _prealloc_policy(**options):
+    config = dict(
+        load_metric=METRIC_DECODE_RESIDENT_KV,
+        guardrails=(),
+        spillover_gate=SpilloverGate(1.25, 1_000_000, 500_000),
+    )
+    config.update(options)
+    return SessionAffinityPolicy(
+        decode_pool=DECODE_POOL._replace(**config), rng=random.Random(0)
+    )
+
+
+def _prealloc_loads(policy, first=4, second=0, peer_tokens=600_000):
+    policy.loads.update(
+        D1, {"num_used_tokens": 400_000, "num_running_reqs": 1}, prealloc_ready=first
+    )
+    policy.loads.update(
+        D2,
+        {"num_used_tokens": peer_tokens, "num_running_reqs": 2},
+        prealloc_ready=second,
+    )
+
+
+@pytest.mark.unit
+def test_new_decode_pin_uses_empty_queue_once_per_poll():
+    policy = _prealloc_policy()
+    _prealloc_loads(policy)
+    _, first = _select(policy, "a")
+    assert (first.engine, first.policy) == (D2, POLICY_NO_AFFINITY)
+    assert _select(policy, "b")[1].engine == D1
+    _prealloc_loads(policy)
+    assert _select(policy, "c")[1].engine == D2
+    _prealloc_loads(policy, first=0, second=4)
+    pinned = _select(policy, "a")[1]
+    assert (pinned.engine, pinned.policy) == (D2, POLICY_STICKY)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("first,second", [(0, 0), (2, 1), (None, 0), (2, None)])
+def test_decode_queue_needs_a_known_backlog_and_empty_peer(first, second):
+    policy = _prealloc_policy()
+    _prealloc_loads(policy, first, second)
+    assert _select(policy, "new")[1].engine == D1
+
+
+@pytest.mark.unit
+def test_decode_queue_does_not_override_guardrails_or_create_an_immediate_spill():
+    policy = _prealloc_policy(guardrails=(("num_running_reqs", 1),))
+    _prealloc_loads(policy)
+    assert _select(policy, "new")[1].engine == D1
+    policy = _prealloc_policy()
+    _prealloc_loads(policy, peer_tokens=1_200_000)
+    assert _select(policy, "new")[1].engine == D1
+
+
+@pytest.mark.unit
+def test_decode_queue_does_not_change_unkeyed_no_affinity_or_failover_selection():
+    policy = _prealloc_policy()
+    _prealloc_loads(policy)
+    assert _select(policy, None)[1].engine == D1
+    for options in (dict(spillover_gate=None), dict(load_metric="num_running_reqs")):
+        policy = _prealloc_policy(**options)
+        _prealloc_loads(policy)
+        assert _select(policy, "new")[1].engine == D1
+    policy = _prealloc_policy()
+    third = "http://d3:30000"
+    assert _select(policy, "pinned", decode_urls=(third,))[1].engine == third
+    _prealloc_loads(policy)
+    assert _select(policy, "pinned")[1].engine == D1
+
+
+@pytest.mark.unit
+def test_dispatch_during_poll_fences_an_empty_preallocation_queue():
+    policy = _prealloc_policy()
+    _prealloc_loads(policy)
+    seq = policy.loads.begin_poll(D2)
+    assert policy.loads.prealloc_ready(D2) is None
+    policy.loads.record_dispatch(D2)
+    policy.loads.update(
+        D2, {"num_used_tokens": 600_000}, poll_seq=seq, prealloc_ready=0
+    )
+    assert _select(policy, "new")[1].engine == D1
+
+
+@pytest.mark.unit
+def test_preallocation_polls_require_nonnegative_counts_from_every_rank():
+    ranks = [{"queues": {"prealloc_ready": 2}}, {"queues": {"prealloc_ready": 0}}]
+
+    async def handler(request):
+        assert request.query["include"] == "core,queues"
+        return web.json_response({"loads": ranks})
+
+    async def run():
+        app = web.Application()
+        app.router.add_get("/v1/loads", handler)
+        async with TestServer(app) as server, aiohttp.ClientSession() as session:
+            url = str(server.make_url("")).rstrip("/")
+            loads = EngineLoads()
+            poller = LoadPoller(
+                loads=loads,
+                metric_names=frozenset(),
+                interval_secs=0.05,
+                timeout_secs=1,
+            )
+            await poller._poll(session=session, url=url)
+            assert loads.prealloc_ready(url) == 2
+            for item in (
+                {},
+                {"queues": None},
+                *({"queues": {"prealloc_ready": val}} for val in [-1, False, 0.5, "0"]),
+            ):
+                ranks[0] = item
+                await poller._poll(session=session, url=url)
+                assert loads.prealloc_ready(url) is None
+                assert loads.is_reachable(url)
+
+    asyncio.run(run())
+
+
 @pytest.mark.unit
 def test_decode_resident_kv_ignores_p0_queue_http_leases():
     """HTTP leases waiting in Prefill must not create a common-mode pedestal."""
