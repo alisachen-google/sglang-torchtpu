@@ -25,23 +25,24 @@ def load_words(ring, slot, off, rows, start, length, *, first_page=0):
     """Read a lane-aligned token range, concatenating across physical pages.
 
     The scalar offset of an SWA subslot is expressed separately in pages.
-    Static strips can use a whole page at once. For a traced strip start,
-    one lane tile always fits since the page and start are lane-aligned.
+    Static strips read the same lane tile from successive packed words.
+    Keep the traced offset path in the original page view.
     """
     page_size = ring.shape[-1]
     assert length > 0 and length % LANE == page_size % LANE == 0
     parts = []
     if isinstance(start, int):
         assert start >= 0 and start % LANE == 0
-        page, col = divmod(start, page_size)
-        while length:
-            take = min(length, page_size - col)
-            parts.append(
-                ring[slot, first_page + page, pl.ds(off, rows), pl.ds(col, take)]
-            )
-            length -= take
-            page += 1
-            col = 0
+        # Each word spans 'width' lane tiles. Group a single tile across
+        # words in the load itself so the vector unit need not rearrange
+        # the two 128-token halves of each 256-token row.
+        width = page_size // LANE
+        tiles = ring.reshape(*ring.shape[:2], ring.shape[2] * width, LANE)
+        for t in range(0, length, LANE):
+            page, tile = divmod((start + t) // LANE, width)
+            row = off * width + tile
+            page_ref = tiles.at[slot, first_page + page]
+            parts.append(page_ref[pl.ds(row, rows, stride=width), :])
     else:
         for t in range(0, length, LANE):
             page = (start + t) // page_size

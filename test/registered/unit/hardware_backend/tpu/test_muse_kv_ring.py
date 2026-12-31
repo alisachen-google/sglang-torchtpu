@@ -82,3 +82,29 @@ def test_page_order_and_head_bits(ps, dtype, mode):
     np.testing.assert_array_equal(
         got[2, :dim].view(np.uint32), expected[0, :dim].view(np.uint32)
     )
+
+
+@pytest.mark.parametrize("tiles", [1, 2, 4])
+@pytest.mark.parametrize("start_in_last_tile", [False, True])
+def test_word_strip_across_pages(tiles, start_in_last_tile):
+    """Use distinct bits in every lane and cross a page at a nonzero row."""
+    ps = tiles * LANE
+    shape = (2, 4, 64, ps)
+    start = ps - LANE if start_in_last_tile else 0
+    length = ps + LANE
+    host = np.arange(np.prod(shape), dtype=np.uint32).reshape(shape)
+    host = (host * np.uint32(0x9E3779B9)) ^ np.uint32(0xA5A5A5A5)
+
+    def kernel(src, window, out):
+        out[...] = kv_ring.load_words(
+            src, 1, 8, 16, start, length, first_page=window[0]
+        )
+
+    call = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((16, length), jnp.uint32),
+        interpret=True,
+    )
+    got = np.asarray(call(jnp.asarray(host), jnp.asarray([1], dtype=jnp.int32)))
+    flat = host[1, 1:, 8:24].transpose(1, 0, 2).reshape(16, -1)
+    np.testing.assert_array_equal(got, flat[:, start : start + length])
