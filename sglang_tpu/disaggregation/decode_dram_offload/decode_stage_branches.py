@@ -90,7 +90,7 @@ def _pool_name(stage: int, swa: bool, draft: bool) -> str:
     )
 
 
-def _manifest(header: Any) -> Tuple[int, int]:
+def _manifest(header: Any, packed: Optional[bytes] = None) -> Tuple[int, int]:
     """Two non-negative int64 values naming a pushed branch across ranks."""
     text = repr(
         (
@@ -101,9 +101,9 @@ def _manifest(header: Any) -> Tuple[int, int]:
             tuple(getattr(header, "window_ends", ()) or ()),
         )
     )
-    digest = hashlib.blake2b(
-        text.encode() + pack_tokens(header.tokens), digest_size=16
-    ).digest()
+    h = hashlib.blake2b(text.encode(), digest_size=16)
+    h.update(pack_tokens(header.tokens) if packed is None else packed)
+    digest = h.digest()
     return tuple(int.from_bytes(digest[i : i + 8], "little") >> 1 for i in (0, 8))
 
 
@@ -120,6 +120,11 @@ class StagePush:
     header: Any = None
     parts: Dict[int, Any] = field(default_factory=dict)
     manifest: Optional[Tuple[int, int]] = None
+
+    @classmethod
+    def from_packed_header(cls, header: Any) -> StagePush:
+        """Prepare agreement on the listener with the bytes it just unpacked."""
+        return cls(header=header, manifest=_manifest(header, header.token_bytes))
 
     def window_ends(self, page_size: int) -> List[int]:
         """The pages of the branch each pushed window ends after, ascending;
