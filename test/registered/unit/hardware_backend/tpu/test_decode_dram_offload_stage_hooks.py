@@ -79,10 +79,10 @@ class TestOwnedRooms(unittest.TestCase):
 
 
 class TestReleaseConsensusStep(unittest.TestCase):
-    def _step(self, received, *, decides=False, verdict=None):
+    def _step(self, received, *, decides=False, verdict=None, wave=False):
         extension = hooks.PipelinePrefillOffloadExtension(
             workers=MagicMock(**{"counters.return_value": {}}),
-            push=SimpleNamespace(stats={}),
+            push=SimpleNamespace(stats={}, _tracer=MagicMock()),
             recall=SimpleNamespace(
                 stats={}, _byte_check=None, publish_settled_rooms=MagicMock()
             ),
@@ -90,11 +90,62 @@ class TestReleaseConsensusStep(unittest.TestCase):
         )
         scheduler = SimpleNamespace(
             tree_cache=None,
+            _pp_wave=object() if wave else None,
             disagg_prefill_bootstrap_queue=SimpleNamespace(queue=[]),
         )
         with patch.object(hooks, "_extension", return_value=extension):
             out = hooks._get_prefill_transferred_ids(lambda _: received, scheduler)
+            if wave:
+                # The scheduler sends this dict to the next stage here.
+                extension.workers.apply.assert_not_called()
+            else:
+                extension.workers.apply.assert_called_once()
+
+            def release(owner, rids_to_check):
+                self.assertIs(owner, scheduler)
+                self.assertIs(rids_to_check, out)
+                extension.workers.apply.assert_called_once()
+                return [7]
+
+            self.assertEqual(
+                hooks._process_prefill_transfer_queue(release, scheduler, out), [7]
+            )
+            extension.workers.apply.assert_called_once()
+            if wave and MARK + "push?a" in out:
+                extension.push._tracer.emit.assert_called_once()
         return out, extension.workers.apply.call_args.args[0]
+
+    def test_wave_sends_agreement_before_applying_it_locally(self):
+        extra = {MARK + "push?a": False}
+        expected = {7: True, **extra}
+        for decides in (False, True):
+            with self.subTest(decides=decides):
+                out, verdict = self._step(
+                    {7: True} if decides else expected.copy(),
+                    decides=decides,
+                    verdict=extra,
+                    wave=True,
+                )
+                self.assertEqual(out, expected)
+                self.assertEqual(verdict.all_of, {"push?a"})
+
+    def test_wave_still_applies_a_round_with_no_release(self):
+        self.assertEqual(self._step([], wave=True), ({}, Verdict()))
+
+    def test_poll_without_consensus_or_offload_passes_through(self):
+        owner = SimpleNamespace(_pp_wave=object(), tree_cache=None)
+        release = MagicMock(return_value=[2])
+        with patch.object(hooks, "_extension", return_value=None) as lookup:
+            self.assertEqual(hooks._process_prefill_transfer_queue(release, owner), [2])
+            lookup.assert_not_called()
+            held = {1: False}
+            self.assertEqual(
+                hooks._process_prefill_transfer_queue(
+                    release, owner, rids_to_check=held
+                ),
+                [2],
+            )
+            release.assert_called_with(owner, held)
 
     def test_a_later_stage_takes_an_empty_consensus(self):
         received = _received_empty()

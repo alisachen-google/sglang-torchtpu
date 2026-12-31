@@ -135,6 +135,7 @@ class _Stage:
         self.channel = self.mgr.dram_offload_channel
         self.queue = SimpleNamespace(queue=[])
         self.scheduler = SimpleNamespace(
+            _pp_wave=object(),
             tree_cache=self.cache,
             # The engine attaches the extension while it builds the queue.
             disagg_prefill_bootstrap_queue=None,
@@ -348,6 +349,12 @@ class _Pair:
                 consensus = dram_offload_hooks._get_prefill_transferred_ids(
                     lambda scheduler, got=consensus: {} if got is None else got,
                     stage.scheduler,
+                )
+            # All stages can receive the verdict before a single local
+            # registration. Exercise delivery from the tail back to the head.
+            for stage in reversed(self.stages):
+                dram_offload_hooks._process_prefill_transfer_queue(
+                    lambda *args: [], stage.scheduler, consensus
                 )
             self._votes.step()
             self.deliver()
