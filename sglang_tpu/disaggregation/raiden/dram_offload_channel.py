@@ -1396,13 +1396,25 @@ class DramOffloadChannel:
         if push.token_bytes:
             # On this listener thread, not in the decode's scheduler loop.
             push.tokens = unpack_tokens(push.token_bytes)
+        # Hash the packed header before taking the manager lock. A stage's
+        # part may already have arrived while the header was in transit.
+        prepared = (
+            StagePush.from_packed_header(push)
+            if push.stages > 0 and push.token_bytes
+            else None
+        )
+        key = (push.prefill, push.seq)
         with self._lock:
             if push.stages <= 0:
-                self._pushes[(push.prefill, push.seq)] = push
+                self._pushes[key] = push
                 return
-            entry = self._stage_pushes.setdefault((push.prefill, push.seq), StagePush())
-            if push.token_bytes or push.tokens or (push.announce and push.stage == 0):
+            entry = self._stage_pushes.setdefault(key, StagePush())
+            if prepared is not None:
+                prepared.parts = entry.parts
+                self._stage_pushes[key] = entry = prepared
+            elif push.tokens or (push.announce and push.stage == 0):
                 entry.header = push
+                entry.manifest = None
             if push.uuid:
                 entry.parts[push.stage] = StagePushPart.of(push)
 

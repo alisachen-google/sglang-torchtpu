@@ -12,6 +12,9 @@ from unittest.mock import patch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.disaggregation.decode_dram_offload import (
+    decode_stage_branches as branches,
+)
 from sglang_tpu.disaggregation.decode_dram_offload.decode_stage_branches import (
     stage_transfer_id,
 )
@@ -120,6 +123,41 @@ class TestStageChannel(CustomTestCase):
             part.layout.fingerprint(), entry.parts[1].layout.fingerprint()
         )
         self.assertIsNone(self.channel.take_stage_push(("ab12", 3)))
+
+    def test_prepare_packed_manifest_before_publishing_the_header(self):
+        tokens = [-1, 0, 23, 2**38, 31, 4, 67, 5]
+        fields = dict(
+            extra_key="extra", cache_salt="salt", window_pages=1, window_ends=[1, 2]
+        )
+        expected = branches._manifest(_push(0, tokens=tokens, **fields))
+        packed = branches.pack_tokens(tokens)
+        self._receive(_push(1))
+        prepare = branches._manifest
+        locks = []
+
+        def record(*args, **kwargs):
+            locks.append(self.mgr._state_lock.locked())
+            return prepare(*args, **kwargs)
+
+        with (
+            patch.object(branches, "pack_tokens", side_effect=AssertionError),
+            patch.object(branches, "_manifest", side_effect=record),
+        ):
+            self._receive(_push(0, uuid=0, token_bytes=packed, **fields))
+        self._receive(_push(3))
+        entry = self.channel.take_stage_push(("ab12", 3))
+        self.assertEqual(entry.manifest, expected)
+        self.assertEqual(locks, [False])
+        self.assertEqual(list(entry.header.tokens), tokens)
+        self.assertEqual(sorted(entry.parts), [1, 3])
+
+    def test_packed_header_brings_its_own_stage_and_separates_scopes(self):
+        packed = branches.pack_tokens([10, 11, 12, 13])
+        for seq, salt in ((1, "a"), (2, "b")):
+            self._receive(_push(0, seq=seq, token_bytes=packed, cache_salt=salt))
+        first, second = [self.channel.take_stage_push(("ab12", seq)) for seq in (1, 2)]
+        self.assertNotEqual(first.manifest, second.manifest)
+        self.assertEqual(first.parts[0].blocks, [40, 50])
 
     def test_a_stage_read_lands_in_that_stages_pool(self):
         read_id = stage_transfer_id("ab12", 3, 3)
