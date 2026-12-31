@@ -12,14 +12,117 @@ from sglang.test.test_utils import CustomTestCase
 from sglang_tpu import raiden_transfer
 from sglang_tpu.raiden_transfer import RaidenKVTransfer
 from sglang_tpu.testing.decode_dram_offload import (
+    FakeHostTransfer,
+    FakeNativeManager,
     RaidenHostTransferFixture,
+    _bare_decode_manager,
     native_report,
+    with_offload,
 )
 
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
 class TestRaidenHostTransfer(RaidenHostTransferFixture, CustomTestCase):
+    def _channel(self, *reads):
+        channel = with_offload(_bare_decode_manager()).dram_offload_channel
+        for req_id, owner in reads:
+            self.assertTrue(
+                channel._start_read(req_id, 11, "10.0.0.2:9000", [1], [2], owner)
+            )
+        return channel
+
+    def test_one_native_drain_per_owner_and_pass(self):
+        other = RaidenKVTransfer.__new__(RaidenKVTransfer)
+        other._mgr = FakeNativeManager()
+        other._host_transfers = {}
+        other._withdrawn = set()
+        channel = self._channel(
+            ("a", self.transfer), ("b", other), ("c", self.transfer), ("d", other)
+        )
+        self.native.reports.extend(
+            [native_report(), native_report(received=["a", "c"])]
+        )
+        other._mgr.reports.extend(
+            [native_report(received=["d"]), native_report(failed=["b"])]
+        )
+        channel.drain_host_reads()
+        self.assertEqual(channel.pending_host_reads_locked(), ["a", "b", "c"])
+        self.assertTrue(channel.poll_host_reads(["d"]))
+        self.assertEqual(len(self.native.reports), 1)
+        self.assertEqual(len(other._mgr.reports), 1)
+        with self.assertLogs(raiden_transfer.logger, level="WARNING"):
+            channel.drain_host_reads()
+        self.assertTrue(channel.poll_host_reads(["a", "c"]))
+        self.assertFalse(channel.poll_host_reads(["b"]))
+        self.assertEqual(channel.pending_host_reads_locked(), [])
+        self.assertEqual(self.transfer._host_transfers, {})
+        self.assertEqual(other._host_transfers, {})
+
+    def test_scalar_calls_always_refresh_and_never_reuse_a_pass(self):
+        self.transfer.register_read("a", 1, [0])
+        self.native.reports.extend(
+            [native_report(), native_report(), native_report(sent=["a"])]
+        )
+        token = object()
+        self.assertIsNone(self.transfer.poll_transfer_in_pass("a", token))
+        with self.assertLogs(raiden_transfer.logger, level="INFO") as log:
+            self.assertIsNone(self.transfer.poll_transfer_in_pass("a", token))
+            self.assertIsNone(self.transfer.poll_transfer_in_pass("a", token))
+        self.assertEqual(len(log.records), 1)
+        self.assertEqual(len(self.native.reports), 2)
+        self.assertIsNone(self.transfer.poll_transfer("a"))
+        self.assertEqual(self.transfer.poll_transfer("a"), "sent")
+        self.transfer.forget_transfer("a")
+
+    def test_cached_first_read_does_not_suppress_poll(self):
+        channel = self._channel(("a", self.transfer), ("b", self.transfer))
+        self.native.reports.extend(
+            [native_report(received=["a"]), native_report(received=["b"])]
+        )
+        self.assertEqual(self.transfer.poll_transfer("a"), "received")
+        channel.drain_host_reads()
+        self.assertTrue(channel.poll_host_reads(["a", "b"]))
+        self.assertFalse(self.native.reports)
+
+    def test_exception_does_not_hide_sibling_or_forget_active_read(self):
+        channel = self._channel(("a", self.transfer), ("b", self.transfer))
+        with (
+            patch.object(
+                self.native,
+                "poll_stats_with_details",
+                side_effect=[
+                    RuntimeError("poll failed"),
+                    native_report(received=["a", "b"]),
+                ],
+            ) as poll,
+            self.assertLogs(level="WARNING"),
+        ):
+            channel.drain_host_reads()
+        self.assertEqual(poll.call_count, 2)
+        self.assertEqual(channel.pending_host_reads_locked(), ["a"])
+        self.assertIn("a", self.transfer._host_transfers)
+        channel.drain_host_reads()
+        self.assertTrue(channel.poll_host_reads(["a", "b"]))
+        self.assertEqual(channel._poll_failing_since, {})
+
+    def test_scalar_only_owner_and_late_report(self):
+        other = FakeHostTransfer()
+        channel = self._channel(
+            ("a", self.transfer), ("b", other), ("c", self.transfer)
+        )
+        other.complete("received")
+        self.native.reports.extend([native_report(), native_report(received=["c"])])
+        channel.drain_host_reads()
+        self.assertTrue(channel.poll_host_reads(["b"]))
+        self.assertEqual(channel.pending_host_reads_locked(), ["a", "c"])
+        channel.drain_host_reads()
+        self.assertTrue(channel.poll_host_reads(["c"]))
+        self.assertEqual(channel.pending_host_reads_locked(), ["a"])
+        self.native.reports.append(native_report(received=["a"]))
+        channel.drain_host_reads()
+        self.assertTrue(channel.poll_host_reads(["a", "b", "c"]))
+
     def test_host_domains_and_named_landings_reach_native_api(self) -> None:
         """The native API defaults to device DMA; the wrapper always names
         the host memory domain."""

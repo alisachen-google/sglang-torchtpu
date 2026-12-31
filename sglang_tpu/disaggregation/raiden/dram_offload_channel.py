@@ -894,19 +894,32 @@ class DramOffloadChannel:
         )
 
     def pending_host_reads_locked(self) -> List[str]:
-        return [req_id for req_id, done in self._reads.items() if done is None]
+        # A transfer owner is held exactly until the read completes or is
+        # withdrawn. Completed reads can stay in _reads until their consumer.
+        return list(self._read_transfers)
 
     def drain_host_reads(self) -> None:
         # HiCache's wrapper is the sole native-report owner; it caches reports
         # for push and recall alike. Never poll its manager directly.
         with self._lock:
-            pending = self.pending_host_reads_locked()
-            if not pending:
+            if not self._read_transfers:
                 return
+            pending = self.pending_host_reads_locked()
+            token = object() if len(pending) > 1 else None
             for req_id in pending:
                 transfer = self._read_transfers[req_id]
                 try:
-                    status = transfer.poll_transfer(req_id)
+                    # Some pools only implement scalar polling. A snapshot
+                    # never crosses this call or an unlock of the channel.
+                    poll = (
+                        getattr(type(transfer), "poll_transfer_in_pass", None)
+                        if token is not None
+                        else None
+                    )
+                    if poll is None:
+                        status = transfer.poll_transfer(req_id)
+                    else:
+                        status = poll(transfer, req_id, token)
                 except Exception as exc:
                     status = self._poll_kept_failing(req_id, exc)
                     if status is None:
