@@ -36,14 +36,14 @@ def probe_action(req: Req, completion_seq: int, *, has_traffic: bool) -> ProbeAc
     return ProbeAction.DEFER if has_traffic else ProbeAction.ADMIT
 
 
-def finished_probe_count(reqs: list[Req]) -> int | None:
-    """Return None while a probe still runs, otherwise its finished row count."""
+def finished_decode_count(reqs: list[Req]) -> int | None:
+    """Count completed decode rows, or block admission for a live probe."""
     count = 0
     for req in reqs:
-        if is_health_check_request(req.rid):
-            if not req.finished():
-                return None
+        if req.finished():
             count += 1
+        elif is_health_check_request(req.rid):
+            return None
     return count
 
 

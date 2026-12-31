@@ -103,7 +103,7 @@ from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
 from sglang.srt.managers.schedule_policy import decode_admission_key
 from sglang.srt.managers.scheduler_components.health_probe import (
     ProbeAction,
-    finished_probe_count,
+    finished_decode_count,
     probe_action,
     retire_decode_probe,
 )
@@ -4641,7 +4641,10 @@ class SchedulerDisaggregationDecodeMixin:
         if len(self.waiting_queue) == 0:
             return False
         room = min(self.req_to_token_pool.size, self.max_running_requests)
-        return self.running_batch.batch_size() < room
+        finished = finished_decode_count(self.running_batch.reqs)
+        return (
+            finished is not None and self.running_batch.batch_size() - finished < room
+        )
 
     def _flush_staging_scatters(self: Scheduler) -> None:
         handler = self.disagg_decode_transfer_queue.staging_handler
@@ -4713,6 +4716,11 @@ class SchedulerDisaggregationDecodeMixin:
             )
             new_prebuilt_batch.filter_batch()
             if not new_prebuilt_batch.is_empty():
+                # Admission discounted completed rows. Remove them before the
+                # merge so even intermediate tensors stay within the batch cap.
+                if any(req.finished() for req in running_batch.reqs):
+                    running_batch.filter_batch()
+                    running_batch.batch_is_full = False
                 if running_batch.is_empty():
                     running_batch = new_prebuilt_batch
                     if self.enable_hisparse:
@@ -4912,8 +4920,8 @@ class SchedulerDisaggregationDecodeMixin:
         # An idle probe can still be decoding when a user's KV transfer
         # finishes. Let its tiny forward finish alone: merging the user into
         # it would change the user's decode batch shape solely for liveness.
-        finished_probes = finished_probe_count(running_batch.reqs)
-        if finished_probes is None:
+        finished = finished_decode_count(running_batch.reqs)
+        if finished is None:
             return None
 
         if self.enable_priority_scheduling or decode_admission_key() is not None:
@@ -4927,9 +4935,9 @@ class SchedulerDisaggregationDecodeMixin:
             self._start_host_restores()
             restores_ready = self._host_restores_ready()
 
-        # Finished probes are filtered after prebuilt admission; they must not
-        # keep waiting users out for another scheduler iteration.
-        curr_batch_size = running_batch.batch_size() - finished_probes
+        # Only confirmed completions make room. A predicted finish with a
+        # result in flight still consumes its slot.
+        curr_batch_size = running_batch.batch_size() - finished
 
         batch_size = min(self.req_to_token_pool.size, self.max_running_requests)
 

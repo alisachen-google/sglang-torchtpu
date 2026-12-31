@@ -2158,6 +2158,7 @@ class TestDecodePrebuilt(unittest.TestCase):
         scheduler.model_config = MagicMock()
         scheduler.enable_overlap = enable_overlap
         # Single-stream overlap (TPU): init_overlap creates no schedule_stream.
+        scheduler.result_queue = []
         scheduler.use_overlap_streams = use_overlap_streams
         scheduler.spec_algorithm = MagicMock()
         scheduler.max_running_requests = 1
@@ -2312,6 +2313,119 @@ class TestDecodePrebuilt(unittest.TestCase):
 
         self.assertIs(ret, new_batch)
         self.assertEqual(call_order, ["prepare", "process"])
+
+    def test_prebuilt_refills_only_confirmed_completions_before_merge(self):
+        from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+
+        def req(i):
+            item = FakeReq(
+                rid=f"req-{i}",
+                row=i,
+                kv=SimpleNamespace(restore_done_event=None, kv_committed_len=None),
+                init_next_round_input=lambda tree_cache: None,
+                finished_reason=None,
+                return_logprob=False,
+                return_hidden_states_mode=CaptureHiddenMode.NULL,
+                sampling_params=SimpleNamespace(top_k=1),
+                grammar=None,
+                inflight_steps=1,
+            )
+            item.finished = lambda: item.finished_reason is not None
+            return item
+
+        def batch(requests, *_):
+            rows = torch.tensor([r.row for r in requests])
+            result = ScheduleBatch(
+                reqs=list(requests),
+                device="cpu",
+                model_config=SimpleNamespace(is_encoder_decoder=False),
+                req_pool_indices=rows,
+                req_pool_indices_cpu=rows,
+                seq_lens=rows + 10,
+                seq_lens_cpu=rows + 10,
+                orig_seq_lens=rows + 20,
+                sampling_info=MagicMock(),
+                batch_is_full=True,
+            )
+            result.prepare_for_prebuilt = MagicMock()
+            result.process_prebuilt = MagicMock()
+            return result
+
+        for done in ((), (1,), (0, 2), (0, 1, 2)):
+            with self.subTest(done=done):
+                scheduler = self._new_scheduler(
+                    enable_overlap=True, use_overlap_streams=False
+                )
+                scheduler.max_running_requests = 3
+                scheduler.req_to_token_pool.size = 7
+                scheduler.kv_checksum_computer = None
+                scheduler.enable_hisparse = False
+                scheduler.batch_result_processor = MagicMock()
+                scheduler.update_running_batch = lambda b: b
+                running = [req(i) for i in range(3)]
+                for i in done:
+                    running[i].finished_reason = FINISH_ABORT()
+                original = batch(running)
+                scheduler.running_batch = original
+                original_rows = original.req_pool_indices
+                waiting = [req(i) for i in range(3, 7)]
+                move(waiting, scheduler.waiting_queue)
+                self.assertEqual(scheduler._pd_join_expected(), bool(done))
+
+                with (
+                    patch(
+                        "sglang.srt.disaggregation.decode.ScheduleBatch.init_new",
+                        side_effect=batch,
+                    ),
+                    patch("sglang.srt.disaggregation.decode.set_time_batch"),
+                    get_context().override_server_args(
+                        disaggregation_decode_enable_radix_cache=False
+                    ),
+                ):
+                    result = scheduler._process_normal_decode_prebuilt_pass(original)
+
+                admitted = waiting[: len(done)]
+                expected = [r for r in running if not r.finished()] + admitted
+                rows = [r.row for r in expected]
+                self.assertEqual(result.reqs, expected)
+                self.assertEqual(result.req_pool_indices.tolist(), rows)
+                self.assertEqual(result.req_pool_indices_cpu.tolist(), rows)
+                self.assertEqual(result.seq_lens.tolist(), [i + 10 for i in rows])
+                self.assertEqual(original_rows.tolist(), [0, 1, 2])
+                self.assertEqual(list(scheduler.running_reqs), admitted)
+                self.assertEqual(list(scheduler.waiting_queue), waiting[len(done) :])
+                self.assertTrue(all(r.inflight_steps == 1 for r in running))
+
+    def test_completed_slot_does_not_bypass_host_restore(self):
+        scheduler = self._new_scheduler(enable_overlap=False)
+        scheduler._start_host_restores = MagicMock()
+        scheduler._host_restores_ready = MagicMock(return_value=set())
+        finished = FakeReq(rid="done", finished=lambda: True)
+        running = ScheduleBatch(reqs=[finished])
+        pending = FakeReq(
+            rid="waiting",
+            kv=SimpleNamespace(restore_done_event=object(), kv_committed_len=None),
+            init_next_round_input=MagicMock(),
+        )
+        move([pending], scheduler.waiting_queue)
+        with (
+            get_context().override_server_args(
+                disaggregation_decode_host_receive_threshold=0,
+                disaggregation_decode_enable_radix_cache=False,
+            ),
+            patch("sglang.srt.disaggregation.decode.finish_restore_kv_cache") as finish,
+            patch("sglang.srt.disaggregation.decode.set_time_batch"),
+            patch("sglang.srt.disaggregation.decode.ScheduleBatch.init_new"),
+        ):
+            self.assertIsNone(scheduler._get_new_prebuilt_batch(running))
+            self.assertEqual(list(scheduler.waiting_queue), [pending])
+            finish.assert_not_called()
+            pending.init_next_round_input.assert_not_called()
+
+            scheduler._host_restores_ready.return_value = {id(pending)}
+            self.assertIsNotNone(scheduler._get_new_prebuilt_batch(running))
+            finish.assert_called_once_with(pending, scheduler.tree_cache)
+            self.assertEqual(list(scheduler.running_reqs), [pending])
 
     def test_prebuilt_requests_run_from_their_admission(self):
         """Admission moves the requests from waiting into running."""
