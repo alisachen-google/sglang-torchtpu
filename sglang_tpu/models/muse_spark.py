@@ -762,8 +762,7 @@ class MuseSparkDecoderLayer(nn.Module):
 
 
 class MuseSparkTextModel(nn.Module):
-    # Set once an EP megakernel has taken over the dense weights (see
-    # free_native_weights_replaced_by_ep_megakernel): this decoder cannot run then.
+    # A dedicated EP or PP program now owns the dense weights and RoPE tables.
     native_weights_freed = False
 
     def __init__(
@@ -850,7 +849,7 @@ class MuseSparkTextModel(nn.Module):
     ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor] | PPProxyTensors:
         if self.native_weights_freed:
             raise RuntimeError(
-                "Muse EP serving: the native decoder's dense weights and RoPE tables were "
+                "Muse serving: the native decoder's dense weights and RoPE tables were "
                 "freed once the megakernel packed its own copies; only megakernel "
                 "programs can run"
             )
@@ -928,8 +927,14 @@ def free_native_weights_replaced_by_ep_megakernel(decoder: "MuseSparkTextModel")
     so the native layers never read these again. Norm gains, residual gates, the router
     bias, the embedding and the LM head stay. The native decoder refuses to run afterwards.
     """
+    return _free_packed_native_weights(decoder, range(len(decoder.layers)))
+
+
+def _free_packed_native_weights(decoder: "MuseSparkTextModel", layers: range) -> int:
+    """Release exactly the source tensors packed by an exclusive program."""
     freed = 0
-    for layer in decoder.layers:
+    for index in layers:
+        layer = decoder.layers[index]
         for owner, name in _MEGAKERNEL_DENSE_LINEARS:
             linear = getattr(getattr(layer, owner), name)
             if isinstance(linear.weight, nn.Parameter):
@@ -1029,7 +1034,24 @@ class MuseSparkForConditionalGeneration(nn.Module):
         """Build the megakernel's weights once quant post-processing has laid out the
         experts it reads, and before the KV pool is sized, so the budget counts them."""
         if self._pp_stage_enabled:
-            self._pp_stage = MusePPStage.from_model(self)
+            # from_model has completed the independent dense stacks and RoPE
+            # table, and synchronized their reads. Native forward is already
+            # unavailable because the stage repacked the experts in place.
+            stage = MusePPStage.from_model(self)
+            local = range(self.model.start_layer, self.model.end_layer)
+            if not local or stage.layers != tuple(local):
+                raise RuntimeError("Muse PP program does not cover the local layers")
+            self._pp_stage = stage
+            freed = _free_packed_native_weights(self.model, local)
+            torch.accelerator.synchronize()
+            logger.info(
+                "Muse PP prefill layers [%d, %d) freed %d bytes of native dense "
+                "weights and RoPE tables after packing",
+                local.start,
+                local.stop,
+                freed,
+            )
+            return
         if not self._megakernel_enabled:
             return
         from sglang_tpu.fp8_lm_head import TpuFp8LmHeadMethod

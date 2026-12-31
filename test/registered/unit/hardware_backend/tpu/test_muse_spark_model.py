@@ -592,6 +592,7 @@ class TestMuseSparkPipelineParallel(CustomTestCase):
             )
             self.capture_aux_hidden_states = False
             self._megakernel = None
+            self._pp_stage = None
 
         fake_non_first = SimpleNamespace(
             pp_group=SimpleNamespace(
@@ -770,6 +771,8 @@ def _fake_megakernel_model(n_layers: int = 3):
     model.lm_head = torch.nn.Linear(hidden, vocab, bias=False, dtype=torch.bfloat16)
     model._megakernel_enabled = True
     model._megakernel = None
+    model._pp_stage_enabled = False
+    model._pp_stage = None
     return model
 
 
@@ -781,6 +784,90 @@ _FREED_BY_EP_MEGAKERNEL = (
     "mlp.pre_expert_proj.weight",
     "mlp.post_expert_proj.weight",
 )
+
+
+class TestMuseSparkPPWeightRelease(CustomTestCase):
+    def _stage_model(self, start=1, end=3):
+        from sglang.srt.layers.utils import PPMissingLayer
+
+        model = _fake_megakernel_model(4)
+        model._megakernel_enabled = False
+        model._pp_stage_enabled = True
+        decoder = model.model
+        decoder.start_layer, decoder.end_layer = start, end
+        for i in range(len(decoder.layers)):
+            if i < start or i >= end:
+                decoder.layers[i] = PPMissingLayer()
+            else:
+                decoder.layers[i].mlp.experts = torch.nn.Linear(8, 8, bias=False)
+        return model
+
+    def _prepare(self, model, stage):
+        import sglang_tpu.models.muse_spark as muse_mod
+
+        with (
+            patch.object(muse_mod.MusePPStage, "from_model", return_value=stage),
+            patch.object(torch.accelerator, "synchronize"),
+        ):
+            MuseSparkForConditionalGeneration.precompile_kernels_after_loading(model)
+
+    def test_pp_release_after_complete_local_pack(self):
+        from sglang_tpu.megakernels.muse_megakernel.prefill.pp.weights import rope_table
+
+        for start, end in [(0, 1), (1, 3), (3, 4)]:
+            with self.subTest(start=start, end=end):
+                model = self._stage_model(start, end)
+                decoder = model.model
+                stage = torch.nn.Module()
+                stage.layers = tuple(range(start, end))
+                rope = decoder.rotary_emb
+                stage.register_buffer("w_rope", rope_table(rope.cos, rope.sin))
+                stage.register_buffer(
+                    "w_router",
+                    torch.stack(
+                        [
+                            decoder.layers[i].mlp.gate.weight.detach()
+                            for i in stage.layers
+                        ]
+                    ),
+                )
+                packed = {k: t.clone() for k, t in stage.named_buffers()}
+                before = {k: t.clone() for k, t in model.named_parameters()}
+                removed = {
+                    f"model.layers.{i}.{field}"
+                    for i in stage.layers
+                    for field in _FREED_BY_EP_MEGAKERNEL
+                }
+                storage = [model.get_parameter(k).untyped_storage() for k in removed]
+                storage += [rope.cos.untyped_storage(), rope.sin.untyped_storage()]
+                expected = sum(s.nbytes() for s in storage)
+                with self.assertLogs(
+                    "sglang_tpu.models.muse_spark", level="INFO"
+                ) as logs:
+                    self._prepare(model, stage)
+                self.assertIn(f"freed {expected} bytes", logs.output[-1])
+                self.assertTrue(all(s.nbytes() == 0 for s in storage))
+                self.assertTrue(decoder.native_weights_freed)
+                self.assertIs(model._pp_stage, stage)
+                after = dict(model.named_parameters())
+                self.assertEqual(set(after), set(before) - removed)
+                for name, value in after.items():
+                    self.assertTrue(torch.equal(value, before[name]), name)
+                for name, value in stage.named_buffers():
+                    self.assertTrue(torch.equal(value, packed[name]), name)
+
+    def test_pp_release_rejects_incomplete_or_foreign_layers(self):
+        for layers in [(), (1,), (0, 1), (2, 1), (1, 2, 3)]:
+            with self.subTest(layers=layers):
+                model = self._stage_model()
+                before = {k: t.clone() for k, t in model.named_parameters()}
+                with self.assertRaisesRegex(RuntimeError, "local layers"):
+                    self._prepare(model, SimpleNamespace(layers=layers))
+                self.assertIsNone(model._pp_stage)
+                self.assertIsNotNone(model.model.rotary_emb.cos)
+                self.assertFalse(getattr(model.model, "native_weights_freed", False))
+                for name, value in before.items():
+                    self.assertTrue(torch.equal(model.get_parameter(name), value), name)
 
 
 class TestMuseSparkEpMegakernelWeightRelease(CustomTestCase):
