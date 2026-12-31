@@ -2296,6 +2296,37 @@ class RaidenPoolTransfer:
             self._reply_stage(room)
         self._reply(room)
 
+    def awaiting_first_source(self, room: int) -> bool:
+        """A registered destination with no announcement or outstanding work.
+
+        The listener can publish just after this check. The caller can only
+        report waiting, never launch a read or release pages on that snapshot.
+        """
+        with self.lock:
+            request = self.receives.get(room)
+            if request is None or not request.ranks:
+                return False
+            if (
+                request.sources
+                or request.stage
+                or request.parts
+                or request.groups
+                or request.aux_ranks
+                or request.twins
+                or request.rings
+                or request.accepted
+                or request.future is not None
+                or request.armed_until
+                or request.admitted_keys
+                or request.expected_parts is not None
+                or room in self.cleared
+                or room in self.failed
+                or room in self.done_recv
+            ):
+                return False
+            with self.manager._state_lock:
+                return room not in self.manager._aborted
+
     def maybe_start_pull(self, room):
         mgr = self.manager
         with self.lock, mgr._state_lock:

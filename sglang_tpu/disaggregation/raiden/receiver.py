@@ -20,6 +20,7 @@ import numpy.typing as npt
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common.conn import CommonKVReceiver, KVTransferError
 from sglang.srt.environ import envs
+from sglang_tpu.disaggregation.raiden import landing_log
 from sglang_tpu.disaggregation.raiden.chunk_plan import chunk_pull_window
 from sglang_tpu.disaggregation.raiden.common import (
     _tcp_endpoint,
@@ -1763,6 +1764,50 @@ class RaidenKVReceiver(CommonKVReceiver):
                 f"{self.kv_mgr.waiting_timeout:.0f}s)",
             )
         return result
+
+    @staticmethod
+    def poll_batch(receivers: Sequence[RaidenKVReceiver]) -> Optional[List[KVPoll]]:
+        """Avoid rescanning every pipeline room for each quiet destination."""
+        mgr = receivers[0].kv_mgr
+        if mgr._pipeline is None or any(r.kv_mgr is not mgr for r in receivers):
+            return None
+
+        results = []
+        drained = False
+        shared = 0
+        for receiver in receivers:
+            if receiver.conclude_state is not None:
+                results.append(receiver.conclude_state)
+            elif (
+                drained
+                and not receiver._started
+                and receiver.init_time is not None
+                and receiver._still_waiting_for_source()
+            ):
+                results.append(KVPoll.WaitingForInput)
+                shared += 1
+            else:
+                # At least one fresh drain per nonterminal group, including
+                # host reads and failures. No state carries across calls.
+                results.append(receiver.poll())
+                drained = True
+        if shared and mgr.attn_tp_rank == 0:
+            landing_log.COUNTERS.shared_drains(shared)
+        return results
+
+    def _still_waiting_for_source(self) -> bool:
+        mgr = self.kv_mgr
+        room = self.bootstrap_room
+        if not mgr._pipeline.awaiting_first_source(room):
+            return False
+        # A non-waiting or expired request needs its own fresh drain and
+        # the normal failure / timeout / completion ordering in poll().
+        return (
+            not mgr.is_failed(room)
+            and not mgr.is_recv_done(room)
+            and mgr.check_status(room) == KVPoll.WaitingForInput
+            and time.time() - self.init_time < mgr.waiting_timeout
+        )
 
     def poll(self) -> KVPoll:
         """Every terminal condition is checked before any native read is
