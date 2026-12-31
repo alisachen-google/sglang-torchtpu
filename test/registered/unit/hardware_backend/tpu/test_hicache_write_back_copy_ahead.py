@@ -619,6 +619,85 @@ class TestWriteBackCopyAhead(CustomTestCase):
         self.assertEqual(cache._write_back_copy_ahead.pending_node_ids, set())
         self.assertEqual(cache._write_back_copy_ahead.num_backups, 2)
 
+    def test_blocked_swa_copy_never_starts_a_full_reservation(self):
+        cache, allocator = _build_swa_cache(sliding_window_size=8)
+        controller = _attach_write_back(
+            cache, host_capacity=8, swa_host_capacity=8, copy_ahead_tokens=16
+        )
+        full = controller.host.alloc(8)
+        window = controller.swa_host.alloc(8)
+        leaf = _insert(cache, allocator, [1] * 8)
+        ahead = cache._write_back_copy_ahead
+        with patch.object(cache, "evict_host", wraps=cache.evict_host) as evict:
+            ahead.refill()
+        evict.assert_called_once_with(num_tokens=8, component_type=SWA)
+        self.assertFalse(ahead.pending_node_ids)
+        self.assertFalse(cache.tree_core.is_backuped(leaf))
+        self.assertIn(_node(cache, leaf), cache.tree_core.evictable_device_leaves)
+        controller.host.free(full)
+        controller.swa_host.free(window)
+        ahead.refill()
+        self.assertEqual(ahead.pending_node_ids, {leaf})
+        self.assertEqual(controller.host.used, 8)
+        self.assertEqual(controller.swa_host.used, 8)
+        controller.start_writing()
+        controller.land_all()
+        cache.check_hicache_events()
+        cache.sanity_check()
+
+    def test_blocked_swa_walk_retries_next_refill_and_allows_a_smaller_copy(self):
+        cache, allocator = _build_swa_cache(sliding_window_size=8)
+        controller = _attach_write_back(
+            cache, host_capacity=32, swa_host_capacity=24, copy_ahead_tokens=32
+        )
+        window = controller.swa_host.alloc(20)
+        a, b = [_insert(cache, allocator, [i] * 8) for i in (1, 2)]
+        small = _insert(cache, allocator, [3] * 4)
+        ahead = cache._write_back_copy_ahead
+        with (
+            patch.object(cache, "evict_host", wraps=cache.evict_host) as evict,
+            patch.object(controller, "write", wraps=controller.write) as write,
+        ):
+            ahead.refill()
+            self.assertEqual(evict.call_count, 1)
+            self.assertEqual(write.call_count, 1)
+            self.assertEqual(ahead.pending_node_ids, {small})
+            self.assertEqual(controller.host.used, 4)
+            self.assertEqual(controller.swa_host.used, 24)
+            ahead.refill()
+            self.assertEqual(evict.call_count, 2)
+            self.assertEqual(write.call_count, 1)
+        controller.swa_host.free(window)
+        ahead.refill()
+        self.assertEqual(ahead.pending_node_ids, {a, b, small})
+        self.assertEqual(controller.host.used, 20)
+        controller.start_writing()
+        controller.land_all()
+        cache.check_hicache_events()
+        cache.sanity_check()
+
+    def test_joint_allocator_still_gets_a_chance_to_rebalance(self):
+        cache, allocator = _build_swa_cache(sliding_window_size=8)
+        controller = _attach_write_back(
+            cache, host_capacity=8, swa_host_capacity=8, copy_ahead_tokens=16
+        )
+        window = controller.swa_host.alloc(8)
+        controller.swa_host.shared_allocation_domain = object()
+        leaf = _insert(cache, allocator, [1] * 8)
+        write = controller.write
+
+        def joint_allocate(*args, **kwargs):
+            controller.swa_host.free(window)
+            return write(*args, **kwargs)
+
+        with patch.object(controller, "write", side_effect=joint_allocate):
+            cache._write_back_copy_ahead.refill()
+        self.assertEqual(cache._write_back_copy_ahead.pending_node_ids, {leaf})
+        controller.start_writing()
+        controller.land_all()
+        cache.check_hicache_events()
+        cache.sanity_check()
+
     def test_host_pressure_skips_the_copy_and_leaves_the_victim_evictable(self):
         cache, allocator = _build_cache()
         controller = _attach_write_back(cache, host_capacity=8, copy_ahead_tokens=16)

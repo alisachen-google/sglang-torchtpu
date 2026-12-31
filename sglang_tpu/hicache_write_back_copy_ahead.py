@@ -215,6 +215,7 @@ class WriteBackCopyAhead:
         # node id -> host lock receipt, held while the copied node is on device
         # and inside the window.
         self._host_locks: dict[int, DecLockRefParams] = {}
+        self._swa_reclaim_exhausted = False
         self.num_backups = 0
         self.num_tokens = 0
         # Evictions that came up short behind window copies and waited for them.
@@ -381,6 +382,9 @@ class WriteBackCopyAhead:
             return
         # Before the walk, so this step's copies can take the freed host slots.
         self._release_host_locks(window=None)
+        # A later refill may see newly released locks or acknowledged writes,
+        # even when the pool still has the same number of free slots.
+        self._swa_reclaim_exhausted = False
         core: UnifiedTreeCore = cache.tree_core
         # The SWA order gets either its own configured share or a reserved
         # fraction of the Full window whenever many leaves are evictable.
@@ -554,9 +558,11 @@ class WriteBackCopyAhead:
                 swa_tokens = self._reserve_swa_host(node)
             # Pending until the ack, so no eviction frees pages the DMA still
             # reads, and with no Full lock: the path stays evictable to admission.
-            written = cache._execute_and_commit_kv_backup(
-                BackupKV(node_ids=[node.id]), write_back=False, hold_path=False
-            )
+            written = None
+            if swa_tokens is not None:
+                written = cache._execute_and_commit_kv_backup(
+                    BackupKV(node_ids=[node.id]), write_back=False, hold_path=False
+                )
             if written is None or node.id not in cache.ongoing_write_through:
                 # Nothing queued (no host room, or nothing left to copy): keep the
                 # Full pin so the copy is retried on a later refill.
@@ -601,8 +607,8 @@ class WriteBackCopyAhead:
             node=node, result=result, lock_host=True
         ).to_dec_params()
 
-    def _reserve_swa_host(self, node: UnifiedTreeNode) -> int:
-        """Make host room for the SWA slices ``node``'s backup copies; their tokens."""
+    def _reserve_swa_host(self, node: UnifiedTreeNode) -> Optional[int]:
+        """Return the SWA token count, or None to defer an unplaceable copy."""
         cache = self._cache
         swa = cache.components[ComponentType.SWA]
         needed = sum(
@@ -610,8 +616,19 @@ class WriteBackCopyAhead:
             for n in swa._collect_unbacked_swa_nodes(node)
         )
         pool = cache.host_pool_group.get_pool(PoolName.SWA)
-        if needed and pool is not None and pool.available_size() < needed:
-            cache.evict_host(num_tokens=needed, component_type=ComponentType.SWA)
+        if not needed or pool is None or pool.available_size() >= needed:
+            return needed
+        # A shared allocator can rebalance across components on write.
+        independent = getattr(pool, "shared_allocation_domain", None) is None
+        if independent and self._swa_reclaim_exhausted:
+            return None
+        cache.evict_host(num_tokens=needed, component_type=ComponentType.SWA)
+        if independent and pool.available_size() < needed:
+            # The host walk ran out of victims. Avoid displacing FULL for
+            # a speculative copy that would roll back at SWA allocation.
+            # Smaller windows can still use the free slots in this refill.
+            self._swa_reclaim_exhausted = True
+            return None
         return needed
 
 
