@@ -39,7 +39,17 @@ import struct
 import sys
 from array import array
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Hashable, Iterable, List, Optional, Sequence, Tuple
+from typing import (
+    Callable,
+    Dict,
+    Hashable,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 # Arbitrary: full pages the store holds per page of sliding window, i.e. a
 # stored branch is taken to be this many windows long. A fixed share of the
@@ -190,22 +200,47 @@ def _root_digest(scope: Hashable) -> bytes:
 
 def _page_digests(
     scope: Hashable, tokens: Sequence[int], page_size: int
-) -> List[bytes]:
-    """One digest per whole page of ``tokens``, each chained to the pages
-    before it, under ``scope`` (what else must be equal for KV to be reused)."""
+) -> Iterator[bytes]:
+    """Yield whole-page names in order. A lookup stops at the first miss."""
     digest = _root_digest(scope)
-    out = []
-    # The pages as little-endian int64, packed once: a decode hashes every
-    # request's prompt on every rank, and packing a million tokens page by
-    # page took tens of milliseconds of its loop.
-    packed = pack_tokens(tokens)
-    page_bytes = 8 * page_size
-    for start in range(0, len(packed) - page_bytes + 1, page_bytes):
+    # The arriving prompt is already packed. Slice only the pages visited,
+    # without keeping a buffer export on the caller's array between yields.
+    # Other sequences keep the single conversion to little-endian int64.
+    if (
+        sys.byteorder == "little"
+        and isinstance(tokens, array)
+        and tokens.typecode == "q"
+    ):
+        packed, step = tokens, page_size
+    else:
+        packed, step = pack_tokens(tokens), 8 * page_size
+    for start in range(0, len(packed) - step + 1, step):
         digest = hashlib.blake2b(
-            digest + packed[start : start + page_bytes], digest_size=16
+            digest + packed[start : start + step], digest_size=16
         ).digest()
-        out.append(digest)
-    return out
+        yield digest
+
+
+class _BranchDigests:
+    """Replay the pages already visited and extend the chain only as needed.
+
+    An offer may stop at an in-flight landing. Its trace can walk farther,
+    and a subsequent reservation needs the entire branch.
+    """
+
+    def __init__(self, scope: Hashable, tokens: Sequence[int], page_size: int):
+        self._seen: List[bytes] = []
+        self._rest = _page_digests(scope, tokens, page_size)
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield from self._seen
+        for digest in self._rest:
+            self._seen.append(digest)
+            yield digest
+
+    def complete(self) -> List[bytes]:
+        self._seen.extend(self._rest)
+        return self._seen
 
 
 def pack_tokens(tokens: Sequence[int]) -> bytes:
@@ -264,7 +299,7 @@ class StageLayoutStore:
         # Pages without children: where eviction starts.
         self._leaves: set = set()
         # (tokens, scope, page digests) of the last branch hashed.
-        self._hashed: Optional[Tuple[Sequence[int], Hashable, List[bytes]]] = None
+        self._hashed: Optional[Tuple[Sequence[int], Hashable, _BranchDigests]] = None
         # Paths pinned now, by an offer or a landing.
         self._open_pins = 0
         self._clock = 0
@@ -347,7 +382,7 @@ class StageLayoutStore:
         nothing is evicted for them."""
         if with_window and not self.window_pages:
             raise ValueError("this store holds no sliding windows")
-        digests = self._digests_of(scope, tokens)
+        digests = self._digests_of(scope, tokens).complete()
         if not digests or len(digests) * self.page_size != len(tokens):
             raise ValueError("a pushed branch is a positive number of whole pages")
         level = self._roots.setdefault(_root_digest(scope), {})
@@ -513,7 +548,7 @@ class StageLayoutStore:
                 del self._window_refs[window_id]
                 self._windows.give([window_id])
 
-    def _digests_of(self, scope: Hashable, tokens: Sequence[int]) -> List[bytes]:
+    def _digests_of(self, scope: Hashable, tokens: Sequence[int]) -> _BranchDigests:
         """``_page_digests``, kept for the last tokens asked about, which the
         caller does not change meanwhile: admitting a push asks whether the
         store holds it and then reserves it, and an offer is matched and, with
@@ -522,10 +557,10 @@ class StageLayoutStore:
             self._hashed = (
                 tokens,
                 scope,
-                _page_digests(scope, tokens, self.page_size),
+                _BranchDigests(scope, tokens, self.page_size),
             )
         elif self._hashed[1] != scope:
-            return _page_digests(scope, tokens, self.page_size)
+            return _BranchDigests(scope, tokens, self.page_size)
         return self._hashed[2]
 
     def holds(
