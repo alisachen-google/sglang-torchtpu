@@ -3182,6 +3182,9 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     Il,
                     c.qblock,
                     4,
+                    # Feed the first K block while gathering the second.
+                    # Keep the separate gate and up accumulators.
+                    split_gather=True,
                 )
 
             def p4_step(t, st):
