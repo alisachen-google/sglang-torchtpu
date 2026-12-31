@@ -2178,6 +2178,31 @@ class _FakeNode:
         self.children = dict(enumerate(children))
 
 
+class TestHostFitDiag(CustomTestCase):
+    def test_diagnostic_counts_only_successful_substitutions(self):
+        from sglang_tpu import cache_wait_diag as diag
+
+        class Core:
+            def _reclaim_full_host_duplicates(self, value):
+                return value
+
+        stats = diag._Stats()
+        diag._install_host_fit_diag(Core)
+        diag._install_host_fit_diag(Core)
+        reclaim = Core()._reclaim_full_host_duplicates
+        with patch.object(diag, "_STATS", stats):
+            with patch.object(diag, "_ENABLED", False):
+                self.assertEqual(reclaim(12), 12)
+            with patch.object(diag, "_ENABLED", True):
+                self.assertEqual(reclaim(0), 0)
+                self.assertIsNone(reclaim(None))
+                self.assertEqual(reclaim(11), 11)
+                self.assertEqual(stats.count["host_fit"], 1)
+                self.assertEqual(stats.tokens, {"host_fit": 11})
+                with patch.object(stats, "add", side_effect=RuntimeError):
+                    self.assertEqual(reclaim(7), 7)
+
+
 class TestWindowSliceNeeded(CustomTestCase):
     """Which window slices host pressure may free (window of 4 tokens, pages of 1)."""
 
