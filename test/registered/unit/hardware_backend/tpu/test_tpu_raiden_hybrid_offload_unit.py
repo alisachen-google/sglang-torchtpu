@@ -310,6 +310,125 @@ class TestWriteThroughBehindInFlightForward(CustomTestCase):
         self.assertEqual(self.syncs, [])
 
 
+class TestReservedLoad(CustomTestCase):
+    def test_first_and_rest_share_one_ack_and_one_gate(self):
+        ctrl = _make_controller()
+        full = ctrl.mem_pool_host.anchor_entry.host_pool
+        swa = ctrl.mem_pool_host.entry_map[PoolName.SWA].host_pool
+        head = _op()
+        ctrl.load_queue.append(head)
+        ctrl.start_reserved_load()
+        ctrl.start_reserved_load()
+        self.assertEqual(len(full.loads), 1)
+        self.assertIs(full.loads[0][2], head.device_indices)
+        self.assertEqual(ctrl.layer_done_counter.producer_index, -1)
+        self.assertFalse(ctrl.ack_load_queue)
+        self.assertFalse(swa.load_futures[0].synchronized)
+
+        second, third = _op(12), _op(16)
+        second.node_ids, third.node_ids = [2], [3]
+        second.device_indices += 8
+        third.device_indices += 20
+        ctrl.load_queue.extend([second, third])
+        idx = ctrl.start_loading()
+        self.assertEqual(len(full.loads), 2)
+        self.assertTrue(torch.equal(full.loads[1][2], torch.arange(8, 36)))
+        self.assertEqual(len(swa.loads), 2)
+        self.assertFalse(ctrl.load_queue)
+        (ack,) = ctrl.ack_load_queue
+        self.assertEqual(ack.node_ids, [1, 2, 3])
+        self.assertEqual(ack.num_tokens, 36)
+        self.assertEqual(ack.num_tokens_by_pool[str(PoolName.SWA)], 12)
+        self.assertEqual(ack.num_bytes, (36 + 12) * 2)
+        self.assertIs(ctrl.layer_done_counter.events[idx], ack.finish_event)
+        full.load_futures[1].ready = swa.load_futures[1].ready = True
+        full.load_futures[0].ready = True
+        self.assertFalse(ack.finish_event.query())
+        ctrl.layer_done_counter.set_consumer(idx)
+        ctrl.layer_done_counter.wait()
+        self.assertTrue(swa.load_futures[0].synchronized)
+        self.assertTrue(ack.finish_event.query())
+        self.assertEqual(ctrl.start_loading(), -1)
+
+    def test_early_failure_is_visible_to_consumer(self):
+        ctrl = _make_controller()
+        ctrl.load_queue.append(_op())
+        ctrl.start_reserved_load()
+        full = ctrl.mem_pool_host.anchor_entry.host_pool
+        full.load_futures[0].synchronize = MagicMock(side_effect=RuntimeError("dma"))
+        idx = ctrl.start_loading()
+        ctrl.layer_done_counter.set_consumer(idx)
+        with self.assertRaisesRegex(RuntimeError, "dma"):
+            ctrl.layer_done_counter.wait()
+        self.assertFalse(ctrl.ack_load_queue[0].finish_event.query())
+
+    def test_diagnostics_measure_gate_separately_from_issue(self):
+        from sglang_tpu import cache_wait_diag
+        from sglang_tpu.tpu_dma_hybrid_cache_controller import BatchGateCounter
+
+        ctrl = _make_controller()
+        ctrl.layer_done_counter = BatchGateCounter()
+        ctrl.load_queue.append(_op())
+        with (
+            patch.object(cache_wait_diag, "_enabled", return_value=True),
+            patch.object(cache_wait_diag, "_STATS", cache_wait_diag._Stats()) as stats,
+        ):
+            ctrl.start_reserved_load()
+            idx = ctrl.start_loading()
+            ctrl.layer_done_counter.wait()
+            self.assertNotIn("h2d_gate", stats.count)
+            ctrl.layer_done_counter.set_consumer(idx)
+            ctrl.layer_done_counter.wait()
+            self.assertEqual(stats.count["h2d_gate"], 1)
+            self.assertEqual(stats.count["h2d_slot"], 1)
+            self.assertEqual(stats.count["h2d_lead"], 1)
+            self.assertEqual(stats.tokens["h2d_lead"], 8)
+
+    def test_single_op_and_slot_reuse(self):
+        ctrl = _make_controller()
+        full = ctrl.mem_pool_host.anchor_entry.host_pool
+        ctrl.load_queue.append(_op())
+        ctrl.start_reserved_load()
+        ctrl.start_loading()
+        self.assertEqual(len(full.loads), 1)
+        ctrl.load_queue.append(_op())
+        ctrl.start_loading()
+        ctrl.load_queue.append(_op())
+        ctrl.start_reserved_load()
+        self.assertEqual(len(full.loads), 2)
+        self.assertFalse(full.load_futures[0].synchronized)
+        ctrl.start_loading()
+        self.assertTrue(full.load_futures[0].synchronized)
+        self.assertEqual(len(full.loads), 3)
+
+    def test_no_early_state_or_unselected_prefix(self):
+        ctrl = _make_controller()
+        ctrl.start_reserved_load()
+        op = _op()
+        op.pool_transfers[0].name = PoolName.MAMBA
+        ctrl.load_queue.append(op)
+        ctrl.start_reserved_load()
+        ctrl.load_queue[:] = [_op(), _op()]
+        ctrl.start_reserved_load()
+        ctrl.load_queue[:] = [_op(0)]
+        ctrl.start_reserved_load()
+        self.assertFalse(ctrl.mem_pool_host.anchor_entry.host_pool.loads)
+
+    def test_reset_drains_unpublished_load(self):
+        ctrl = _make_controller()
+        ctrl.load_queue.append(_op())
+        ctrl.start_reserved_load()
+        ctrl.load_queue.clear()
+        with self.assertRaisesRegex(RuntimeError, "left the load queue"):
+            ctrl.start_loading()
+        with patch.object(HybridCacheController, "reset"):
+            ctrl.reset()
+        self.assertTrue(
+            ctrl.mem_pool_host.anchor_entry.host_pool.load_futures[0].synchronized
+        )
+        self.assertIsNone(ctrl._reserved_load)
+
+
 class TestHybridLoad(CustomTestCase):
     def test_load_issues_both_pools_and_gates_forward_on_both(self):
         ctrl = _make_controller()
@@ -907,6 +1026,21 @@ class TestDraftSidecar(CustomTestCase):
         ctrl.start_writing()
         self.assertEqual(len(draft.host_pool.backups), 1)
         self.assertIs(draft.host_pool.backups[0][0], draft.device_pool)
+
+    def test_reserved_draft_blocks_the_batch_until_both_ops_land(self):
+        ctrl, draft = self._controller_with_draft()
+        ctrl.load_queue.append(self._op_with_draft())
+        ctrl.start_reserved_load()
+        self.assertEqual(len(draft.host_pool.loads), 1)
+        ctrl.load_queue.append(_op())
+        ctrl.start_loading()
+        (ack,) = ctrl.ack_load_queue
+        for entry in ctrl.mem_pool_host.entries:
+            for event in entry.host_pool.load_futures:
+                event.ready = True
+        self.assertFalse(ack.finish_event.query())
+        draft.host_pool.load_futures[0].ready = True
+        self.assertTrue(ack.finish_event.query())
 
     def test_load_ack_gates_on_draft_dma(self):
         # The whole-batch reload gate must not release before the draft KV

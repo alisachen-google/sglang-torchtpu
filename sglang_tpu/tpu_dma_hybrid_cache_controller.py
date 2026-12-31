@@ -38,6 +38,7 @@ from sglang.srt.mem_cache.l2_transfer import (
     TransferCompletion,
 )
 from sglang.srt.mem_cache.pool_host.base import uses_shared_host_layout
+from sglang_tpu import cache_wait_diag
 from sglang_tpu.allocator_tpu import TpuPagedTokenToKVPoolAllocator
 from sglang_tpu.kv_free_fence import (
     KVFreeFence,
@@ -69,6 +70,13 @@ def _check_kv_page_pool(name: PoolName) -> None:
 class BatchGateCounter(BatchDoneCounter):
     """BatchDoneCounter plus the per-layer ``wait_until`` that recurrent-state
     accessors call once the counter is registered on the req-to-token pool."""
+
+    def wait(self) -> None:
+        if self.consumer_index < 0:
+            return
+        start = cache_wait_diag.start_load_timer()
+        super().wait()
+        cache_wait_diag.record_load_interval("h2d_gate", start)
 
     def wait_until(self, threshold: int) -> None:
         # The whole batch lands at once; the TPU backends read state without it.
@@ -193,7 +201,15 @@ class TpuDMAHybridCacheController(HybridCacheController):
 
     # ----- lifecycle ---------------------------------------------------------
 
+    # Owned by the scheduler thread. The op stays in load_queue until batch
+    # finalization so both paths publish exactly one ack in admission order.
+    _reserved_load: tuple[CacheOperation, TransferEvent, float | None] | None = None
+
     def reset(self):
+        if self._reserved_load is not None:
+            # Admission can stop before start_loading publishes the batch ack.
+            self._reserved_load[1].synchronize()
+            self._reserved_load = None
         # Drain outstanding DMAs before the base clears the ack queues and the
         # cache frees pages: a page the engine is still copying must not return to
         # a free list mid-DMA.
@@ -445,12 +461,46 @@ class TpuDMAHybridCacheController(HybridCacheController):
             )
         )
 
+    def start_reserved_load(self) -> None:
+        """Start one pinned KV load after admission, before batch assembly ends.
+
+        The tree has locked the source and committed all destination pools.
+        Keep the normal merged path if the next producer slot might still be
+        busy. Recurrent state can require a forward fence, so leave it there too.
+        """
+        if (
+            self._reserved_load is not None
+            or len(self.load_queue) != 1
+            or len(self.ack_load_queue) >= self.layer_done_counter.num_counters
+        ):
+            return
+        op = self.load_queue[0]
+        if len(op.device_indices) == 0 or any(
+            pool.name not in _KV_PAGE_POOLS for pool in op.pool_transfers or ()
+        ):
+            return
+        self._reserved_load = (
+            op,
+            CombinedFutureEvent(self._issue_pool_dmas(op, load=True)),
+            cache_wait_diag.start_load_timer(),
+        )
+
     def start_loading(self) -> int:
+        early = self._reserved_load
+        if early is not None and (
+            not self.load_queue or self.load_queue[0] is not early[0]
+        ):
+            raise RuntimeError("Reserved HiCache operation left the load queue")
         if not self.load_queue:
             return -1
+        if early is not None:
+            cache_wait_diag.record_load_interval(
+                "h2d_lead", early[2], len(early[0].device_indices)
+            )
+        start = cache_wait_diag.start_load_timer()
         producer_id = self.layer_done_counter.update_producer()
+        cache_wait_diag.record_load_interval("h2d_slot", start)
         op = CacheOperation.merge_ops(self.load_queue)
-        self.load_queue.clear()
         # A request that finished one step ago may still be writing its freed
         # state slot in the in-flight forward, and that slot can be this load's target.
         if self.kv_free_fence is not None and any(
@@ -462,7 +512,15 @@ class TpuDMAHybridCacheController(HybridCacheController):
         # The consuming forward's CompiledForwardShim wait() polls the combined
         # event through the whole-batch gate (poll-only; never Await), so the
         # DMAs overlap whatever the scheduler runs before that forward.
-        finish_event = CombinedFutureEvent(self._issue_pool_dmas(op, load=True))
+        if early is None:
+            finish_event = CombinedFutureEvent(self._issue_pool_dmas(op, load=True))
+        else:
+            finish_event = early[1]
+            if len(self.load_queue) > 1:
+                rest = CacheOperation.merge_ops(self.load_queue[1:])
+                finish_event = CombinedFutureEvent(
+                    [finish_event, *self._issue_pool_dmas(rest, load=True)]
+                )
         self.layer_done_counter.set_event(producer_id, finish_event)
         self.ack_load_queue.append(
             HiCacheAck(
@@ -474,6 +532,8 @@ class TpuDMAHybridCacheController(HybridCacheController):
                 num_bytes=self._transfer_num_bytes(op),
             )
         )
+        self.load_queue.clear()
+        self._reserved_load = None
         return producer_id
 
     def is_load_back_event_done(

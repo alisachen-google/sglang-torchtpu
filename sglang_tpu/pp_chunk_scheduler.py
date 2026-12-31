@@ -332,15 +332,36 @@ class TpuPipelinePrefillAdder(PrefillAdder):
                 remaining -= req.host_hit_length
             if has_chunked_req and cap < remaining:
                 return AddReqResult.OTHER
+            had_load = bool(self.host_load_indices)
             result = super().add_one_req(
                 req=req,
                 has_chunked_req=has_chunked_req,
                 truncation_align_size=truncation_align_size,
                 chunk_tokens_cap=chunk_tokens_cap,
             )
+        admitted = len(self.can_run_list) > before
+        if admitted and not had_load and self.host_load_indices:
+            # Only PD prefill records these indices, after successful load-back.
+            # Leave the list intact for the early-send page exclusion check.
+            self._start_reserved_load()
         if self.new_chunked_req is not None:
             return AddReqResult.OTHER
-        return self.budget_state() if len(self.can_run_list) > before else result
+        return self.budget_state() if admitted else result
+
+    def _start_reserved_load(self) -> None:
+        """Overlap the first admitted host hit with packing the rest of the step."""
+        from sglang_tpu.tpu_dma_hybrid_cache_controller import (
+            TpuDMAHybridCacheController,
+        )
+
+        cache = self.tree_cache
+        controller = getattr(cache, "cache_controller", None)
+        if (
+            isinstance(controller, TpuDMAHybridCacheController)
+            and getattr(cache, "buffer_pipeline", None) is None
+            and getattr(cache, "linker", None) is None
+        ):
+            controller.start_reserved_load()
 
 
 def _target_views(*, world_group: Any) -> list[tuple[float | None, str | None]]:

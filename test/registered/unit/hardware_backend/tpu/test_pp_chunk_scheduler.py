@@ -99,6 +99,7 @@ def adder(model=None):
     obj.rem_chunk_tokens = 16384
     obj.page_size = 128
     obj.can_run_list = []
+    obj.host_load_indices = []
     obj.new_chunked_req = None
     obj.budget_state = lambda: (
         AddReqResult.CONTINUE if obj.rem_chunk_tokens > 0 else AddReqResult.OTHER
@@ -290,6 +291,65 @@ def test_decode_rows_are_not_pending_prefill():
     mixed = batch(4096 + 64, mode=ForwardMode.MIXED, decoding_reqs=[None] * 64)
     sched = scheduler([request], mbs=[stale] * 7 + [mixed], last_mbs=[None] * 8)
     assert pending_step_limit(sched) == 4096
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_first_admitted_host_hit_starts_before_finalization(monkeypatch, chunked):
+    obj = adder()
+    issued = []
+    pages = torch.arange(128)
+
+    def admit(self, *, req, **_):
+        req.extend_len = 128
+        self.can_run_list.append(req)
+        if chunked:
+            self.new_chunked_req = req
+        if req.rid != "device":
+            self.host_load_indices.append(pages)
+        return AddReqResult.CONTINUE
+
+    monkeypatch.setattr(PrefillAdder, "add_one_req", admit)
+    obj._start_reserved_load = lambda: issued.append(len(obj.can_run_list))
+    if not chunked:
+        obj.add_one_req(req(128, rid="device"), False, None)
+        assert not issued
+    obj.add_one_req(req(256, rid="host"), False, None)
+    assert issued == [1 if chunked else 2]
+    assert obj.host_load_indices[0] is pages
+    if not chunked:
+        obj.add_one_req(req(256, rid="other"), False, None)
+        assert issued == [2]
+        assert len(obj.host_load_indices) == 2
+
+
+@pytest.mark.parametrize("mode", ["direct", "buffered", "linked", "other"])
+def test_reserved_load_only_uses_direct_hybrid_path(mode):
+    from sglang_tpu.tpu_dma_hybrid_cache_controller import (
+        TpuDMAHybridCacheController,
+    )
+
+    obj = adder()
+    ctrl = MagicMock(spec=TpuDMAHybridCacheController) if mode != "other" else MagicMock()
+    obj.tree_cache = NS(
+        cache_controller=ctrl,
+        buffer_pipeline=object() if mode == "buffered" else None,
+        linker=object() if mode == "linked" else None,
+    )
+    obj._start_reserved_load()
+    assert ctrl.start_reserved_load.call_count == int(mode == "direct")
+
+
+def test_failed_admission_never_starts_a_load(monkeypatch):
+    obj = adder()
+
+    def reject(self, **_):
+        self.host_load_indices.append(torch.arange(128))
+        return AddReqResult.NO_TOKEN
+
+    monkeypatch.setattr(PrefillAdder, "add_one_req", reject)
+    obj._start_reserved_load = MagicMock()
+    assert obj.add_one_req(req(256), False, None) == AddReqResult.NO_TOKEN
+    obj._start_reserved_load.assert_not_called()
 
 
 def test_finished_request_leaves_budget_for_next_request(monkeypatch):
