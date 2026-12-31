@@ -1687,6 +1687,25 @@ class TestPageByteCheck(CustomTestCase):
         self.assertEqual(check.verify("other", tokens, landed, [0, 1, 2], "full"), 0)
         self.assertEqual(check.stats["unknown_pages"], 4)
 
+    def test_overlapping_windows_are_named_once_at_their_branch_offsets(self):
+        positions = []
+        windows = [(3, [41, 42]), (4, [42, 43]), (9, [47, 48])]
+        pages = ops_module()._lay_out_windows(windows, positions=positions)
+        self.assertEqual(positions, [1, 2, 3, 7, 8])
+        self.assertEqual(pages, [41, 42, 43, 47, 48])
+        check = ops_module().PageByteCheck(page_size=2)
+        tokens = list(range(18))
+        pool = self._pool({p: bytes([p]) for p in pages})
+        check.record("s", tokens, pool, pages, "window", positions=positions)
+        for end, ids in windows:
+            self.assertEqual(
+                check.verify("s", tokens[: end * 2], pool, ids, "window"), 0
+            )
+        self.assertEqual(check.stats["verified_pages"], 6)
+        self.assertEqual(check.stats["unknown_pages"], 0)
+        check.verify("s", tokens[:12], pool, [42], "window")
+        self.assertEqual(check.stats["unknown_pages"], 1)
+
     def test_the_same_prefix_pushed_twice_keeps_both_contents(self):
         """The decode keeps the first bytes it stored for a page; a later push
         of the same tokens computed in other chunks has other bytes."""
@@ -2447,6 +2466,29 @@ class TestStagePushesTheWindowsInsideABranch(_StagePushOpsFixture, CustomTestCas
             patcher = patch.object(stage_prefill_ops, name, double)
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def test_byte_check_covers_every_registered_window_and_draft(self):
+        check = self.module.PageByteCheck(page_size=1)
+        self.ops._byte_check = check
+        self.ops._draft_swa_pool = object()
+        ((_, candidate),) = self.ops.pick(4)
+        with patch.object(
+            check, "_content", lambda pool, ids: [str(i).encode() for i in ids]
+        ):
+            self.assertTrue(self.ops.begin(candidate, 3))
+            part = self.ops._ctx.channel.send_stage_push.call_args.kwargs
+            self.assertEqual(part["swa_blocks"], [9004, 9008, 7000])
+            scope = (candidate.leaf.key.extra_key, candidate.leaf.key.cache_salt)
+            for kind in ("window", "draft window"):
+                for end, page in ((4, 9004), (8, 9008), (12, 7000)):
+                    check.verify(scope, self.session[:end], None, [page], kind)
+            self.assertEqual(check.stats["verified_pages"], 6)
+            self.assertEqual(check.stats["unknown_pages"], 0)
+            for kind in ("window", "draft window"):
+                self.assertEqual(
+                    check.verify(scope, self.session[:4], None, [9008], kind), 1
+                )
+        self.ops.finish(3, True)
 
     def test_the_push_brings_every_window_the_stage_holds(self):
         ((key, candidate),) = self.ops.pick(4)
