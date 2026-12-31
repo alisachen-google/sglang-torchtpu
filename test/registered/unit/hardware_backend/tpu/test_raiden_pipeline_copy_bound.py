@@ -9,6 +9,7 @@ test_raiden_pool_transfer_pp_tp.py (P: PP2 -> D: TP4). No TPU or tpu-sync.
 """
 
 import importlib.util
+import json
 import pathlib
 import sys
 import time
@@ -550,3 +551,145 @@ def test_the_page_cap_keeps_the_copy_plan_limit_and_whole_stripes(monkeypatch):
     }
     with pytest.raises(ValueError, match="disagree on the pages of one transfer"):
         stage._transfer_page_cap(ROOM)
+
+
+def _capture_cut_notices(monkeypatch, world):
+    notices = []
+    for stage in world.stages:
+        send = stage._send
+
+        def record(endpoint, msg, forward=send):
+            if msg[0] == pl.MessageTag.PIPELINE_READY:
+                fields = json.loads(msg[2])
+                if fields.get("cut"):
+                    notices.append((endpoint, fields, msg))
+            forward(endpoint, msg)
+
+        monkeypatch.setattr(stage, "_send", record)
+    return notices
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("ask_first", [False, True])
+def test_ready_ranges_keep_native_cut_order_and_prefix(monkeypatch, legacy, ask_first):
+    """Exercise prefix reuse, an older peer, early registration and late requests."""
+    w = bounded_world(monkeypatch, cap=2)
+    notices = _capture_cut_notices(monkeypatch, w)
+    dst = list(range(31, 20, -1))
+    src = list(range(1, 14))
+    if legacy:
+        # A decoder that does not opt in can still speak to every producer.
+        for endpoint in w.decodes:
+            wire = endpoint._send
+
+            def old_send(address, msg, send=wire):
+                if msg[0] == pl.MessageTag.PIPELINE_REQ:
+                    spec = json.loads(msg[3])
+                    assert spec.pop("accepts_cut_ranges")
+                    msg = [*msg[:3], json.dumps(spec).encode()]
+                send(address, msg)
+
+            monkeypatch.setattr(endpoint, "_send", old_send)
+    if ask_first:
+        ask(w, dst, prefix_pages=2)
+    close(w, src)
+    if not ask_first:
+        ask(w, dst, prefix_pages=2)
+    peers = len(w.stages) * len(w.decodes)
+    assert len(notices) == peers * (5 if legacy else 2)
+    assert sum(m["part"] == 0 and "cut_count" not in m for _, m, _ in notices) == peers
+    assert sum(m.get("cut_count") == 4 for _, m, _ in notices) == (
+        0 if legacy else peers
+    )
+    for d in w.decodes:
+        parts = d.receives[ROOM].parts
+        assert sorted(parts) == list(range(5))
+        for index, part in parts.items():
+            assert len(part["sources"]) == len(w.stages)
+            for m in part["sources"].values():
+                assert (m["part"], m["start"], m["full"]) == (index, index * 2, 2)
+                assert "cut_count" not in m and m["cut"]
+    for s in w.stages:
+        s._reply_parts(ROOM)
+    assert not w.bus["queue"]
+    run(w)
+    assert [req_id for req_id, _ in w.calls] == part_ids(5)
+    assert [count for _, count in w.calls] == [2] * 5 + [1]
+    assert_landed(w, list(zip(src[2:], dst)))
+
+
+def test_late_legacy_consumer_gets_original_frames(monkeypatch):
+    w = bounded_world(monkeypatch, cap=2)
+    notices = _capture_cut_notices(monkeypatch, w)
+    src = list(range(1, 12))
+    dst = list(range(31, 20, -1))
+    for d in w.decodes:
+        d.register_decode(ROOM, dst, [3], None, w.infos)
+    late = w.bus["queue"][-len(w.stages) :]
+    del w.bus["queue"][-len(w.stages) :]
+    w.pump()
+    close(w, src)
+    assert len(notices) == (len(w.decodes) - 1) * len(w.stages) * 2
+    before = len(notices)
+    for endpoint, msg in late:
+        meta = json.loads(msg[3])
+        meta.pop("accepts_cut_ranges")
+        w.bus["queue"].append((endpoint, [*msg[:3], json.dumps(meta).encode()]))
+    w.pump()
+    assert len(notices) - before == 5 * len(w.stages)
+    assert all("cut_count" not in m for _, m, _ in notices[before:])
+    run(w)
+    assert [req_id for req_id, _ in w.calls] == part_ids(5)
+    assert_landed(w, list(zip(src, dst)))
+
+
+def test_reject_invalid_cut_ranges_before_mutating(monkeypatch):
+    w = bounded_world(monkeypatch, cap=2)
+    notices = _capture_cut_notices(monkeypatch, w)
+    ask(w, list(range(31, 20, -1)))
+    close(w, list(range(1, 12)))
+    endpoint, m, msg = next(x for x in notices if "cut_count" in x[1])
+    d = w.decodes[0]
+    original = d.receives[ROOM].parts
+    d.receives[ROOM].parts = {}
+    for fields in (
+        dict(cut=False),
+        dict(cut_count=1),
+        dict(cut_count=2.1),
+        dict(cut_count=True),
+        dict(full=0),
+        dict(start=0),
+        dict(part=-1),
+        dict(cut_count=5),
+        dict(cut_count=10**10),
+        dict(stage=True),
+        dict(aux_only=True),
+    ):
+        with pytest.raises(ValueError, match="Invalid pipeline cut range"):
+            d.on_message([*msg[:2], json.dumps(m | fields).encode(), b""])
+        assert not d.receives[ROOM].parts
+    with pytest.raises(ValueError, match="Invalid pipeline cut range"):
+        d.on_message([*msg[:3], b"extra"])
+    assert not d.receives[ROOM].parts
+    d.receives[ROOM].parts = original
+
+
+def test_partial_registration_does_not_advertise_the_range(monkeypatch):
+    w = bounded_world(monkeypatch, cap=2)
+    notices = _capture_cut_notices(monkeypatch, w)
+    ask(w, list(range(31, 20, -1)))
+    stage = w.stages[0]
+    register = stage._register_blocks
+
+    def fail(room, **kw):
+        if kw["req_id"] == pl.part_req_id(ROOM, 3):
+            stage.failed.add(room)
+            return False
+        return register(room, **kw)
+
+    monkeypatch.setattr(stage, "_register_blocks", fail)
+    stage._close(ROOM, list(range(1, 12)), [2], b"")
+    stage._reply_parts(ROOM)
+    assert len(notices) == len(w.decodes)
+    assert all(m["part"] == 0 for _, m, _ in notices)
+    assert all(not p["replied"] for p in stage.early[ROOM]["parts"][1:])
