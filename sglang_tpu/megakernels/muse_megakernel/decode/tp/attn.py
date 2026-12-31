@@ -45,6 +45,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.tables import (
 from sglang_tpu.megakernels.muse_megakernel.common.trace import (
     _scope,
 )
+from sglang_tpu.megakernels.muse_megakernel.decode.tp import kv_ring
 from sglang_tpu.megakernels.muse_megakernel.decode.tp.ctx import KernelCtx
 
 
@@ -489,7 +490,7 @@ def _swa_ring_stride(k: KernelCtx, geo) -> int:
     """Ring slots reserved per request on SWA layers.
 
     ``_use_swa_4req`` with ``c.kv_ring_fp8`` addresses each 512-token SWA chunk
-    directly on a flat ``[geo.kr, 4, 64, 128]`` view of ``S["kv_chunk"]`` without
+    directly on a flat ``[geo.kr, 2, 64, 256]`` view of ``S["kv_chunk"]`` without
     requiring even-slot parity alignment. Because cached SWA keys span
     ``[max(p_lo - window + 1, 0), p_lo)`` (own rows live in VMEM), a request uses
     at most ``(window + cpt_g - 3) // cpt_g + 1`` chunks (= 5 for ``window=2048,
@@ -515,7 +516,7 @@ def _swa_issue_requests(k: KernelCtx, geo, l, j_lo, j_hi):
 
     Reads layer-invariant per-request bounds and page-table bases from SMEM ``swa_meta``
     (computed once per step before layer 0) and targets ``S["kv_chunk"]`` with contiguous
-    per-lane-tile ``dma.hbm_to_vmem`` copies whenever ``c.kv_ring_fp8`` is active, else
+    per-page ``dma.hbm_to_vmem`` copies whenever ``c.kv_ring_fp8`` is active, else
     ``S["w13"]``.
     """
     S = k.S
@@ -540,9 +541,7 @@ def _swa_issue_requests(k: KernelCtx, geo, l, j_lo, j_hi):
     use_kv_fp8 = c.kv_ring_fp8
     flat_swa_dst = bool(use_kv_fp8 and KR_g == c.kv_ring * f_sub)
     kv_swa_dst = (
-        S["kv_chunk"].reshape(KR_g, 2 * (ps // LANE), *c.sal_block[:3], LANE)
-        if flat_swa_dst
-        else None
+        S["kv_chunk"].reshape(KR_g, geo.cp, *c.sal_block) if flat_swa_dst else None
     )
     if not use_kv_fp8:
         kv_slots = (c.kv_ring_depth or c.expert_depth) + 1
@@ -568,7 +567,6 @@ def _swa_issue_requests(k: KernelCtx, geo, l, j_lo, j_hi):
     sg_off = sg * (c.n_req * wn if c.swa_window_table else c.n_pages_entries)
     max_pg = c.pages_per_seq - 1
     max_ent = c.n_pages_entries - 1
-    n_lt_pg = ps // LANE
     only_swa = None
     if not c.kv_buf_map and c.swa_chunk_pages:
         gl = set(c.global_layers)
@@ -616,33 +614,13 @@ def _swa_issue_requests(k: KernelCtx, geo, l, j_lo, j_hi):
                         page1 = swa_table[win_off + ent1]
                 sem = S["kv_chunk_sems"].at[slot]
                 if flat_swa_dst:
-                    for t in range(n_lt_pg):
-                        pltpu.make_async_copy(
-                            ref.at[page0, :, :, :, pl.ds(t * LANE, LANE)],
-                            kv_swa_dst.at[slot, t],
-                            sem,
-                        ).start()
-                    for t in range(n_lt_pg):
-                        pltpu.make_async_copy(
-                            ref.at[page1, :, :, :, pl.ds(t * LANE, LANE)],
-                            kv_swa_dst.at[slot, n_lt_pg + t],
-                            sem,
-                        ).start()
+                    kv_ring.start_kv_page(ref, page0, kv_swa_dst.at[slot, 0], sem)
+                    kv_ring.start_kv_page(ref, page1, kv_swa_dst.at[slot, 1], sem)
                 elif use_kv_fp8:
                     e = jax.lax.shift_right_logical(slot, 1)
-                    lt0 = jnp.bitwise_and(slot, 1) * (2 * n_lt_pg)
-                    for t in range(n_lt_pg):
-                        pltpu.make_async_copy(
-                            ref.at[page0, :, :, :, pl.ds(t * LANE, LANE)],
-                            S["kv_chunk"].at[e, lt0 + t],
-                            sem,
-                        ).start()
-                    for t in range(n_lt_pg):
-                        pltpu.make_async_copy(
-                            ref.at[page1, :, :, :, pl.ds(t * LANE, LANE)],
-                            S["kv_chunk"].at[e, lt0 + n_lt_pg + t],
-                            sem,
-                        ).start()
+                    p = jnp.bitwise_and(slot, 1) * geo.cp
+                    kv_ring.start_kv_page(ref, page0, S["kv_chunk"].at[e, p], sem)
+                    kv_ring.start_kv_page(ref, page1, S["kv_chunk"].at[e, p + 1], sem)
                 else:
                     e = jax.lax.shift_right_logical(slot, 1)
                     p0_off = jax.lax.shift_left(jnp.bitwise_and(slot, 1), cpt_shift)
@@ -3481,15 +3459,11 @@ def _request_swa_attention_body(
         and KR_g == c.kv_ring * f_sub
     )
     if use_kv_fp8:
-        kv_chunk_u32 = (
-            S["kv_chunk"]
-            .bitcast(jnp.uint32)
-            .reshape(c.kv_ring, c.chunk_pages * ps // LANE, c.sal_words, LANE)
+        kv_chunk_u32 = kv_ring.page_words(
+            S["kv_chunk"], c.kv_ring, c.chunk_pages, c.sal_words, ps
         )
         kv_swa_u32 = (
-            S["kv_chunk"]
-            .bitcast(jnp.uint32)
-            .reshape(KR_g, cpt_g // LANE, c.sal_words, LANE)
+            kv_ring.page_words(S["kv_chunk"], KR_g, geo.cp, c.sal_words, ps)
             if flat_swa_ring
             else None
         )
@@ -3632,29 +3606,12 @@ def _request_swa_attention_body(
         """Pack head-0 rows [:qg] into lanes [0, 64) and head-1 rows [qg:] into [64, 128)."""
         return jnp.where(head0_mask, x[:qg], x[qg:])
 
-    # Fast unsigned ring access directly on kv_chunk [kv_ring, 8, 64, 128] or w13 [n, 64, 1024].
+    # Fast unsigned ring access directly on kv_chunk [kv_ring, 4, 64, 256] or w13 [n, 64, 1024].
     def sal_k_entry(e, l0=0, nl=cpt_g):
         with _scope("kv_unpack"):
             if use_kv_fp8:
-                lt0 = l0 // LANE
-                n_lt = nl // LANE
-                return jnp.concatenate(
-                    [
-                        jnp.concatenate(
-                            [
-                                pltpu.bitcast(
-                                    kv_chunk_u32[
-                                        e, lt0 + t, pl.ds(2 * h * w_hd, w_hd), :
-                                    ],
-                                    c.kv_dtype,
-                                )
-                                for t in range(n_lt)
-                            ],
-                            axis=1,
-                        )
-                        for h in range(hkv)
-                    ],
-                    axis=0,
+                return kv_ring.load_heads(
+                    kv_chunk_u32, e, l0, nl, hkv, w_hd, c.kv_dtype, value=False
                 )
             return jnp.concatenate(
                 [
@@ -3670,25 +3627,8 @@ def _request_swa_attention_body(
     def sal_v_entry(e, l0=0, nl=cpt_g):
         with _scope("kv_unpack"):
             if use_kv_fp8:
-                lt0 = l0 // LANE
-                n_lt = nl // LANE
-                return jnp.concatenate(
-                    [
-                        jnp.concatenate(
-                            [
-                                pltpu.bitcast(
-                                    kv_chunk_u32[
-                                        e, lt0 + t, pl.ds((2 * h + 1) * w_hd, w_hd), :
-                                    ],
-                                    c.kv_dtype,
-                                )
-                                for t in range(n_lt)
-                            ],
-                            axis=1,
-                        )
-                        for h in range(hkv)
-                    ],
-                    axis=0,
+                return kv_ring.load_heads(
+                    kv_chunk_u32, e, l0, nl, hkv, w_hd, c.kv_dtype, value=True
                 )
             return jnp.concatenate(
                 [
@@ -3703,40 +3643,14 @@ def _request_swa_attention_body(
 
     def sal_k_slot(slot):
         with _scope("kv_unpack"):
-            return jnp.concatenate(
-                [
-                    jnp.concatenate(
-                        [
-                            pltpu.bitcast(
-                                kv_swa_u32[slot, t, pl.ds(2 * h * w_hd, w_hd), :],
-                                c.kv_dtype,
-                            )
-                            for t in range(cpt_g // LANE)
-                        ],
-                        axis=1,
-                    )
-                    for h in range(hkv)
-                ],
-                axis=0,
+            return kv_ring.load_heads(
+                kv_swa_u32, slot, 0, cpt_g, hkv, w_hd, c.kv_dtype, value=False
             )
 
     def sal_v_slot(slot):
         with _scope("kv_unpack"):
-            return jnp.concatenate(
-                [
-                    jnp.concatenate(
-                        [
-                            pltpu.bitcast(
-                                kv_swa_u32[slot, t, pl.ds((2 * h + 1) * w_hd, w_hd), :],
-                                c.kv_dtype,
-                            )
-                            for t in range(cpt_g // LANE)
-                        ],
-                        axis=1,
-                    )
-                    for h in range(hkv)
-                ],
-                axis=0,
+            return kv_ring.load_heads(
+                kv_swa_u32, slot, 0, cpt_g, hkv, w_hd, c.kv_dtype, value=True
             )
 
     def wait_flat_slot(slot):
@@ -3745,7 +3659,7 @@ def _request_swa_attention_body(
 
     def wait_entry_half(e, half_off, slot):
         if use_kv_fp8:
-            r = kv_chunk_u32.at[e, pl.ds(half_off // LANE, cpt_g // LANE)]
+            r = kv_chunk_u32.at[e, pl.ds(half_off // ps, geo.cp)]
         else:
             r = kv_ring_swa.at[e, :, pl.ds(half_off, cpt_g)]
         pltpu.make_async_copy(r, r, S["kv_chunk_sems"].at[slot]).wait()
@@ -4649,15 +4563,11 @@ def _request_swa_quad_body(
         and KR_g == c.kv_ring * f_sub
     )
     if use_kv_fp8:
-        kv_chunk_u32 = (
-            S["kv_chunk"]
-            .bitcast(jnp.uint32)
-            .reshape(c.kv_ring, c.chunk_pages * ps // LANE, c.sal_words, LANE)
+        kv_chunk_u32 = kv_ring.page_words(
+            S["kv_chunk"], c.kv_ring, c.chunk_pages, c.sal_words, ps
         )
         kv_swa_u32 = (
-            S["kv_chunk"]
-            .bitcast(jnp.uint32)
-            .reshape(KR_g, cpt_g // LANE, c.sal_words, LANE)
+            kv_ring.page_words(S["kv_chunk"], KR_g, geo.cp, c.sal_words, ps)
             if flat_swa_ring
             else None
         )
@@ -4761,25 +4671,8 @@ def _request_swa_quad_body(
     def sal_k_e(e, l0, nl):
         with _scope("kv_unpack"):
             if use_kv_fp8:
-                lt0 = l0 // LANE
-                n_lt = nl // LANE
-                return jnp.concatenate(
-                    [
-                        jnp.concatenate(
-                            [
-                                pltpu.bitcast(
-                                    kv_chunk_u32[
-                                        e, lt0 + t, pl.ds(2 * h * w_hd, w_hd), :
-                                    ],
-                                    c.kv_dtype,
-                                )
-                                for t in range(n_lt)
-                            ],
-                            axis=1,
-                        )
-                        for h in range(hkv)
-                    ],
-                    axis=0,
+                return kv_ring.load_heads(
+                    kv_chunk_u32, e, l0, nl, hkv, w_hd, c.kv_dtype, value=False
                 )
             return jnp.concatenate(
                 [
@@ -4795,25 +4688,8 @@ def _request_swa_quad_body(
     def sal_v_e(e, l0, nl):
         with _scope("kv_unpack"):
             if use_kv_fp8:
-                lt0 = l0 // LANE
-                n_lt = nl // LANE
-                return jnp.concatenate(
-                    [
-                        jnp.concatenate(
-                            [
-                                pltpu.bitcast(
-                                    kv_chunk_u32[
-                                        e, lt0 + t, pl.ds((2 * h + 1) * w_hd, w_hd), :
-                                    ],
-                                    c.kv_dtype,
-                                )
-                                for t in range(n_lt)
-                            ],
-                            axis=1,
-                        )
-                        for h in range(hkv)
-                    ],
-                    axis=0,
+                return kv_ring.load_heads(
+                    kv_chunk_u32, e, l0, nl, hkv, w_hd, c.kv_dtype, value=True
                 )
             return jnp.concatenate(
                 [
@@ -4828,40 +4704,14 @@ def _request_swa_quad_body(
 
     def sal_k_slot(slot):
         with _scope("kv_unpack"):
-            return jnp.concatenate(
-                [
-                    jnp.concatenate(
-                        [
-                            pltpu.bitcast(
-                                kv_swa_u32[slot, t, pl.ds(2 * h * w_hd, w_hd), :],
-                                c.kv_dtype,
-                            )
-                            for t in range(cpt_g // LANE)
-                        ],
-                        axis=1,
-                    )
-                    for h in range(hkv)
-                ],
-                axis=0,
+            return kv_ring.load_heads(
+                kv_swa_u32, slot, 0, cpt_g, hkv, w_hd, c.kv_dtype, value=False
             )
 
     def sal_v_slot(slot):
         with _scope("kv_unpack"):
-            return jnp.concatenate(
-                [
-                    jnp.concatenate(
-                        [
-                            pltpu.bitcast(
-                                kv_swa_u32[slot, t, pl.ds((2 * h + 1) * w_hd, w_hd), :],
-                                c.kv_dtype,
-                            )
-                            for t in range(cpt_g // LANE)
-                        ],
-                        axis=1,
-                    )
-                    for h in range(hkv)
-                ],
-                axis=0,
+            return kv_ring.load_heads(
+                kv_swa_u32, slot, 0, cpt_g, hkv, w_hd, c.kv_dtype, value=True
             )
 
     def wait_flat_slot(slot):
@@ -4870,7 +4720,7 @@ def _request_swa_quad_body(
 
     def wait_eh(e, half_off, slot):
         if use_kv_fp8:
-            r = kv_chunk_u32.at[e, pl.ds(half_off // LANE, cpt_g // LANE)]
+            r = kv_chunk_u32.at[e, pl.ds(half_off // ps, geo.cp)]
         else:
             r = kv_ring_swa.at[e, :, pl.ds(half_off, cpt_g)]
         pltpu.make_async_copy(r, r, S["kv_chunk_sems"].at[slot]).wait()
@@ -5313,15 +5163,11 @@ def _request_swa_pair_body(
         and KR_g == c.kv_ring * f_sub
     )
     if use_kv_fp8:
-        kv_chunk_u32 = (
-            S["kv_chunk"]
-            .bitcast(jnp.uint32)
-            .reshape(c.kv_ring, c.chunk_pages * ps // LANE, c.sal_words, LANE)
+        kv_chunk_u32 = kv_ring.page_words(
+            S["kv_chunk"], c.kv_ring, c.chunk_pages, c.sal_words, ps
         )
         kv_swa_u32 = (
-            S["kv_chunk"]
-            .bitcast(jnp.uint32)
-            .reshape(KR_g, cpt_g // LANE, c.sal_words, LANE)
+            kv_ring.page_words(S["kv_chunk"], KR_g, geo.cp, c.sal_words, ps)
             if flat_swa_ring
             else None
         )
@@ -5452,25 +5298,8 @@ def _request_swa_pair_body(
     def sal_k_e(e, l0, nl):
         with _scope("kv_unpack"):
             if use_kv_fp8:
-                lt0 = l0 // LANE
-                n_lt = nl // LANE
-                return jnp.concatenate(
-                    [
-                        jnp.concatenate(
-                            [
-                                pltpu.bitcast(
-                                    kv_chunk_u32[
-                                        e, lt0 + t, pl.ds(2 * h * w_hd, w_hd), :
-                                    ],
-                                    c.kv_dtype,
-                                )
-                                for t in range(n_lt)
-                            ],
-                            axis=1,
-                        )
-                        for h in range(hkv)
-                    ],
-                    axis=0,
+                return kv_ring.load_heads(
+                    kv_chunk_u32, e, l0, nl, hkv, w_hd, c.kv_dtype, value=False
                 )
             return jnp.concatenate(
                 [
@@ -5486,25 +5315,8 @@ def _request_swa_pair_body(
     def sal_v_e(e, l0, nl):
         with _scope("kv_unpack"):
             if use_kv_fp8:
-                lt0 = l0 // LANE
-                n_lt = nl // LANE
-                return jnp.concatenate(
-                    [
-                        jnp.concatenate(
-                            [
-                                pltpu.bitcast(
-                                    kv_chunk_u32[
-                                        e, lt0 + t, pl.ds((2 * h + 1) * w_hd, w_hd), :
-                                    ],
-                                    c.kv_dtype,
-                                )
-                                for t in range(n_lt)
-                            ],
-                            axis=1,
-                        )
-                        for h in range(hkv)
-                    ],
-                    axis=0,
+                return kv_ring.load_heads(
+                    kv_chunk_u32, e, l0, nl, hkv, w_hd, c.kv_dtype, value=True
                 )
             return jnp.concatenate(
                 [
@@ -5519,40 +5331,14 @@ def _request_swa_pair_body(
 
     def sal_k_slot(slot):
         with _scope("kv_unpack"):
-            return jnp.concatenate(
-                [
-                    jnp.concatenate(
-                        [
-                            pltpu.bitcast(
-                                kv_swa_u32[slot, t, pl.ds(2 * h * w_hd, w_hd), :],
-                                c.kv_dtype,
-                            )
-                            for t in range(cpt_g // LANE)
-                        ],
-                        axis=1,
-                    )
-                    for h in range(hkv)
-                ],
-                axis=0,
+            return kv_ring.load_heads(
+                kv_swa_u32, slot, 0, cpt_g, hkv, w_hd, c.kv_dtype, value=False
             )
 
     def sal_v_slot(slot):
         with _scope("kv_unpack"):
-            return jnp.concatenate(
-                [
-                    jnp.concatenate(
-                        [
-                            pltpu.bitcast(
-                                kv_swa_u32[slot, t, pl.ds((2 * h + 1) * w_hd, w_hd), :],
-                                c.kv_dtype,
-                            )
-                            for t in range(cpt_g // LANE)
-                        ],
-                        axis=1,
-                    )
-                    for h in range(hkv)
-                ],
-                axis=0,
+            return kv_ring.load_heads(
+                kv_swa_u32, slot, 0, cpt_g, hkv, w_hd, c.kv_dtype, value=True
             )
 
     def wait_flat_slot(slot):
@@ -5561,7 +5347,7 @@ def _request_swa_pair_body(
 
     def wait_eh(e, half_off, slot):
         if use_kv_fp8:
-            r = kv_chunk_u32.at[e, pl.ds(half_off // LANE, cpt_g // LANE)]
+            r = kv_chunk_u32.at[e, pl.ds(half_off // ps, geo.cp)]
         else:
             r = kv_ring_swa.at[e, :, pl.ds(half_off, cpt_g)]
         pltpu.make_async_copy(r, r, S["kv_chunk_sems"].at[slot]).wait()
@@ -6238,11 +6024,7 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
         single_kv_ref = k.KV_BUFS[gls_bufs[0]]
     else:
         single_kv_ref = None
-    kv_chunk_u32 = (
-        S["kv_chunk"]
-        .bitcast(jnp.uint32)
-        .reshape(c.kv_ring, cpt_g // LANE, c.sal_words, LANE)
-    )
+    kv_chunk_u32 = kv_ring.page_words(S["kv_chunk"], c.kv_ring, geo.cp, c.sal_words, ps)
 
     def _kv_slot(idx):
         return jnp.bitwise_and(slot_base + idx, d_mask)
@@ -6326,7 +6108,6 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
             v_nxt0_pg = jax.lax.shift_left(v_nxt0, cp_shift)
             ent0_pg = nxt_ent_base + v_nxt0_pg
             pg_ring_mask = D * geo.cp - 1  # 127 for D=32 chunks, cp=4 pages/chunk
-            n_lt_pg = ps // LANE  # 2 lane tiles per 256-token page
             flat_pg_dst = bool(
                 c.kv_ring_fp8
                 and D == c.kv_ring
@@ -6334,20 +6115,13 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
                 and ps % LANE == 0
             )
             kv_dst_pg = (
-                S["kv_chunk"].reshape(D * geo.cp, n_lt_pg, *c.sal_block[:3], LANE)
-                if flat_pg_dst
-                else None
+                S["kv_chunk"].reshape(D * geo.cp, *c.sal_block) if flat_pg_dst else None
             )
 
             def _emit_flat_or_start(ref, page, pg_slot, sl):
                 if flat_pg_dst:
                     sem = S["kv_chunk_sems"].at[sl]
-                    for t in range(n_lt_pg):
-                        pltpu.make_async_copy(
-                            ref.at[page, :, :, :, pl.ds(t * LANE, LANE)],
-                            kv_dst_pg.at[pg_slot, t],
-                            sem,
-                        ).start()
+                    kv_ring.start_kv_page(ref, page, kv_dst_pg.at[pg_slot], sem)
                 else:
                     pi = jnp.bitwise_and(pg_slot, geo.cp - 1)
                     start_page(ref, page, geo, sl, pi)
@@ -6550,42 +6324,14 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
     def pack_heads(x):
         return jnp.where(head0_mask, x[:qg], x[qg:])
 
-    def sal_k_head(slot, h, l0, nl):
-        lt0 = l0 // LANE
-        n_lt = nl // LANE
-        return jnp.concatenate(
-            [
-                pltpu.bitcast(
-                    kv_chunk_u32[slot, lt0 + t, pl.ds(2 * h * w_hd, w_hd), :],
-                    c.kv_dtype,
-                )
-                for t in range(n_lt)
-            ],
-            axis=1,
-        )
-
-    def sal_v_head(slot, h, l0, nl):
-        lt0 = l0 // LANE
-        n_lt = nl // LANE
-        return jnp.concatenate(
-            [
-                pltpu.bitcast(
-                    kv_chunk_u32[slot, lt0 + t, pl.ds((2 * h + 1) * w_hd, w_hd), :],
-                    c.kv_dtype,
-                )
-                for t in range(n_lt)
-            ],
-            axis=1,
-        )
-
     def sal_k_joint(slot, l0, nl):
-        return jnp.concatenate(
-            [sal_k_head(slot, 0, l0, nl), sal_k_head(slot, 1, l0, nl)], axis=0
+        return kv_ring.load_heads(
+            kv_chunk_u32, slot, l0, nl, hkv, w_hd, c.kv_dtype, value=False
         )
 
     def sal_v_joint(slot, l0, nl):
-        return jnp.concatenate(
-            [sal_v_head(slot, 0, l0, nl), sal_v_head(slot, 1, l0, nl)], axis=0
+        return kv_ring.load_heads(
+            kv_chunk_u32, slot, l0, nl, hkv, w_hd, c.kv_dtype, value=True
         )
 
     def _anchor_scale(m_col):
@@ -6774,7 +6520,7 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
         """Issue inline KV refills for one completed PV chunk offset ``t_i``.
 
         One-chunk-per-PV pacing keeps DMA issue evenly spread across the outer
-        loop (~8 DMAs every ~130 cycles) so HBM3e stays near saturation without
+        loop so HBM3e stays near saturation without
         burst-starvation gaps. Hoists all ``geo.cp`` SMEM page-table loads ahead
         of ``start_page`` so 6-cycle ``sld`` latency overlaps across pages.
         """
@@ -6872,7 +6618,7 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
             # reaches 97.3% dual-MXU SOL with 0 VRF spills on BF16 (and bounds
             # live score/exp VREGs on FP8 QK vs batching 6 consecutive QKs), while
             # issuing predicated refills after PV(5) avoids mid-step VMEM alias
-            # barriers on S["kv_chunk"] so Mosaic overlaps all 48 DMAs with the
+            # barriers on S["kv_chunk"] so Mosaic overlaps the page DMAs with the
             # final PV MXU drain.
             bmap6 = _GLOBAL_U6_BMAP6
             for t in range(4):

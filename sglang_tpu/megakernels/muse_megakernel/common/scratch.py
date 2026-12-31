@@ -829,12 +829,7 @@ def _scratch_plan_base(cfg: MKConfig):
             "kv_chunk",
             # SAL chunks live in the expert w13 slots (sal_kv_view)
             pltpu.VMEM(
-                (
-                    c.kv_ring,
-                    c.chunk_pages * c.page_size // LANE,
-                    *c.sal_block[:3],
-                    LANE,
-                ),
+                (c.kv_ring, c.chunk_pages, *c.sal_block),
                 c.kv_dtype,
             )
             if c.kv_ring_fp8
