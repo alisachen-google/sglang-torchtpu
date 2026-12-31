@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
@@ -14,6 +15,30 @@ def start_kv_page(pool, page, destination, sem):
     """Keep the pool's entire page layout, including the packed head axis."""
     assert pool.shape[1:] == destination.shape
     pltpu.make_async_copy(pool.at[page], destination, sem).start()
+
+
+def start_kv_chunk(pool, pages, ring, slot, sem):
+    """Copy a full ring slot, coalescing only consecutive physical pages.
+
+    A logical chunk may cross a prefix boundary or repeat a padding page.
+    Check every index before issuing a range DMA. Both arms signal the
+    same byte count to the existing per-slot wait.
+    """
+    count = len(pages)
+    assert count > 1 and ring.shape[1:] == (count, *pool.shape[1:])
+    first = pages[0]
+    consecutive = pages[1] == first + 1
+    for i in range(2, count):
+        consecutive &= pages[i] == first + i
+
+    def together():
+        pltpu.make_async_copy(pool.at[pl.ds(first, count)], ring.at[slot], sem).start()
+
+    def separate():
+        for i, page in enumerate(pages):
+            start_kv_page(pool, page, ring.at[slot, i], sem)
+
+    jax.lax.cond(consecutive, together, separate)
 
 
 def page_words(ring, slots, pages, words, page_size):

@@ -82,3 +82,50 @@ def test_page_order_and_head_bits(ps, dtype, mode):
     np.testing.assert_array_equal(
         got[2, :dim].view(np.uint32), expected[0, :dim].view(np.uint32)
     )
+
+
+@pytest.mark.parametrize(
+    "order",
+    [
+        (0, 1, 2, 3),
+        (5, 6, 7, 8),
+        (2, 1, 4, 5),
+        (2, 3, 3, 5),
+        (2, 3, 4, 0),
+        (8, 0, 1, 2),
+        (0, 0, 0, 0),
+        (3, 4),
+        (8, 3),
+    ],
+)
+def test_chunk_dma_order(order):
+    """The same wait covers a physical run or a gather, including padding."""
+    page = (4, 16, 4, 256)
+    count = len(order)
+    dtype = jnp.float8_e4m3fn
+    pool = jnp.asarray(
+        np.random.default_rng(77).uniform(-8, 8, size=(9, *page)), dtype=dtype
+    )
+
+    def kernel(src, ids, out, ring, sems):
+        pages = [ids[i] for i in range(count)]
+        slot = jnp.int32(1)
+        sem = sems.at[slot]
+        kv_ring.start_kv_chunk(src, pages, ring, slot, sem)
+        block = ring.at[slot]
+        pltpu.make_async_copy(block, block, sem).wait()
+        out[...] = ring[slot]
+
+    call = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((count, *page), dtype),
+        in_specs=[pl.BlockSpec(memory_space=pltpu.HBM), pl.BlockSpec()],
+        scratch_shapes=(
+            pltpu.VMEM((2, count, *page), dtype),
+            pltpu.SemaphoreType.DMA((2,)),
+        ),
+        interpret=True,
+    )
+    got = np.asarray(call(pool, jnp.array(order, dtype=jnp.int32)))
+    expected = np.asarray(pool)[list(order)]
+    np.testing.assert_array_equal(got.view(np.uint8), expected.view(np.uint8))
