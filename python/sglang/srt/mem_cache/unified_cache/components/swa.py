@@ -781,7 +781,7 @@ class SWAComponent(TreeComponent):
             frame = frame.f_back
         logger.info(
             "SWA drop diag: node=%d key_len=%d children=%d full=%s%s freed_dev=%d "
-            "freed_host=%d backuped=%d lock=%d pass_gt_end=%d via=%s",
+            "freed_host=%d backuped=%d lock=%d via=%s",
             node.id,
             len(node.key),
             len(node.children),
@@ -791,7 +791,6 @@ class SWAComponent(TreeComponent):
             host_freed,
             int(node.backuped),
             full.lock_ref,
-            int(node.match_pass_time > node.match_end_time),
             "<".join(callers),
         )
 
