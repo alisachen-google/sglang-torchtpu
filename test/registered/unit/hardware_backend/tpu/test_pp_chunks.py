@@ -404,6 +404,70 @@ def test_dynamic_chunks_use_resolved_defaults_and_exclude_decode(monkeypatch):
         assert not uses_dynamic_chunks()
 
 
+def test_balanced_pair_preserves_pages_tiles_and_timed_shape():
+    model = StepCostModel(
+        [1024, 2048],
+        {1024: 29.0, 2048: 38.0},
+        1.7e-7,
+        300.0,
+        1024,
+        (327932, 64, 512),
+        True,
+    )
+    for prefix in (0, 256, 131072, 925696):
+        moved = 0
+        for remaining in range(1025, 2049):
+            size = model.balance_tail(prefix, remaining, 256)
+            assert 0 < size <= 1024 and size % 256 == 0
+            assert 0 < remaining - size <= 1024
+
+            def work(split):
+                tail = remaining - split
+                return (model.pairs(split, prefix), model.pairs(tail, prefix + split))
+
+            before, after = work(1024), work(size)
+            assert sum(before) == sum(after)
+            if size < 1024:
+                moved += 1
+                assert max(after) < max(before)
+                before_peak = max(
+                    1024 * (2 * prefix + 1024),
+                    (remaining - 1024) * (2 * prefix + 1024 + remaining),
+                )
+                assert (
+                    max(
+                        size * (2 * prefix + size),
+                        (remaining - size) * (2 * prefix + size + remaining),
+                    )
+                    < before_peak
+                )
+        assert moved > 0
+
+
+def test_balanced_pair_keeps_an_incompatible_or_full_cut():
+    model = StepCostModel(
+        [1024],
+        {1024: 29.0},
+        1.7e-7,
+        300.0,
+        1024,
+        (327932, 64, 512),
+        True,
+    )
+    assert model.balance_tail(16384, 1160, 256) == 512
+    for n in (255, 1024, 1793, 2048, 3072):
+        assert model.balance_tail(16384, n, 256) == 1024
+    assert model.balance_tail(123, 1160, 256) == 1024
+    assert model.balance_tail(16384, 1160, 1024) == 1024
+    for m in (
+        replace(model, schedule=None),
+        replace(model, schedule=(1, 64, 512)),
+        replace(model, schedule=(327932, 192, 512)),
+        replace(model, attn_ms_per_token_pair=0.0),
+    ):
+        assert m.balance_tail(16384, 1160, 256) == 1024
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
 

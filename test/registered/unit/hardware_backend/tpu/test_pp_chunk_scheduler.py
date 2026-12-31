@@ -93,6 +93,9 @@ class Cache:
 
 def adder(model=None):
     obj = TpuPipelinePrefillAdder.__new__(TpuPipelinePrefillAdder)
+    obj.mamba_chunk_grid = 1
+    obj.strict_chunk_grid = False
+    obj.kv_shard_granule = obj.dllm_config = obj.chunked_req_limit = None
     obj.cost = model or cost()
     obj.step_limit = 16384
     obj.step_tokens = obj.step_pairs = obj.step_squares = obj.step_schedule = 0
@@ -403,9 +406,7 @@ def test_existing_partial_request_cannot_be_replaced(monkeypatch):
     assert obj.step_tokens == 0
 
 
-@pytest.mark.parametrize("tokens", [5, 129, 4095])
-@pytest.mark.parametrize("has_chunked_req", [False, True])
-def test_real_admission_finishes_unaligned_prompt(tokens, has_chunked_req):
+def _admission_case(tokens, model=None, limit=16384):
     cache = MagicMock()
     cache.disable = False
     cache.supports_mamba.return_value = False
@@ -436,8 +437,8 @@ def test_real_admission_finishes_unaligned_prompt(tokens, has_chunked_req):
         new_token_ratio=1.0,
         rem_input_tokens=16384,
         rem_chunk_tokens=16384,
-        cost=cost(),
-        step_limit=16384,
+        cost=model or cost(),
+        step_limit=limit,
     )
     request = MagicMock(spec=Req)
     request.kv = ReqKvInfo()
@@ -458,6 +459,13 @@ def test_real_admission_finishes_unaligned_prompt(tokens, has_chunked_req):
     request.fulfilled_storage_hit_len.return_value = 0
     request.needs_host_load_back.return_value = False
     request.last_node = None
+    return obj, request
+
+
+@pytest.mark.parametrize("tokens", [5, 129, 4095])
+@pytest.mark.parametrize("has_chunked_req", [False, True])
+def test_real_admission_finishes_unaligned_prompt(tokens, has_chunked_req):
+    obj, request = _admission_case(tokens)
     # Called the way the scheduler calls every prefill adder.
     assert (
         obj.add_one_req(
@@ -1255,6 +1263,73 @@ def test_the_schedule_policy_shares_through_the_pipeline_sharer(monkeypatch):
         assert not policy.fits_shared_chunk(far, 7168)
     finally:
         reset_context()
+
+
+def test_minimum_step_redistributes_work_without_raising_the_pass_budget(monkeypatch):
+    def admit(self, *, req, **kwargs):
+        req.extend_len = self.rem_chunk_tokens
+        self.rem_chunk_tokens = 0
+        self.can_run_list.append(req)
+        self.new_chunked_req = req
+        return AddReqResult.OTHER
+
+    monkeypatch.setattr(PrefillAdder, "add_one_req", admit)
+    model = StepCostModel(
+        [1024, 2048],
+        {1024: 29.0, 2048: 38.0},
+        1.7e-7,
+        300.0,
+        1024,
+        (327932, 64, 512),
+        True,
+    )
+    for option, expected in [
+        ({}, 512),
+        ({"strict_chunk_grid": True}, 1024),
+        ({"mamba_chunk_grid": 1024}, 1024),
+        ({"chunked_req_limit": 512}, 1024),
+        ({"kv_shard_granule": 512}, 1024),
+        ({"dllm_config": object()}, 1024),
+        ({"truncation_align_size": 1024}, 1024),
+        ({"chunk_tokens_cap": 1024}, 1024),
+    ]:
+        obj = adder(model)
+        obj.page_size = 256
+        obj.step_limit = 1024
+        align = option.pop("truncation_align_size", None)
+        limit = option.pop("chunk_tokens_cap", None)
+        obj.__dict__.update(option)
+        request = req(16384 + 1160, prefix=16384)
+        assert obj.add_one_req(request, False, align, limit) == AddReqResult.OTHER
+        assert obj.step_tokens == expected
+        assert obj.rem_chunk_tokens == 16384 - expected
+        assert obj.step_schedule == model.pairs(expected, 16384)
+
+
+def test_real_admission_balances_a_partial_chunk_and_finishes_the_tail():
+    model = StepCostModel(
+        [1024, 2048],
+        {1024: 29.0, 2048: 38.0},
+        1.7e-7,
+        300.0,
+        1024,
+        (327932, 64, 512),
+        True,
+    )
+    tokens = 1160
+    start, request = _admission_case(tokens, model, 1024)
+    start.add_one_req(request, False, None)
+    assert start.new_chunked_req is request
+    first = request.extend_len
+    assert 0 < first < 1024 and first % start.page_size == 0
+    assert start.rem_chunk_tokens == 16384 - first
+    finish, _ = _admission_case(tokens, model, 1024)
+    request.prefix_len = first
+    request.extend_end = tokens
+    assert finish.add_chunked_req(request) is None
+    assert finish.can_run_list == [request]
+    assert request.extend_len == tokens - first == finish.step_tokens
+    assert start.step_schedule + finish.step_schedule == model.pairs(tokens, 0)
 
 
 if __name__ == "__main__":
