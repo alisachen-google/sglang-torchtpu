@@ -578,6 +578,8 @@ class RaidenPoolTransfer:
     pool's sliding-window layers, gets a second engine (pool_side_engine), and
     a decode's raw ring a third (pool_ring_engine)."""
 
+    _staging_trace: landing_log.StagingTrace | None = None
+
     # The second engine's link, when a pool family has an engine of its own.
     side: pool_side_engine.SideLink | None = None
     # The ring engine's link, on a decode that keeps raw rows in a ring.
@@ -697,10 +699,19 @@ class RaidenPoolTransfer:
             # unit on the full-attention store; the stages with full-attention
             # layers cover dense transfer_rank 0..full_workers-1 instead.
             staging = StagingPlan(slots=max(1, side_slots), mode="none")
+        if (
+            not self.producer
+            and manager.attn_tp_rank == 0
+            and envs.SGLANG_PD_OFFLOAD_TRACE.get()
+        ):
+            self._staging_trace = landing_log.StagingTrace(staging.slots)
         # A twin's blocks are admitted with its full-attention transfer.
         self.admission = StagingAdmission(
             staging.slots * self.max_blocks,
             side_slots * side_blocks if family is not None else None,
+            on_change=self._staging_trace.record
+            if self._staging_trace is not None
+            else None,
         )
         if self.pools:
             self.engine = self._start_engine(
@@ -2935,6 +2946,10 @@ class RaidenPoolTransfer:
             for room in list(self.cleared):
                 if not self.active(room):
                     self._forget(room)
+            trace = self._staging_trace
+            batch = trace.take() if trace is not None else None
+        if trace is not None and batch is not None:
+            trace.log(*batch)
         if self._counts_landings():
             landing_log.COUNTERS.log(producer=self.producer)
         return sent_rooms, received_rooms, failed_rooms
