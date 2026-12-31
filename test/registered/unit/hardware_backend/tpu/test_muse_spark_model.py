@@ -439,6 +439,7 @@ class TestMuseSparkPipelineParallel(CustomTestCase):
                         ref_norm=pp1.norm,
                     )
                     with tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True):
+                        stage.pp_merged_stream = True
                         stage._set_layers_to_capture(layers)
                         result = stage(ids, positions, None, pp_proxy_tensors=proxy)
                     if rank == 7:
@@ -447,6 +448,10 @@ class TestMuseSparkPipelineParallel(CustomTestCase):
                         self.assertTrue(torch.equal(captures, relayed))
                         continue
                     proxy = result
+                    self.assertNotIn("residual", proxy.tensors)
+                    self.assertEqual(
+                        proxy.tensors["hidden_states"].dtype, torch.float32
+                    )
                     slots = [i for i, layer in enumerate(layers) if layer <= rank]
                     if not slots:
                         self.assertNotIn("aux_hidden_states", proxy.tensors)
@@ -455,6 +460,21 @@ class TestMuseSparkPipelineParallel(CustomTestCase):
                     self.assertTrue(
                         torch.equal(want, proxy.tensors["aux_hidden_states"])
                     )
+
+    def test_only_explicitly_merged_inputs_can_omit_the_residual(self):
+        from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+        from sglang_tpu.models.muse_spark import _read_pp_stream, _write_pp_stream
+
+        hidden = torch.tensor([[0.25, 1.5]], dtype=torch.float32)
+        proxy = PPProxyTensors(_write_pp_stream(hidden, True))
+        self.assertIs(_read_pp_stream(proxy, True), hidden)
+        with self.assertRaises(KeyError):
+            _read_pp_stream(proxy, False)
+        proxy.tensors["residual"] = torch.tensor([[1.25, -2.0]], dtype=torch.bfloat16)
+        for merged in (True, False):
+            self.assertTrue(
+                torch.equal(_read_pp_stream(proxy, merged), torch.tensor([[1.5, -0.5]]))
+            )
 
     def test_dflash_marks_every_stage_and_unpacks_on_last_stage_only(self):
         from types import SimpleNamespace

@@ -149,6 +149,7 @@ def make_handoff(
     *,
     num_aux=0,
     recv_aux=None,
+    merged_stream=False,
     depth=2,
     max_rows=64,
     aux_dtype=None,
@@ -160,6 +161,7 @@ def make_handoff(
         pp_ranks=tuple(range(10, 10 + size)),
         hidden=HIDDEN,
         recv_aux=recv_aux,
+        merged_stream=merged_stream,
         num_aux=num_aux,
         dtype=torch.float32,
         aux_dtype=aux_dtype,
@@ -206,11 +208,19 @@ def run_stage(handoff, schedule, num_aux, received, errors):
 
 
 class TestPPBufferedHandoffPipeline(unittest.TestCase):
-    def _run(self, size, schedule, num_aux=0, depth=2, aux_dtype=None):
+    def _run(
+        self, size, schedule, num_aux=0, depth=2, aux_dtype=None, merged_stream=False
+    ):
         net = FakeNet()
         handoffs = [
             make_handoff(
-                r, size, net, num_aux=num_aux, depth=depth, aux_dtype=aux_dtype
+                r,
+                size,
+                net,
+                num_aux=num_aux,
+                depth=depth,
+                aux_dtype=aux_dtype,
+                merged_stream=merged_stream,
             )
             for r in range(size)
         ]
@@ -279,6 +289,37 @@ class TestPPBufferedHandoffPipeline(unittest.TestCase):
                 aux = payload[AUX_HIDDEN_STATES_PROXY_KEY]
                 self.assertEqual(aux.shape, (schedule[step], HIDDEN * live[i - 1]))
                 self.assertTrue(torch.all(aux == -(100 * (i - 1) + step)))
+
+    def test_merged_stream_receivers_keep_aux_and_real_sender_residuals(self):
+        schedule = [16, None, 8, 64, 16]
+        handoffs, received, _ = self._run(
+            8, schedule, num_aux=2, aux_dtype=torch.bfloat16, merged_stream=True
+        )
+        for rank in range(1, 8):
+            self.assertEqual(len(received[rank]), 4)
+            for step, got in received[rank]:
+                value = 100 * (rank - 1) + step
+                self.assertNotIn("residual", got)
+                self.assertTrue(torch.all(got["hidden_states"] == value + 1))
+                aux = got[AUX_HIDDEN_STATES_PROXY_KEY]
+                self.assertEqual(aux.dtype, torch.bfloat16)
+                self.assertTrue(torch.all(aux == -value))
+            self.assertFalse(handoffs[rank]._zero_residuals)
+            self.assertEqual(
+                handoffs[rank].reserve_bytes(88), handoffs[rank].reserve_bytes(0)
+            )
+
+    def test_merged_stream_hbm_deducts_only_the_receiver_zero_cache(self):
+        for rank in range(3):
+            legacy = make_handoff(rank, 3, FakeNet(), num_aux=2, recv_aux=1)
+            merged = make_handoff(
+                rank, 3, FakeNet(), num_aux=2, recv_aux=1, merged_stream=True
+            )
+            self.assertEqual(legacy.reserve_bytes(0), merged.reserve_bytes(0))
+            self.assertEqual(
+                legacy.reserve_bytes(120) - merged.reserve_bytes(120),
+                120 * HIDDEN * 4 if rank else 0,
+            )
 
     def test_each_stage_gets_the_previous_stage_output(self):
         schedule = [16, None, 64, 8, None, None, 32, 16, 16, 64, 8]
@@ -850,6 +891,30 @@ class TestKvBudgetReserve(unittest.TestCase):
         # 256 rows of 16 fp32 columns, 7 receives + 3 sends; zeros for 64+256+1+32 rows.
         self.assertEqual(got, 10 * 256 * 16 * 4 + (64 + 256 + 1 + 32) * 16 * 4)
 
+    def test_merged_model_kv_budget_matches_handoff_at_startup(self):
+        kvc = self._kvc()
+        kvc.model = SimpleNamespace(
+            pp_transfer_dtype=torch.float32, pp_merged_stream=True
+        )
+        buckets = (
+            Bucketer(name="Token", buckets=[64, 256]),
+            Bucketer(name="Bs", buckets=[1, 32]),
+        )
+        with patch(
+            "sglang_tpu.compilation.decoder_compile_policy.forward_bucketers",
+            return_value=buckets,
+        ):
+            got = pp_scheduler.buffered_handoff_reserve_bytes(
+                pp_rank=kvc.pp_group.rank_in_group,
+                pp_size=kvc.pp_size,
+                model=kvc.model,
+                model_config=kvc.model_config,
+                model_dtype=kvc.model_dtype,
+                server_args=kvc.server_args,
+                spec_aux_config=kvc.spec_aux_config,
+            )
+        self.assertEqual(got, 10 * 256 * 16 * 4)
+
     def test_reserve_of_an_mhc_model_sizes_the_aux_slots_at_the_hidden_size(self):
         """The activations are every mHC stream wide; each relayed Eagle3 slot
         is one hidden state."""
@@ -1164,10 +1229,26 @@ class TestBufferedHandoffWiring(unittest.TestCase):
         self.assertEqual(kwargs["max_rows"], 256)
         self.assertEqual(kwargs["dtype"], torch.float32)
         self.assertEqual(kwargs["aux_dtype"], torch.bfloat16)
+        self.assertFalse(kwargs["merged_stream"])
         self.assertEqual(kwargs["depth"], 2)
         self.assertTrue(callable(kwargs["rows_of"]))
         # The start-up memory check covers one zero residual per bucket.
         handoff.return_value.check_hbm.assert_called_once_with(64 + 256 + 1 + 32)
+
+    def test_model_selects_merged_stream_when_wiring_the_buffered_handoff(self):
+        scheduler, policy = self._scheduler()
+        policy.model_runner.model = SimpleNamespace(
+            pp_transfer_dtype=torch.float32, pp_merged_stream=True
+        )
+        dp, cp = self._no_cross_rank_padding()
+        with (
+            tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True),
+            dp,
+            cp,
+            patch.object(pp_scheduler, "build_pp_buffered_handoff") as handoff,
+        ):
+            scheduler._pp_init_wave()
+        self.assertTrue(handoff.call_args.kwargs["merged_stream"])
 
     def test_wave_stays_the_default(self):
         scheduler, _ = self._scheduler()
@@ -1235,6 +1316,17 @@ class TestBufferedHandoffWiring(unittest.TestCase):
         with tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(False):
             proxy = policy._pp_warmup_kwargs(64)["pp_proxy_tensors"]
             self.assertEqual(proxy[AUX_HIDDEN_STATES_PROXY_KEY].shape, (64, 5 * 16))
+
+    def test_merged_warmup_omits_only_the_buffered_residual(self):
+        _, policy = self._scheduler()
+        policy.model_runner.model = SimpleNamespace(
+            pp_merged_stream=True, pp_transfer_dtype=torch.float32
+        )
+        for buffered in (False, True):
+            with tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(buffered):
+                proxy = policy._pp_warmup_kwargs(64)["pp_proxy_tensors"]
+                self.assertEqual("residual" in proxy.tensors, not buffered)
+                self.assertEqual(proxy["hidden_states"].dtype, torch.float32)
 
     def test_warmup_proxies_are_whole_tensors_under_the_buffered_handoff(self):
         _, policy = self._scheduler()

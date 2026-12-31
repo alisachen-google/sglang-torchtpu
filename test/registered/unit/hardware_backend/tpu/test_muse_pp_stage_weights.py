@@ -213,6 +213,8 @@ class TestMusePPStageWeights(CustomTestCase):
         with tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True):
             text._set_layers_to_capture([3, 9, 13, 30])
             proxy.tensors[AUX_HIDDEN_STATES_PROXY_KEY] = incoming_aux[:, :H]
+            model.pp_merged_stream = True
+            del proxy.tensors["residual"]
             compact = model._forward_pp_stage(
                 input_ids=torch.zeros((T,), dtype=torch.int64),
                 positions=torch.arange(T, dtype=torch.int64),
@@ -220,6 +222,11 @@ class TestMusePPStageWeights(CustomTestCase):
                 input_embeds=None,
                 pp_proxy_tensors=proxy,
             )
+        self.assertNotIn("residual", compact.tensors)
+        self.assertIs(compact.tensors["hidden_states"], stage_out)
+        self.assertIs(
+            stage.forward.call_args.kwargs["stream"], proxy.tensors["hidden_states"]
+        )
         self.assertTrue(
             torch.equal(
                 compact.tensors[AUX_HIDDEN_STATES_PROXY_KEY], relayed[:, : 3 * H]

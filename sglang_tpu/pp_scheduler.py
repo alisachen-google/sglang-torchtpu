@@ -25,6 +25,7 @@ from sglang_tpu.pp_wave import (
     build_pp_wave,
     pp_aux_counts,
     pp_transfer_hidden_size,
+    uses_merged_pp_stream,
 )
 
 if TYPE_CHECKING:
@@ -106,6 +107,7 @@ def build_scheduler_pp_wave(
             world_group=world_group,
             max_rows=policy.max_padded_tokens(),
             recv_aux=recv_aux,
+            merged_stream=uses_merged_pp_stream(model_runner.model),
             hidden=hidden,
             num_aux=num_aux,
             dtype=dtype,
@@ -181,6 +183,7 @@ def buffered_handoff_reserve_bytes(
         hidden=pp_transfer_hidden_size(model_config),
         num_aux=num_aux,
         recv_aux=recv_aux,
+        merged_stream=uses_merged_pp_stream(model),
         dtype=getattr(model, "pp_transfer_dtype", model_dtype),
         aux_dtype=model_dtype,
         depth=tpu_envs.SGLANG_TPU_PP_BUFFERED_SEND_DEPTH.get(),

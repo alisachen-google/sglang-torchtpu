@@ -762,11 +762,26 @@ class MuseSparkDecoderLayer(nn.Module):
         )
 
 
+def _read_pp_stream(proxy: PPProxyTensors, merged: bool) -> torch.Tensor:
+    stream = proxy.tensors["hidden_states"].float()
+    if merged and "residual" not in proxy.tensors:
+        return stream
+    return stream + proxy.tensors["residual"].float()
+
+
+def _write_pp_stream(stream: torch.Tensor, merged: bool) -> dict[str, torch.Tensor]:
+    tensors = {"hidden_states": stream}
+    if not merged:
+        tensors["residual"] = torch.zeros_like(stream)
+    return tensors
+
+
 class MuseSparkTextModel(nn.Module):
     # Set once an EP megakernel has taken over the dense weights (see
     # free_native_weights_replaced_by_ep_megakernel): this decoder cannot run then.
     native_weights_freed = False
     _buffered_relay: AuxRelay | None = None
+    pp_merged_stream = False
 
     def __init__(
         self,
@@ -778,6 +793,9 @@ class MuseSparkTextModel(nn.Module):
         super().__init__()
         self.config = config
         self.pp_group = get_parallel().pp_group
+        # Both native and fused layers maintain a single FP32 stream. The
+        # buffered sender already transfers that stream, without a residual.
+        self.pp_merged_stream = tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get()
         # Layers whose output stream feeds a DFlash draft.
         self.layers_to_capture: List[int] = []
         self._capture_slots_by_layer: dict[int, List[int]] = {}
@@ -874,10 +892,7 @@ class MuseSparkTextModel(nn.Module):
             aux_buffer = None
         else:
             assert pp_proxy_tensors is not None
-            stream = (
-                pp_proxy_tensors.tensors["hidden_states"].float()
-                + pp_proxy_tensors.tensors["residual"].float()
-            )
+            stream = _read_pp_stream(pp_proxy_tensors, self.pp_merged_stream)
             aux_buffer = pp_proxy_tensors.tensors.get(AUX_HIDDEN_STATES_PROXY_KEY)
 
         captured_by_slot: dict[int, torch.Tensor] = {}
@@ -891,10 +906,7 @@ class MuseSparkTextModel(nn.Module):
                     captured_by_slot[slot] = snap
 
         if not self.pp_group.is_last_rank:
-            proxy = {
-                "hidden_states": stream,
-                "residual": torch.zeros_like(stream),
-            }
+            proxy = _write_pp_stream(stream, self.pp_merged_stream)
             if self.layers_to_capture:
                 aux = self._relay_aux_hidden_states(
                     aux_buffer, captured_by_slot, stream.shape[0], stream.device
@@ -972,6 +984,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
     tower_param_prefixes: Tuple[str, ...] = ()
     # Norm-preserving gated residuals accumulate in fp32 across stage boundaries.
     pp_transfer_dtype = torch.float32
+    pp_merged_stream = False
     relays_pp_aux_hidden_states = True
     compact_buffered_dflash_relay = True
 
@@ -998,6 +1011,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
         self.model = MuseSparkTextModel(
             text_config, max_position, quant_config, add_prefix("model", prefix)
         )
+        self.pp_merged_stream = self.model.pp_merged_stream
         if text_config.tie_word_embeddings and self.pp_group.world_size > 1:
             raise NotImplementedError(
                 "Muse Spark pipeline parallelism does not support tied word embeddings"
@@ -1152,10 +1166,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
             aux_buffer = None
         else:
             assert pp_proxy_tensors is not None
-            stream = (
-                pp_proxy_tensors.tensors["hidden_states"].float()
-                + pp_proxy_tensors.tensors["residual"].float()
-            )
+            stream = _read_pp_stream(pp_proxy_tensors, self.pp_merged_stream)
             aux_buffer = pp_proxy_tensors.tensors.get(AUX_HIDDEN_STATES_PROXY_KEY)
 
         local_capture = tuple(sorted(self.model._capture_slots_by_layer))
@@ -1172,7 +1183,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
             stream = stage.forward(stream=stream, positions=positions)
 
         if not self.pp_group.is_last_rank:
-            proxy = {"hidden_states": stream, "residual": torch.zeros_like(stream)}
+            proxy = _write_pp_stream(stream, self.pp_merged_stream)
             if self.model.layers_to_capture:
                 aux = self.model._relay_aux_hidden_states(
                     aux_buffer, captured_by_slot, stream.shape[0], stream.device
