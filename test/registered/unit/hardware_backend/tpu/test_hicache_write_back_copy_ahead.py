@@ -555,6 +555,43 @@ class TestWriteBackCopyAhead(CustomTestCase):
         for node_id, horizon in horizons.items():
             self.assertEqual(_node(cache, node_id).write_horizon, horizon)
 
+    def test_duplicate_rewrite_counts_actual_host_pressure(self):
+        from sglang_tpu import cache_wait_diag as diag
+
+        cache, allocator = _build_cache()
+        controller = _attach_write_back(cache, host_capacity=8, copy_ahead_tokens=8)
+        core = type(cache.tree_core)
+        stats = diag._Stats()
+        with (
+            patch.object(diag, "_STATS", stats),
+            patch.object(diag, "_ENABLED", True),
+            patch.object(
+                core,
+                "_tpu_reclaim_diag",
+                getattr(core, "_tpu_reclaim_diag", False),
+                create=True,
+            ),
+            patch.object(
+                core, "_release_full_host_duplicate", core._release_full_host_duplicate
+            ),
+            patch.object(core, "commit_backup", core.commit_backup),
+        ):
+            diag._install_reclaim_diag(core)
+            a = _insert(cache, allocator, [1] * 8)
+            b = _insert(cache, allocator, [2] * 8)
+            for i in (1, 2, 1):
+                # The oldest device leaf owns the sole host slot. Reusing it
+                # moves it behind the other leaf, releasing its window pin.
+                _insert(cache, allocator, [3 - i] * 8)
+                cache.check_hicache_events()
+                cache.check_hicache_events()
+                controller.land_all()
+                cache.check_hicache_events()
+                self.assertTrue(cache.tree_core.is_backuped(a if i == 1 else b))
+                self.assertEqual(controller.host.used, 8)
+        self.assertEqual(stats.tokens["reclaim_leaf"], 16)
+        self.assertEqual(stats.tokens["rewrite_leaf"], 8)
+
     def test_host_pressure_does_not_reclaim_the_window_copies(self):
         """With the host full, a new window copy must not make room by reclaiming
         an earlier window copy; otherwise the two victims trade places every step

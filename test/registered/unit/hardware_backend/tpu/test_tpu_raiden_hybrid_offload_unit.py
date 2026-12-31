@@ -197,6 +197,88 @@ class TestPlainKvController(CustomTestCase):
         device_pool.register_layer_transfer_counter.assert_called_once_with(counter)
 
 
+class TestFullReclaimVolume(CustomTestCase):
+    def setUp(self):
+        from sglang.srt.mem_cache.unified_cache.components import BASE_COMPONENT_TYPE
+
+        class Node:
+            pass
+
+        class Core:
+            def __init__(self):
+                self.data = SimpleNamespace(value=torch.arange(5), host_value=object())
+                self.node = Node()
+                self.node.component_data = {BASE_COMPONENT_TYPE: self.data}
+                self.evictable_device_leaves = {self.node}
+
+            def node_by_id(self, key):
+                return self.node
+
+            def _release_full_host_duplicate(self, node):
+                self.data.host_value = None
+                return "released"
+
+            def commit_backup(self, node_id, host_indices, fail=False):
+                if fail:
+                    raise ValueError("backup")
+                if len(host_indices):
+                    self.data.host_value = host_indices
+                return "committed"
+
+        diag._install_reclaim_diag(Core)
+        diag._install_reclaim_diag(Core)
+        self.core = Core()
+        self.stats = diag._Stats()
+        for key, value in (("_STATS", self.stats), ("_ENABLED", True)):
+            mock = patch.object(diag, key, value)
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def test_charge_only_the_first_successful_full_commit(self):
+        core = self.core
+        self.assertEqual(core._release_full_host_duplicate(core.node), "released")
+        with self.assertRaisesRegex(ValueError, "backup"):
+            core.commit_backup(1, torch.arange(5), fail=True)
+        self.assertEqual(core.commit_backup(1, torch.arange(0)), "committed")
+        self.assertEqual(self.stats.tokens, {"reclaim_leaf": 5})
+        self.stats.reset()  # cross a logging interval
+        self.assertEqual(core.commit_backup(1, torch.arange(5)), "committed")
+        core.commit_backup(1, torch.arange(5))
+        self.assertEqual(self.stats.tokens["rewrite_leaf"], 5)
+        self.assertEqual(sum(self.stats.tokens.values()), 10)
+
+    def test_splits_and_replacements_are_ambiguous(self):
+        core = self.core
+        core.evictable_device_leaves.clear()
+        for size in (2, 5):
+            core._release_full_host_duplicate(core.node)
+            if size == 5:
+                core.data.value = core.data.value.clone()
+            core.commit_backup(1, torch.arange(size))
+        self.assertEqual(self.stats.tokens, {"reclaim_other": 10})
+
+    def test_no_reference_keeps_device_indices_or_node_alive(self):
+        core = self.core
+        ref = weakref.ref(core.data.value)
+        node = weakref.ref(core.node)
+        core._release_full_host_duplicate(core.node)
+        core.evictable_device_leaves.clear()
+        core.data.value = core.node = None
+        gc.collect()
+        self.assertIsNone(node())
+        self.assertIsNone(ref())
+
+    def test_disabled_and_broken_instrumentation_leave_calls_alone(self):
+        core = self.core
+        with patch.object(diag, "_ENABLED", False):
+            self.assertEqual(core._release_full_host_duplicate(core.node), "released")
+        self.assertEqual(core.commit_backup(1, torch.arange(5)), "committed")
+        del core.evictable_device_leaves
+        self.assertEqual(core._release_full_host_duplicate(core.node), "released")
+        self.assertEqual(core.commit_backup(1, torch.arange(5)), "committed")
+        self.assertFalse(self.stats.tokens)
+
+
 class TestCacheVolume(CustomTestCase):
     def test_committed_count_and_legacy_indices(self):
         # Exercise the timer itself: exceptions in its diagnostic callback
