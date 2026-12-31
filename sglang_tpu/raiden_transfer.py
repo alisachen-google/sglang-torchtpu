@@ -399,38 +399,60 @@ class RaidenKVTransfer:
         )
         self._host_transfers.setdefault(req_id, None)
 
+    # A pass token is a fresh object owned by the caller of drain_host_reads.
+    # Keep its identity until the next successful poll, never the reads.
+    _last_host_pass: object | None = None
+    _host_poll_reuse_logged = False
+
     def poll_transfer(self, req_id: str) -> HostTransferStatus | None:
+        return self.poll_transfer_in_pass(req_id, None)
+
+    def poll_transfer_in_pass(
+        self, req_id: str, token: object | None
+    ) -> HostTransferStatus | None:
         """One owner drains native reports and retains every request's result.
 
         Native terminal reports arrive only after session work has drained.
         A caller's own deadline never authorizes releasing its source pin or
         destination allocation while this method still returns None.
         """
-        if self._host_transfers[req_id] is None:
-            reports = self._mgr.poll_stats_with_details()
-            statuses: tuple[HostTransferStatus, ...] = ("sent", "received", "failed")
-            for status, transfers in zip(
-                statuses, (reports.sent, reports.received, reports.failed)
-            ):
-                for transfer in transfers:
-                    if transfer.req_id in self._withdrawn:
-                        self._withdrawn.discard(transfer.req_id)
-                        if status != "failed":
-                            logger.warning(
-                                "Raiden host transfer %s was read by the peer "
-                                "after it was withdrawn",
-                                transfer.req_id,
-                            )
-                        continue
-                    self._host_transfers[transfer.req_id] = status
-                    if status == "failed":
+        status = self._host_transfers[req_id]
+        if status is not None:
+            return status
+        if token is not None and token is self._last_host_pass:
+            if not self._host_poll_reuse_logged:
+                self._host_poll_reuse_logged = True
+                logger.info("Raiden host reads shared a native poll in one drain")
+            return None
+        reports = self._mgr.poll_stats_with_details()
+        sent, received, failed = reports.sent, reports.received, reports.failed
+        if not (sent or received or failed):
+            self._last_host_pass = token
+            return None
+        statuses: tuple[HostTransferStatus, ...] = ("sent", "received", "failed")
+        for status, transfers in zip(statuses, (sent, received, failed)):
+            for transfer in transfers:
+                if transfer.req_id in self._withdrawn:
+                    self._withdrawn.discard(transfer.req_id)
+                    if status != "failed":
                         logger.warning(
-                            "Raiden host transfer %s failed (%s, %s): %s",
+                            "Raiden host transfer %s was read by the peer "
+                            "after it was withdrawn",
                             transfer.req_id,
-                            transfer.code,
-                            transfer.phase,
-                            transfer.reason,
                         )
+                    continue
+                self._host_transfers[transfer.req_id] = status
+                if status == "failed":
+                    logger.warning(
+                        "Raiden host transfer %s failed (%s, %s): %s",
+                        transfer.req_id,
+                        transfer.code,
+                        transfer.phase,
+                        transfer.reason,
+                    )
+        # A cached result never suppresses a first poll. A failed poll
+        # can be retried by the next request sharing this owner.
+        self._last_host_pass = token
         return self._host_transfers[req_id]
 
     def withdraw_read(self, req_id: str) -> None:
