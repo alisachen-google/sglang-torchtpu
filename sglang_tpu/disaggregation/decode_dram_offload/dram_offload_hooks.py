@@ -590,9 +590,43 @@ def _get_prefill_transferred_ids(upstream: Callable, scheduler: Any) -> Any:
     consensus = upstream(scheduler) or {}
     if extension.ballot.decides:
         consensus = {**consensus, **extension.ballot.decide()}
-    extension.workers.apply(Verdict.of(consensus))
-    _log_stage_counters(extension)
+    # On the wave the next step sends this decision down the pipeline.
+    # Let every stage receive it without waiting for earlier stages to
+    # register pages. The host transport sends only after the forward.
+    if getattr(scheduler, "_pp_wave", None) is None:
+        extension.workers.apply(Verdict.of(consensus))
+        _log_stage_counters(extension)
     return consensus
+
+
+def _process_prefill_transfer_queue(
+    upstream: Callable, scheduler: Any, rids_to_check: Any = None
+) -> Any:
+    """Apply this wave's verdict after sending control, before any release.
+
+    The wave uses this poll even for an empty decision. It is the first
+    operation after the send, before releasing rows, processing pending
+    aborts, or selecting another batch. The last stage has nobody to send
+    to. A poll without a consensus does not advance the offload workers.
+    """
+    if rids_to_check is not None and getattr(scheduler, "_pp_wave", None) is not None:
+        extension = _extension(scheduler.tree_cache)
+        if isinstance(extension, PipelinePrefillOffloadExtension):
+            verdict = Verdict.of(rids_to_check)
+            tracer = extension.push._tracer
+            measure = tracer is not None and any(
+                key.startswith("push?") for key in verdict.all_of
+            )
+            if measure:
+                start = time.monotonic_ns()
+            extension.workers.apply(verdict)
+            if measure:
+                tracer.emit(
+                    "post_control_apply",
+                    elapsed_us=(time.monotonic_ns() - start) // 1000,
+                )
+            _log_stage_counters(extension)
+    return upstream(scheduler, rids_to_check)
 
 
 def _log_stage_counters(extension: PipelinePrefillOffloadExtension) -> None:
@@ -907,6 +941,11 @@ def _patch_targets() -> tuple[tuple[Any, str, Callable], ...]:
             Scheduler,
             "_pp_pd_get_prefill_transferred_ids",
             _get_prefill_transferred_ids,
+        ),
+        (
+            Scheduler,
+            "process_disagg_prefill_transfer_queue",
+            _process_prefill_transfer_queue,
         ),
         (
             PrefillBootstrapQueue,
