@@ -257,7 +257,11 @@ class TpuPipelinePrefillAdder(PrefillAdder):
 
     @contextmanager
     def _request_budget(
-        self, req: Req, *, include_pending_host_load: bool = True
+        self,
+        req: Req,
+        *,
+        include_pending_host_load: bool = True,
+        balance_tail: bool = True,
     ) -> Iterator[int]:
         original = self.rem_chunk_tokens
         prefix = req.prefix_len
@@ -292,6 +296,20 @@ class TpuPipelinePrefillAdder(PrefillAdder):
                     "reduce --chunked-prefill-size or --context-length."
                 )
             # Otherwise mixed decode rows hold the capacity; the request waits a step.
+        if (
+            balance_tail
+            and self.step_tokens == 0
+            and self.step_limit == self.cost.granularity == cap
+            and cap < remaining < 2 * cap
+            and original >= cap
+            and self.chunked_req_limit is None
+            and not self.kv_shard_granule
+            and self.mamba_chunk_grid == 1
+            and not self.strict_chunk_grid
+            and self.dllm_config is None
+            and not get_exec().deterministic.enable_deterministic_inference
+        ):
+            cap = self.cost.balance_tail(prefix, remaining, self.page_size)
         # Admission reserves whole KV pages; the cost model counts query tokens.
         budget = (
             self.ceil_paged_tokens(cap)
@@ -324,7 +342,14 @@ class TpuPipelinePrefillAdder(PrefillAdder):
         chunk_tokens_cap: Optional[int] = None,
     ) -> AddReqResult:
         before = len(self.can_run_list)
-        with self._request_budget(req) as cap:
+        with self._request_budget(
+            req,
+            balance_tail=(
+                not has_chunked_req
+                and truncation_align_size is None
+                and chunk_tokens_cap is None
+            ),
+        ) as cap:
             if cap <= 0:
                 return AddReqResult.OTHER
             remaining = len(req.full_untruncated_fill_ids) - req.prefix_len

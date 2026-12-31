@@ -304,6 +304,60 @@ class StepCostModel:
             best = max(best, fit)
         return best
 
+    def balance_tail(self, prefix: int, remaining: int, page_size: int) -> int:
+        """Split the last two minimum-size steps on a shared page and query grid.
+
+        Both steps keep their compiled bucket. For a continuous run of query
+        tiles, changing the split redistributes attention without adding work.
+        Keep the usual first chunk unless both peak token pairs and peak tile
+        count decrease. The caller has already admitted one granule by cost.
+        """
+        first = self.granularity
+        if (
+            not first < remaining < 2 * first
+            or self.buckets[0] != first
+            or self.schedule is None
+            or self.attn_ms_per_token_pair <= 0
+            or prefix % page_size
+        ):
+            return first
+        capacity, query, _ = self.schedule
+        unit = math.lcm(page_size, query)
+        if first % unit or remaining > 2 * first - unit:
+            return first
+
+        # Twice the number of attention pairs behind this prefix. The
+        # continuous optimum equalizes the two portions of that same work.
+        total = remaining * (2 * prefix + remaining)
+        lower = math.isqrt(prefix * prefix + total // 2) - prefix
+        lower -= lower % unit
+
+        def imbalance(cut: int) -> int:
+            return abs(2 * cut * (2 * prefix + cut) - total)
+
+        choices = [
+            cut for cut in (lower, lower + unit) if remaining - first <= cut < first
+        ]
+        if not choices:
+            return first
+        split = min(choices, key=imbalance)
+        if imbalance(split) >= imbalance(first):
+            return first
+
+        # The two cuts are query-aligned, so the total scheduled tile count
+        # is identical. Check the second piece's later KV boundary too.
+        peak = self.pairs(first, prefix)
+        if (
+            peak > capacity
+            or max(
+                self.pairs(split, prefix),
+                self.pairs(remaining - split, prefix + split),
+            )
+            >= peak
+        ):
+            return first
+        return split
+
     def prefill_ms(self, prefix: int, tokens: int, stages: int) -> float:
         """Time to compute ``tokens`` behind ``prefix`` in a pipeline of
         ``stages`` that runs nothing else: the chunks this model cuts enter one
