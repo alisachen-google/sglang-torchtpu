@@ -118,6 +118,7 @@ OPT_IN_SERVE_DEFAULTS = {
     "no_max": False,
     "skip_pad_q": False,
     "skip_pad_q_group": 256,
+    "skip_pad_q_max_live_fraction": None,
     "transposed_tri": False,
     "transposed_out_tok": False,
     "guard_new_kv": False,
@@ -191,12 +192,19 @@ class ServingConfigs:
     # new-KV pages cannot propagate through 0.0 * NaN. Defaults to True for
     # SEQ_ALONG_LANE and False for HEAD_ALONG_SUBLANE.
     mask_invalid_v: bool | None = None
+    # Optional crossover for the rolled partial-query loop. The default
+    # uses the shared kernel's limit on the number of live groups.
+    skip_pad_q_max_live_fraction: float | None = None
 
     def __post_init__(self):
         if self.cache_only and self.attention_scope == AttentionScope.FULL:
             object.__setattr__(self, "attention_scope", AttentionScope.CACHE_ONLY)
         elif self.attention_scope == AttentionScope.CACHE_ONLY and not self.cache_only:
             object.__setattr__(self, "cache_only", True)
+        if self.skip_pad_q_max_live_fraction is not None and not (
+            0 < self.skip_pad_q_max_live_fraction <= 1
+        ):
+            raise ValueError("skip_pad_q_max_live_fraction must be in (0, 1].")
         if (self.skip_pad_q or self.transposed_tri) and not self.no_max:
             raise ValueError("skip_pad_q and transposed_tri need no_max.")
         if (
