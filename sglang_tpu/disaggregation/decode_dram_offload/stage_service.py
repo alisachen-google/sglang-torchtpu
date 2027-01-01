@@ -28,15 +28,20 @@ class DecodeService:
         # with many chunks should count once, like the slot it needs on D.
         self.boots = deque(maxlen=2 * stages)
         self.starts = deque(maxlen=2 * stages)
+        self.reports = deque(maxlen=self.boots.maxlen)
 
     def reset(self):
         self.boots.clear()
         self.starts.clear()
+        self.reports.clear()
 
-    def bootstrap(self, req):
+    def bootstrap(self, req, margin: int | None = None):
         peer = _peer(req)
         if peer:
             self.boots.append(peer)
+            # The last observation for a peer wins, including a missing
+            # report. Expire it by admission count, without a wall clock.
+            self.reports.append((peer, margin))
             req._pd_first_service = peer
 
     def checkpoint(self, req):
@@ -56,19 +61,30 @@ class DecodeService:
             return None
         gap = Counter(self.boots)
         gap.subtract(self.starts)
-        if len(gap) < 2 or min(gap.values()) >= 0:
+        if len(gap) < 2:
             return None
+        reports = dict(self.reports)
         head = min(waiting, key=key)
         peer = _peer(head)
         ordinary, rank = key(head)
-        if not ordinary or not peer or gap[peer] >= 0 or head.arrival_seq is None:
+        if not ordinary or not peer or head.arrival_seq is None:
             return None
         limit = rank + (len(self.boots) + len(self.starts)) * tokens_per_arrival
         best = None
         best_rank = None
         for req in waiting:
             other = _peer(req)
-            if not other or gap[other] <= 0 or req.arrival_seq is None:
+            if not other or peer == other or req.arrival_seq is None:
+                continue
+            here, there = reports.get(peer), reports.get(other)
+            if here is not None and there is not None:
+                # Negative means unfilled rows. Prefer the less supplied
+                # peer and leave ties in LPF order. A report is never a
+                # reservation, permission to run or a reason to wait.
+                if there >= here:
+                    continue
+            elif not gap[peer] < 0 < gap[other]:
+                # Fall back to producer-side history for legacy peers.
                 continue
             _, candidate = key(req)
             if candidate <= limit and (best_rank is None or candidate < best_rank):
