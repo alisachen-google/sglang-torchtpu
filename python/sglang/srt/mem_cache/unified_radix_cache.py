@@ -1337,7 +1337,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
         def demote_queued() -> None:
             nonlocal pending_tokens
-            self._demote_backed_up(pending, tracker)
+            self._demote_backed_up(pending, tracker, full_need=batch_need())
             pending_tokens = 0
             copied.clear()
 
@@ -1426,13 +1426,36 @@ class UnifiedRadixCache(BasePrefixCache):
                 break
 
     def _demote_backed_up(
-        self, node_ids: list[NodeId], tracker: dict[ComponentType, int]
+        self,
+        node_ids: list[NodeId],
+        tracker: dict[ComponentType, int],
+        *,
+        full_need: int = 0,
     ) -> None:
         """Wait once for the queued copies, then demote the nodes in order."""
         if not node_ids:
             return
+        target = tracker[BASE_COMPONENT_TYPE] + full_need
+        last = node_ids[-1]
+        # Only trim the last new write of a numeric Full eviction. The
+        # synchronous wait below lands the same copies on every PP stage.
+        fresh = (
+            full_need > 0
+            and self.page_size > 1
+            and last in self.ongoing_write_through
+            and self.buffer_pipeline is None
+            and self.cache_controller.mem_pool_host.anchor_entry.host_pool.shared_allocation_domain
+            is None
+        )
         self.writing_check(write_back=True)
         for node_id in node_ids:
+            if fresh and node_id == last:
+                need = target - tracker[BASE_COMPONENT_TYPE]
+                if need > 0:
+                    pages = (need + self.page_size - 1) // self.page_size
+                    self.tree_core.split_acked_full_tail(
+                        node_id, pages * self.page_size
+                    )
             self._demote(node_id, tracker)
         node_ids.clear()
 

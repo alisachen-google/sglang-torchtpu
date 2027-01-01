@@ -23,7 +23,10 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.managers.cache_controller import HiCacheAck
-from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator import (
+    PagedTokenToKVPoolAllocator,
+    TokenToKVPoolAllocator,
+)
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
@@ -200,16 +203,19 @@ class _FakeRaidenController(TpuDMAHybridCacheController):
 def _build_cache(
     *,
     kv_size: int = 64,
+    page_size: int = 1,
     enable_session_radix_cache: bool = False,
     session_coverage_host_only: bool = False,
-) -> tuple[UnifiedRadixCache, TokenToKVPoolAllocator]:
-    set_global_server_args_for_scheduler(ServerArgs(model_path="dummy", page_size=1))
+) -> tuple[UnifiedRadixCache, TokenToKVPoolAllocator | PagedTokenToKVPoolAllocator]:
+    set_global_server_args_for_scheduler(
+        ServerArgs(model_path="dummy", page_size=page_size)
+    )
     req_to_token_pool = ReqToTokenPool(
         size=8, max_context_len=128, device="cpu", enable_memory_saver=False
     )
     kv_pool = MHATokenToKVPool(
         size=kv_size,
-        page_size=1,
+        page_size=page_size,
         dtype=torch.bfloat16,
         head_num=2,
         head_dim=64,
@@ -217,18 +223,23 @@ def _build_cache(
         device="cpu",
         enable_memory_saver=False,
     )
-    allocator = TokenToKVPoolAllocator(
+    kwargs = dict(
         size=kv_size,
         dtype=torch.bfloat16,
         device="cpu",
         kvcache=kv_pool,
         need_sort=False,
     )
+    allocator = (
+        TokenToKVPoolAllocator(**kwargs)
+        if page_size == 1
+        else PagedTokenToKVPoolAllocator(page_size=page_size, **kwargs)
+    )
     params = CacheInitParams(
         disable=False,
         req_to_token_pool=req_to_token_pool,
         token_to_kv_pool_allocator=allocator,
-        page_size=1,
+        page_size=page_size,
         tree_slots=tree_slots_of((FULL,)),
         tree_core_backend="python",
         enable_session_radix_cache=enable_session_radix_cache,
@@ -378,8 +389,12 @@ class TestWriteBackCopyAhead(CustomTestCase):
         self.addCleanup(restore)
         copy_ahead_module.install(cache_cls=UnifiedRadixCache)
 
-    def _blocked_parent(self, *, spare=5, copy_ahead=0, window=False, pin=True):
-        cache, allocator = _build_swa_cache() if window else _build_cache()
+    def _blocked_parent(
+        self, *, spare=5, copy_ahead=0, window=False, pin=True, page_size=1
+    ):
+        cache, allocator = (
+            _build_swa_cache() if window else _build_cache(page_size=page_size)
+        )
         controller = _attach_write_back(
             cache,
             host_capacity=4 + spare,
@@ -394,6 +409,154 @@ class TestWriteBackCopyAhead(CustomTestCase):
             receipt = cache.inc_host_lock_ref(child).to_dec_params()
             self.addCleanup(cache.dec_host_lock_ref, child, receipt)
         return cache, allocator, controller, parent, child
+
+    def test_narrow_last_acked_victim_keeps_both_prefix_copies(self):
+        for ahead in (0, 8):
+            with self.subTest(ahead=ahead):
+                cache, allocator, controller, parent, child = self._blocked_parent(
+                    spare=20, page_size=4, copy_ahead=ahead
+                )
+                leaf = _node(cache, parent)
+                age = leaf.last_access_time
+                slots = leaf.component_data[FULL].value.clone()
+                before = allocator.available_size()
+                wait = cache.writing_check
+                landed = []
+
+                def ack(*args, **kwargs):
+                    if parent in cache.ongoing_write_through:
+                        self.assertEqual(len(leaf.key), 20)
+                        self.assertEqual(allocator.available_size(), before)
+                        landed.append(parent)
+                    return wait(*args, **kwargs)
+
+                with patch.object(cache, "writing_check", side_effect=ack):
+                    freed = cache.evict(EvictParams(num_tokens=5))
+                self.assertEqual(landed, [parent])
+                self.assertEqual(freed.num_tokens_evicted, 8)
+                self.assertEqual(allocator.available_size(), before + 8)
+                self.assertEqual(cache.full_evictable_size(), 12)
+                self.assertIs(_node(cache, child).parent, leaf)
+                self.assertTrue(leaf.evicted and leaf.backuped)
+                self.assertFalse(leaf.write_back_queued)
+                self.assertEqual(len(leaf.key), 8)
+                kept = leaf.parent
+                self.assertEqual(kept.last_access_time, age)
+                self.assertIn(kept, cache.tree_core.evictable_device_leaves)
+                self.assertIn(kept.id, cache.tree_core.full_host_duplicates)
+                self.assertTrue(
+                    torch.equal(kept.component_data[FULL].value, slots[:-8])
+                )
+                host = torch.cat(
+                    [n.component_data[FULL].host_value for n in (kept, leaf)]
+                )
+                self.assertTrue(torch.equal(host, torch.arange(4, 24)))
+                self.assertEqual(controller.host.available_size(), 0)
+                # Reclaiming the prefix now could block its next eviction:
+                # its pinned descendant prevents a subtree drop.
+                self.assertEqual(cache.evict_host(4), 0)
+                waits = len(controller.waits)
+                self.assertEqual(
+                    cache.evict(EvictParams(num_tokens=12)).num_tokens_evicted, 12
+                )
+                self.assertEqual(len(controller.waits), waits)
+                self.assertEqual(cache.full_evictable_size(), 0)
+                self.assertFalse(kept.retained_write_back)
+
+    def test_host_pressure_reclaims_childless_backup_in_same_pass(self):
+        cache, allocator, controller, parent, _ = self._blocked_parent(
+            spare=20, pin=False, page_size=4
+        )
+        before = allocator.available_size()
+        self.assertEqual(cache.evict(EvictParams(num_tokens=4)).num_tokens_evicted, 4)
+        kept = _node(cache, parent).parent
+        self.assertTrue(kept.retained_write_back)
+        self.assertEqual(cache.evict_host(20), 24)
+        self.assertEqual(controller.host.available_size(), 24)
+        self.assertEqual(allocator.available_size(), before + 4)
+        self.assertFalse(kept.retained_write_back or kept.backuped or kept.evicted)
+        self.assertFalse(kept.children)
+        self.assertNotIn(kept.id, cache.tree_core.full_host_duplicates)
+
+    def test_partial_demotion_does_not_touch_whole_or_unpaged_victims(self):
+        for page, goal, keep in ((4, 20, False), (1, 3, False), (4, 4, True)):
+            with self.subTest(page=page, goal=goal, keep=keep):
+                cache, _, _, parent, _ = self._blocked_parent(spare=20, page_size=page)
+                cache.tree_core.keeps_full_host_duplicates = keep
+                self.assertEqual(
+                    cache.evict(EvictParams(num_tokens=goal)).num_tokens_evicted, 20
+                )
+                self.assertEqual(len(_node(cache, parent).key), 20)
+
+    def test_trim_only_the_final_copy_in_a_batch(self):
+        cache, allocator = _build_cache(kv_size=128, page_size=4)
+        controller = _attach_write_back(cache, host_capacity=64, copy_ahead_tokens=0)
+        small = _insert(cache, allocator, [3] * 4)
+        parent = _insert(cache, allocator, [1] * 20)
+        lock = cache.inc_lock_ref(small).to_dec_params()
+        child = _insert(cache, allocator, [1] * 20 + [2] * 4)
+        self.assertEqual(cache.evict(EvictParams(num_tokens=4)).num_tokens_evicted, 4)
+        self.assertTrue(_node(cache, child).evicted)
+        cache.dec_lock_ref(small, lock)
+        _node(cache, small).last_access_time = 0
+        controller.waits.clear()
+        self.assertEqual(cache.evict(EvictParams(num_tokens=9)).num_tokens_evicted, 12)
+        self.assertTrue(_node(cache, small).evicted)
+        self.assertEqual(len(_node(cache, parent).key), 8)
+        self.assertTrue(_node(cache, parent).evicted)
+        self.assertEqual(cache.full_evictable_size(), 12)
+        self.assertFalse(cache.ongoing_write_through)
+
+    def test_paged_retention_requires_a_numeric_full_goal_and_private_host_pool(self):
+        for side_effect in ("shared", "satisfied"):
+            with self.subTest(side_effect=side_effect):
+                cache, allocator, controller, parent, _ = self._blocked_parent(
+                    spare=20, page_size=4
+                )
+                before = allocator.available_size()
+                kwargs = {}
+                if side_effect == "shared":
+                    controller.mem_pool_host.anchor_entry.host_pool.shared_allocation_domain = object()
+                else:
+                    kwargs["satisfied"] = lambda: (
+                        allocator.available_size() >= before + 4
+                    )
+                result = cache._evict(EvictParams(num_tokens=4), **kwargs)
+                self.assertEqual(result.num_tokens_evicted, 20)
+                self.assertEqual(len(_node(cache, parent).key), 20)
+
+    def test_paged_retention_waits_on_each_stage(self):
+        relay = _Relay()
+        states = []
+        for rank in range(3):
+            cache, allocator, controller, parent, child = self._blocked_parent(
+                spare=20, page_size=4, copy_ahead=8
+            )
+            relay.join(cache, rank=rank, size=3)
+            wait = cache.writing_check
+
+            def ack(*args, **kwargs):
+                if rank == 0:
+                    controller.land_all()
+                return wait(*args, **kwargs)
+
+            with patch.object(cache, "writing_check", side_effect=ack):
+                result = cache.evict(EvictParams(num_tokens=4))
+            suffix = _node(cache, parent)
+            states.append(
+                (
+                    result.num_tokens_evicted,
+                    len(suffix.key),
+                    len(suffix.parent.key),
+                    cache.full_evictable_size(),
+                    allocator.available_size(),
+                    _node(cache, child).parent is suffix,
+                    len(cache.ongoing_write_through),
+                )
+            )
+        self.assertEqual(states[0][:4], (4, 4, 16, 16))
+        self.assertEqual(states[0][-2:], (True, 0))
+        self.assertEqual(states, [states[0]] * 3)
 
     def test_blocked_full_write_back_demotes_only_requested_tail_after_ack(self):
         for ahead in (0, 8):

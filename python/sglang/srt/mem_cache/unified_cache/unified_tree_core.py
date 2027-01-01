@@ -165,6 +165,8 @@ class UnifiedTreeNode:
         self.write_through_pending_id: Optional[int] = None
         # Queued for its demote by the running write-back eviction walk.
         self.write_back_queued = False
+        # This prefix was due for a free demote on the last allocation.
+        self.retained_write_back = False
         # Anchor NodeId of an in-flight H->D load-back reading this node's
         # host slots; such host copies must not be reclaimed until the ack.
         self.load_back_pending_id: Optional[int] = None
@@ -1823,6 +1825,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         new_node.parent = child.parent
         new_node.key = child.key[:split_len]
         new_node.hit_count = child.hit_count
+        new_node.retained_write_back = child.retained_write_back
         new_node.external_cache_stored = child.external_cache_stored
         new_node.creation_time = child.creation_time
         new_node.write_horizon = child.write_horizon
@@ -2314,6 +2317,49 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         finally:
             result.unbacked_tokens = self._finish_tracking_unbacked_tokens()
 
+    def split_acked_full_tail(self, node_id: NodeId, tokens: int) -> None:
+        """Keep a prefix resident after the final write of a paged eviction.
+
+        Both fragments inherit the settled Full backup. The normal demotion
+        consumes the old id and queue mark, now attached to the suffix.
+        """
+        node = self.node_by_id(node_id)
+        if (
+            not self.is_write_back
+            or self.is_host_memory_buffer_only
+            or self.enable_storage
+            or self.enable_external_cache_linker
+            or self.joint_lru is not None
+            or self.keeps_full_host_duplicates
+            or node.rotation_base is not None
+            or not node.children
+            or not node.write_back_queued
+            or not node.backuped
+            or node.write_through_pending_id is not None
+            or node.load_back_pending_id is not None
+            or not self._is_device_leaf(node)
+            or self.page_size <= 1
+            or not 0 < tokens < len(node.key)
+            or tokens % self.page_size
+            or len(node.key) % self.page_size
+        ):
+            return
+        for ct in self.component_types:
+            cd = node.component_data[ct]
+            if cd.host_lock_ref:
+                return
+            if ct != BASE_COMPONENT_TYPE and (
+                ct != ComponentType.SWA
+                or cd.value is not None
+                or cd.host_value is not None
+            ):
+                return
+        age = node.last_access_time
+        parent, action = self._split_node(node.key, node, len(node.key) - tokens)
+        assert action is None
+        parent.last_access_time = node.last_access_time = age
+        parent.retained_write_back = True
+
     def split_write_back_tail(
         self, node_id: NodeId, tokens: int
     ) -> Optional[BackupKV]:
@@ -2469,6 +2515,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         (skipped if SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM=1 or the core
         keeps its host duplicates)."""
         result = DriveHostEvictionResult()
+        deferred: list[UnifiedTreeNode] = []
         comp = self.components_by_type.get(component_type)
         if comp is not None:
             if (
@@ -2476,7 +2523,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 and self.is_write_back
                 and component_type == BASE_COMPONENT_TYPE
             ):
-                self._reclaim_full_host_duplicates(
+                deferred = self._reclaim_full_host_duplicates(
                     num_tokens,
                     result.tracker,
                     result.device_frees,
@@ -2490,6 +2537,20 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 result.host_frees,
                 cache_actions=result.cache_actions,
             )
+            # A host walk can remove the last descendant. In the same
+            # allocation, make the newly childless backup available too.
+            for node in deferred:
+                if result.tracker[BASE_COMPONENT_TYPE] >= num_tokens:
+                    break
+                if self._can_reclaim_full_host_duplicate(node):
+                    self._release_full_host_duplicate(
+                        node,
+                        result.tracker,
+                        result.device_frees,
+                        result.host_frees,
+                        cache_actions=result.cache_actions,
+                    )
+                    self.full_host_duplicates.pop(node.id, None)
         return result
 
     def skips_host_duplicate_reclaim(self) -> bool:
@@ -2519,9 +2580,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         device_frees: dict[ComponentType, list[torch.Tensor]],
         host_frees: dict[ComponentType, list[torch.Tensor]],
         cache_actions: list[CacheAction | ComponentAction],
-    ) -> None:
+    ) -> list[UnifiedTreeNode]:
         """Reclaim Full host duplicates until num_tokens are freed; pass 1
         spares evictable D-leaves (imminent free demotes), pass 2 takes them."""
+        deferred = []
         swept_ids: list[NodeId] = []
         for spare_imminent_demotes in (True, False):
             if tracker[BASE_COMPONENT_TYPE] >= num_tokens:
@@ -2537,6 +2599,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 if spare_imminent_demotes and self._is_device_walk_candidate(node):
                     continue
                 if not self._can_reclaim_full_host_duplicate(node):
+                    if not spare_imminent_demotes and node.retained_write_back:
+                        deferred.append(node)
                     continue
                 self._release_full_host_duplicate(
                     node, tracker, device_frees, host_frees, cache_actions=cache_actions
@@ -2545,6 +2609,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # Sweep after the walk: the dict must not be mutated mid-iteration.
         for nid in swept_ids:
             self.full_host_duplicates.pop(nid, None)
+        return deferred
 
     def _can_reclaim_full_host_duplicate(self, node: UnifiedTreeNode) -> bool:
         """Full on both tiers, no in-flight DMA, no Full host lock; checked
@@ -2556,6 +2621,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             not self._is_full_host_value_settled(node)
             or node.load_back_pending_id is not None
         ):
+            return False
+        # The new HBM copy must not make a host backup reclaimable
+        # above locked descendants. Losing it could stall the next demote.
+        if node.retained_write_back and node.children:
             return False
         return cd.host_lock_ref == 0
 
@@ -2570,6 +2639,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """Free only the Full host layer; aux host slices stay under their own
         pools' LRU (a host-only aux slice may be a sole copy)."""
         assert self._can_reclaim_full_host_duplicate(node)
+        node.retained_write_back = False
         self.kv_events.record_remove(node, medium=StorageMedium.CPU)
         self._evict_component_and_detach_lru(
             node,
@@ -2641,6 +2711,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             f"demoting node {node.id} while write "
             f"{node.write_through_pending_id} still reads its device slots"
         )
+        node.retained_write_back = False
         if node.write_back_queued:
             node.write_back_queued = False
             self._write_back_queued_count -= 1
