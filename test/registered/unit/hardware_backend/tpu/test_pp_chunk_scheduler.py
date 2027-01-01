@@ -453,6 +453,13 @@ def test_window_cost_does_not_change_match_counters_or_survive_a_rematch():
     match = MatchResult(0, 0, 0, 0)
     match_kv_cache(request, cache, token_ids)
     assert request.load_back_prefix_len == 0
+    # Third-party and decode match providers may omit the optional field.
+    fields = match._asdict()
+    del fields["load_back_prefix_len"]
+    request.load_back_prefix_len = 512
+    match = NS(**fields)
+    match_kv_cache(request, cache, token_ids)
+    assert request.load_back_prefix_len == 0
 
 
 def test_new_partial_request_stops_admission(monkeypatch):
