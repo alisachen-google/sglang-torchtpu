@@ -61,6 +61,19 @@ class DecodeLeafOrder:
         if size <= need or need <= 0:
             return first.id
 
+        # A stream of one-page deficits can rebuild the whole heap on
+        # every allocation. Use one candidate-width share of the current
+        # reclaimable slots per leaf as a preference, rounded down to a
+        # whole page. Never raise the allocator request or prolong the walk.
+        leaves = len(tree.evictable_device_leaves)
+        page = tree.page_size
+        floor = (
+            tree.full_evictable_size() // (max(1, leaves) * page * _CANDIDATES) * page
+        )
+        goal = max(need, floor)
+        if size <= goal:
+            return first.id
+
         best = first
         chosen = size
         held = []
@@ -73,9 +86,9 @@ class DecodeLeafOrder:
             if node.children or node.backuped:
                 break
             other = component.reclaimable_value_len(node)
-            if other > 0 and abs(other - need) < abs(chosen - need):
+            if other > 0 and abs(other - goal) < abs(chosen - goal):
                 best, chosen = node, other
-                if other == need:
+                if other == goal:
                     break
 
         if best is not first:
@@ -98,5 +111,11 @@ class DecodeLeafOrder:
             # The next step considers the *selected* leaf's parent.
             component._evict_device_last_node = best
             if tracer is not None:
-                tracer.emit("decode_leaf_fit", need=need, oldest=size, selected=chosen)
+                tracer.emit(
+                    "decode_leaf_fit",
+                    need=need,
+                    target=goal,
+                    oldest=size,
+                    selected=chosen,
+                )
         return best.id
