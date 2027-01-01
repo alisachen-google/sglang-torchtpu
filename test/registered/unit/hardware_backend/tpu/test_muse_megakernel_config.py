@@ -1309,6 +1309,54 @@ class _FakeQRef:
         return _FakeQRef((sl.size, *self.shape[1:]), dtype=self.dtype)
 
 
+@pytest.mark.parametrize("count", [4, 12])
+def test_global_pair_chunks(count):
+    """A bank must be consumed before reuse, even at a wrapped KV address."""
+    from sglang_tpu.megakernels.muse_megakernel.decode.tp.attn import (
+        _GLOBAL_SHALLOW_P_SLOTS,
+        _global_pair_chunks,
+    )
+
+    banks = _GLOBAL_SHALLOW_P_SLOTS
+    ring = 32
+    for start in (0, ring - 3, ring - 1):
+        for remaining in range(count + 1):
+            # The prologue has already computed QK for the first two chunks.
+            ready = {0: 0, 1: 1}
+            kv = {(start + i) % ring: i for i in range(ring)}
+            order = []
+            issued = []
+
+            def qk(t, left, right):
+                i = t + 2
+                assert kv[(start + i) % ring] == i
+                assert i % banks not in ready
+                ready[i % banks] = i
+                order.append(("qk", i))
+                return (left or ()) + (i,), (right or ()) + (i,)
+
+            def pv(t, acc):
+                assert ready.pop(t % banks) == t
+                slot = (start + t) % ring
+                assert kv.pop(slot) == t
+                order.append(("pv", t))
+                if t < remaining:
+                    kv[slot] = t + ring
+                    issued.append(t)
+                return acc + (t,)
+
+            acc, left, right = _global_pair_chunks(count, qk, pv, ())
+            assert left == right == tuple(range(2, count + 2))
+            assert acc == tuple(range(count))
+            assert issued == list(range(remaining))
+            assert ready == {0: count, 1: count + 1}
+            assert order == [
+                step
+                for i in range(0, count, 2)
+                for step in (("qk", i + 2), ("qk", i + 3), ("pv", i), ("pv", i + 1))
+            ]
+
+
 class TestMuseMegakernelWaves2To4Bs8To16:
     """Parameterized guards for Waves 2-4 across even and odd bs=8..16 (q=4) and neighbors."""
 
