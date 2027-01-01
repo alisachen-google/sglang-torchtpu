@@ -96,11 +96,13 @@ class SpilloverGate(NamedTuple):
     min_load: float
     min_delta: float = 0.0
 
-    def exceeded(self, pinned: float, peer: float) -> bool:
+    def exceeded(self, pinned: float, peer: float, *, move_cost: float = 0.0) -> bool:
+        # The multiplier applies to the peer's current load. The extra work
+        # caused by this move consumes the remaining margin once.
         return (
             pinned >= self.min_load
-            and pinned > self.multiplier * peer
-            and pinned - peer >= self.min_delta
+            and pinned > self.multiplier * peer + move_cost
+            and pinned - peer >= self.min_delta + move_cost
         )
 
 
@@ -1220,7 +1222,7 @@ class SessionAffinityPolicy:
             owner, prior = self.loads.get_session_footprint(routing_key)
             if owner == pinned and math.isfinite(prior) and prior > 0:
                 reuse = min(est_tokens, prior)
-                if not gate.exceeded(pinned_load, peer_load + reuse):
+                if not gate.exceeded(pinned_load, peer_load, move_cost=reuse):
                     logger.info("[MiniLB] Kept decode pin after pricing prefix reuse")
                     return None
         return "primary:load"
