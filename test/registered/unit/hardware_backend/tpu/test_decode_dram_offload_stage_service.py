@@ -282,6 +282,54 @@ class TestServiceReports(unittest.TestCase):
         self.q[0].rid = "HEALTH_CHECK_1"
         self.assertIsNone(self.choose())
 
+    def test_first_checkpoint_updates_one_peer_until_its_next_report(self):
+        first = request(31, "a")
+        self.service.bootstrap(first, 0)
+        self.service.bootstrap(request(32, "b"), 0)
+        self.assertIsNone(self.choose())
+        self.service.checkpoint(first)
+        self.assertEqual(self.choose(), (1, 2))
+        self.service.bootstrap(request(33, "a"), 0)
+        self.service.checkpoint(first)  # Later chunk of the same request.
+        self.assertIsNone(self.choose())
+
+    def test_one_start_does_not_cancel_a_confirmed_empty_row(self):
+        a = request(31, "b")
+        b = request(32, "b")
+        self.service.bootstrap(a, -1)
+        self.service.bootstrap(b, -1)
+        self.service.bootstrap(request(33, "a"), 0)
+        self.service.checkpoint(a)
+        self.service.checkpoint(a)
+        self.assertEqual(self.choose(), (1, 2))
+        self.service.checkpoint(b)
+        self.assertIsNone(self.choose())
+        self.assertEqual(dict(self.service.reports), {"a": 0, "b": -1})
+
+    def test_late_checkpoint_cannot_restore_an_expired_report(self):
+        first = request(31, "old")
+        self.service.bootstrap(first, 1)
+        for i in range(4):
+            self.service.bootstrap(request(32 + i, "new"), 0)
+        self.service.checkpoint(first)
+        self.assertEqual(self.service._supply, {"new": 0})
+        self.service.bootstrap(request(36, "new"))
+        self.assertFalse(self.service._supply)
+        self.service.bootstrap(request(37, "third"), 1)
+        self.service.reset()
+        self.assertFalse(self.service._supply)
+
+    def test_repeated_peer_expires_only_after_its_last_report(self):
+        self.service.bootstrap(request(30, "a"), 0)
+        old = request(31, "a")
+        self.service.bootstrap(old, 0)
+        for i in range(3):
+            self.service.bootstrap(request(32 + i, "b"), 0)
+        self.service.checkpoint(old)
+        self.assertEqual(self.choose(), (1, 2))
+        self.q[1].arrival_seq = 10
+        self.assertIsNone(self.choose())
+
     def test_replace_missing_and_expired_reports(self):
         for peer, v in (("a", 1), ("b", 0)):
             self.service.bootstrap(request(21, peer), v)
