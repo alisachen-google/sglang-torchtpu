@@ -280,6 +280,8 @@ class StageLayoutStore:
                 # Windows given back, when ids were needed, because a later
                 # one on the same path ends in the same resume stride.
                 "superseded_windows",
+                # A closer fallback could supply the same immediate relief.
+                "window_reclaim_reordered",
                 # Requests that resumed at such a window while it was kept.
                 "resumed_at_spare",
                 # Offers: the prefill took the branch back, so the copy here
@@ -760,25 +762,62 @@ class StageLayoutStore:
                 return True
         return False
 
-    def _reclaim_spares(self, window_ids: int, *, pinned_too: bool = True) -> None:
-        """Give back superseded windows until ``window_ids`` ids are free or
-        none is left: of the branch used longest ago first and, of one
-        branch, the one furthest from its end first. Their pages stay. A
-        window an offer holds stays too, and so does one that is no longer
-        superseded, because the window below it went. A pin keeps a path's
-        pages, not these windows; without ``pinned_too`` it keeps them too."""
-        while self._windows.free() < window_ids:
-            spares = [
-                node
-                for node in self._spares
-                if not node.window_pins and (pinned_too or not node.pins)
-            ]
-            if not spares:
-                return
-            node = min(spares, key=lambda n: (n.stamp, n.depth, n.digest))
-            self._spares.discard(node)
+    def _distant_fallback(self, node: _Page) -> bool:
+        """Losing this window would make a fork replay more than one stride.
+
+        A later window makes this one a spare for *extensions*. A request
+        that diverges here can only use an earlier committed window. Keep
+        handed-back paths first in reclaim order: prefill has them again.
+        """
+        stride = self.resume_stride_pages
+        if node.stamp < 0 or node.depth <= stride:
+            return False
+        floor = node.depth - stride
+        parent = node.parent
+        while parent is not None and parent.depth >= floor:
+            if parent.window is not None:
+                return False
+            parent = parent.parent
+        return True
+
+    def _spare_to_reclaim(self, deficit: int, pinned_too: bool) -> Optional[_Page]:
+        """In recency order, prefer a nearby fallback for equal relief.
+
+        Windows can share pages. Count only ids that this removal alone
+        returns, capped by the current shortage. A long fallback never
+        blocks a reservation when no suitable alternative exists.
+        """
+        spares = (
+            n for n in self._spares if not n.window_pins and (pinned_too or not n.pins)
+        )
+        oldest = None
+        needed = 0
+        for node in sorted(spares, key=lambda n: (n.stamp, n.depth, n.digest)):
             if node.window is None or not self._superseded(node):
+                self._spares.discard(node)
                 continue
+            if oldest is None and not self._distant_fallback(node):
+                return node
+            free = sum(self._window_refs[i] == 1 for i in node.window)
+            if oldest is None:
+                oldest = node
+                needed = min(deficit, max(1, free))
+            elif free >= needed and not self._distant_fallback(node):
+                self.stats["window_reclaim_reordered"] += 1
+                return node
+        return oldest
+
+    def _reclaim_spares(self, window_ids: int, *, pinned_too: bool = True) -> None:
+        """Return superseded windows before evicting any branch. A pin
+        keeps a path's pages and, without pinned_too, its windows too.
+        Windows held by an offer always stay. Recheck fallback distances
+        and shared ids after every release.
+        """
+        while self._windows.free() < window_ids:
+            node = self._spare_to_reclaim(window_ids - self._windows.free(), pinned_too)
+            if node is None:
+                return
+            self._spares.discard(node)
             self._release(node.window)
             node.window = None
             self.stats["superseded_windows"] += 1
