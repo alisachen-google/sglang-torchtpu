@@ -315,5 +315,126 @@ class TestServiceReports(unittest.TestCase):
         self.assertEqual(self.choose(), (1, 3))
 
 
+class TestTransferShortage(unittest.TestCase):
+    def setUp(self):
+        self.s = DecodeService(2)
+        for i in range(4):
+            r = request(10 + i, "a")
+            self.s.bootstrap(r, -1)
+            self.s.checkpoint(r)
+        self.q = [self.user(1, 0), self.user(2, 48)]
+
+    def user(self, seq, held, peer="a", length=64):
+        r = request(seq, peer, length)
+        r.disagg_decode_prefix_len = held
+        r.start_send_idx = held
+        return r
+
+    def choose(self):
+        msg = self.s.propose(self.q, key, 10)
+        return receive({msg: False}) if msg else None
+
+    def test_all_candidates_may_share_a_decode(self):
+        self.assertEqual(self.choose(), (1, 2))
+        self.assertEqual(self.s.prefix_pair, (1, 2))
+        self.s.reset()
+        self.assertIsNone(self.s.prefix_pair)
+        self.assertIsNone(self.choose())
+
+    def test_skip_when_the_report_expires_or_there_is_no_vacancy(self):
+        for value in (0, 1, None):
+            self.s.bootstrap(request(20, "a"), value)
+            self.assertIsNone(self.choose())
+        self.s.bootstrap(request(21, "a"), -2)
+        self.assertEqual(self.choose(), (1, 2))
+        for i in range(4):
+            self.s.bootstrap(request(30 + i, "b"), -1)
+        self.assertIsNone(self.choose())
+        self.assertIsNone(self.s.prefix_pair)
+
+    def test_discount_follows_the_reported_peer(self):
+        self.q = [self.user(1, 60), self.user(2, 0, "b"), self.user(3, 48, "b")]
+        self.s.bootstrap(request(21, "a"), 0)
+        self.s.bootstrap(request(22, "b"), -1)
+        self.assertEqual(self.choose(), (1, 3))
+        self.assertEqual(self.s.prefix_pair, (1, 3))
+        self.s.bootstrap(request(23, "b"), 0)
+        self.s.bootstrap(request(24, "a"), 1)
+        self.assertEqual(self.choose(), (1, 2))
+        self.assertIsNone(self.s.prefix_pair)
+
+    def test_do_not_select_another_decode_for_a_faster_transfer(self):
+        self.q[1] = self.user(2, 63, "b")
+        self.s.bootstrap(request(20, "b"), -1)
+        self.assertIsNone(self.choose())
+
+    def test_no_crossing_the_original_rank_limit(self):
+        self.q = [self.user(1, 0, length=256), self.user(9, 208, length=256)]
+        self.assertEqual(self.choose(), (1, 9))
+        self.q[1].arrival_seq = 10
+        self.assertIsNone(self.choose())
+
+    def test_no_reorder_for_lpf_ties_after_charging_the_suffix(self):
+        self.q = [self.user(1, 0, length=20), self.user(2, 10, length=20)]
+        self.assertIsNone(self.choose())
+
+    def test_half_the_remaining_transfer_is_required(self):
+        self.q = [self.user(1, 16), self.user(2, 39)]
+        self.assertIsNone(self.choose())
+        self.q[1] = self.user(2, 40)
+        self.assertEqual(self.choose(), (1, 2))
+
+    def test_no_reorder_for_smaller_prompt_without_a_prefix_advantage(self):
+        self.q[1] = self.user(2, 0, length=12)
+        self.assertIsNone(self.choose())
+
+    def test_keep_lpf_when_the_current_transfer_is_already_shorter(self):
+        self.q = [self.user(5, 100, length=164), self.user(1, 50, length=120)]
+        self.assertEqual(min(self.q, key=key), self.q[0])
+        self.assertIsNone(self.choose())
+
+    def test_adjusted_score_can_prefer_an_older_turn(self):
+        self.q = [self.user(5, 80, length=164), self.user(1, 80, length=120)]
+        self.assertEqual(min(self.q, key=key), self.q[0])
+        self.assertEqual(self.choose(), (5, 1))
+
+    def test_no_partial_sends_or_invalid_lengths(self):
+        for held in (-1, 65, None, 2.5):
+            self.q[1] = self.user(2, held)
+            self.assertIsNone(self.choose())
+        self.q[1] = self.user(2, 48)
+        self.q[1].start_send_idx = 56
+        self.assertIsNone(self.choose())
+        self.q[1] = self.user(2, 48)
+        self.q[0].start_send_idx = 4
+        self.assertIsNone(self.choose())
+
+    def test_do_not_override_a_probe_or_strict_lpf(self):
+        self.assertIsNone(self.s.propose(self.q, key, 0))
+        self.q[0].rid = "HEALTH_CHECK_5"
+        self.assertIsNone(self.choose())
+
+    def test_agreement_and_counter_only_on_applied_choice(self):
+        cfg = SimpleNamespace(lpf_yield_tokens_per_arrival=10)
+        p = SimpleNamespace(policy=CacheAgnosticPolicy.LPF)
+        sch = SimpleNamespace(policy=p, waiting_queue=self.q)
+        ext = SimpleNamespace(service=self.s)
+        with (
+            patch.object(schedule_policy, "get_schedule", return_value=cfg),
+            patch("sglang.srt.runtime_context.get_schedule", return_value=cfg),
+        ):
+            for keep in (False, True):
+                msg = {17: True}
+                hooks._choose_prefill_head(sch, ext, msg)
+                self.assertEqual(receive(msg), (1, 2))
+                self.assertTrue(msg[17])
+                out = hooks._calc_priority(
+                    lambda _: list(self.q if keep else self.q[:1]), p
+                )
+                self.assertEqual(out[0].arrival_seq, 2 if keep else 1)
+                self.assertEqual(getattr(p, "_pd_lpf_shorter", 0), int(keep))
+                self.assertIsNone(p._pd_lpf_order)
+
+
 if __name__ == "__main__":
     unittest.main()

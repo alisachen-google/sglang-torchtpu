@@ -22,6 +22,46 @@ def _peer(req: Any) -> str | None:
     return peers[1].get(0) if peers else None
 
 
+def _remaining(req):
+    """Only use the prefix registered by D before the first send."""
+    n = len(req.origin_input_ids)
+    held = getattr(req, "disagg_decode_prefix_len", None)
+    if (
+        type(held) is not int
+        or not 0 <= held <= n
+        or getattr(req, "start_send_idx", held) != held
+    ):
+        return None
+    return n - held
+
+
+def _prefer_shorter_transfer(waiting, selected, key, limit):
+    """Break a supply shortage within one peer, inside the original age bound.
+
+    Charge the unsent suffix once in the same token units as LPF. For
+    ordinary requests this ranks the registered prefix against the arrival
+    handicap. Only bypass for a lower score and at most half as many unsent tokens.
+    """
+    pending = _remaining(selected)
+    if not pending:
+        return selected
+    peer = _peer(selected)
+    best, score = selected, key(selected)[1] + pending
+    for req in waiting:
+        if req is selected or req.arrival_seq is None or _peer(req) != peer:
+            continue
+        ordinary, rank = key(req)
+        if not ordinary or rank > limit:
+            continue
+        remaining = _remaining(req)
+        if remaining is None or remaining * 2 > pending:
+            continue
+        adjusted = rank + remaining
+        if adjusted < score:
+            best, score = req, adjusted
+    return best
+
+
 class DecodeService:
     def __init__(self, stages: int):
         # Keep the two most recent pipeline passes at each boundary. A turn
@@ -29,11 +69,13 @@ class DecodeService:
         self.boots = deque(maxlen=2 * stages)
         self.starts = deque(maxlen=2 * stages)
         self.reports = deque(maxlen=self.boots.maxlen)
+        self.prefix_pair = None
 
     def reset(self):
         self.boots.clear()
         self.starts.clear()
         self.reports.clear()
+        self.prefix_pair = None
 
     def bootstrap(self, req, margin: int | None = None):
         peer = _peer(req)
@@ -52,6 +94,7 @@ class DecodeService:
 
     def propose(self, waiting, key, tokens_per_arrival: int):
         """Only pass an ordinary LPF head within the two windows' age budget."""
+        self.prefix_pair = None
         if (
             len(waiting) < 2
             or tokens_per_arrival <= 0
@@ -61,8 +104,6 @@ class DecodeService:
             return None
         gap = Counter(self.boots)
         gap.subtract(self.starts)
-        if len(gap) < 2:
-            return None
         reports = dict(self.reports)
         head = min(waiting, key=key)
         peer = _peer(head)
@@ -90,6 +131,14 @@ class DecodeService:
             if candidate <= limit and (best_rank is None or candidate < best_rank):
                 best = req
                 best_rank = candidate
+        # Keep the peer selected above, even when all requests share a peer.
+        selected = best if best is not None else head
+        margin = reports.get(_peer(selected))
+        if margin is not None and margin < 0:
+            faster = _prefer_shorter_transfer(waiting, selected, key, limit)
+            if faster is not selected:
+                self.prefix_pair = head.arrival_seq, faster.arrival_seq
+                best = faster
         if best is not None:
             return f"{_MARK}{head.arrival_seq}:{best.arrival_seq}"
         return None

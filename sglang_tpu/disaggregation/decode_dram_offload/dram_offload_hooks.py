@@ -599,6 +599,7 @@ def _choose_prefill_head(scheduler, extension, consensus):
             longest_prompt_key,
             get_schedule().lpf_yield_tokens_per_arrival,
         )
+        policy._pd_lpf_prefix_pair = extension.service.prefix_pair
         if key is not None:
             consensus[key] = False
     # A missed admission (e.g. no free row) expires on the next iteration.
@@ -611,6 +612,11 @@ def _calc_priority(upstream, policy, *args, **kwargs):
     if pair is not None:
         policy._pd_lpf_order = None
         if stage_service.apply(order, pair):
+            if pair == getattr(policy, "_pd_lpf_prefix_pair", None):
+                shorter = getattr(policy, "_pd_lpf_shorter", 0) + 1
+                policy._pd_lpf_shorter = shorter
+                if shorter == 1 or shorter % 64 == 0:
+                    logger.info("PP prefill shorter transfers selected: %d", shorter)
             count = getattr(policy, "_pd_lpf_served", 0) + 1
             policy._pd_lpf_served = count
             if count == 1 or count % 64 == 0:
