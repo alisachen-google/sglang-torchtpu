@@ -389,7 +389,7 @@ class StageLocalRestore:
         layout = self.exchange
         host = (slot.indices[:: self.page_size] // self.page_size).tolist()
         rank = self.pools.rank
-        read = write = upload = check = 0.0
+        read = write = upload = check = inflight_pack = 0.0
         stride = self.strip_pages
 
         def publish(pos, bank):
@@ -421,9 +421,24 @@ class StageLocalRestore:
                 layout.unpack(transfer._mgr, scratch, incoming)
                 packed = time.monotonic()
                 write += packed - start
-                self._wait(slot, transfer.load(scratch, dst))
-                landed = time.monotonic()
-                upload += landed - packed
+                event = transfer.load(scratch, dst)
+                issued = time.monotonic()
+                # Keep the current strip immutable through verification. The
+                # next bank holds other source bytes, independent of scratch.
+                # Do not return scratch or permit another DMA until this one
+                # settles, even when reading the next source fails.
+                try:
+                    if self.banks == 2 and pos + stride < len(pages):
+                        before = read
+                        publish(pos + stride, 1 - bank)
+                        inflight_pack += read - before
+                finally:
+                    waiting = time.monotonic()
+                    self._wait(slot, event)
+                    landed = time.monotonic()
+                # Measure dispatch plus the residual wait. The intervening
+                # interval can include a DMA that already completed.
+                upload += (issued - packed) + (landed - waiting)
                 if self.verify:
                     # Overwrite every byte first, so a no-op or partial readback
                     # cannot simply find the expected bytes left by the upload.
@@ -431,16 +446,18 @@ class StageLocalRestore:
                     self._wait(slot, transfer.backup(dst, scratch))
                     layout.unpack(transfer._mgr, scratch, incoming, check=True)
                     check += time.monotonic() - landed
-                # Publish the next strip in the same vote that releases the
-                # current one. Every rank owns its row and no peer can wrap
-                # to this bank until every reader has finished with it.
-                if self.banks == 2 and pos + stride < len(pages):
-                    publish(pos + stride, 1 - bank)
+                # Commit the next strip and release the current one together.
                 done = True
             finally:
                 if not self.vote.all(done) and done:
                     raise RuntimeError("peer failed to restore a FULL strip")
-        return {"read_s": read, "write_s": write, "upload_s": upload, "check_s": check}
+        return {
+            "read_s": read,
+            "write_s": write,
+            "upload_s": upload,
+            "check_s": check,
+            "inflight_pack_s": inflight_pack,
+        }
 
     @staticmethod
     def _wait(slot, event):
