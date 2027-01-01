@@ -67,6 +67,7 @@ def req(tokens, prefix=0, rid="r"):
         output_ids=[],
         prefix_len=prefix,
         num_matched_prefix_tokens=0,
+        load_back_prefix_len=0,
         full_untruncated_fill_ids=[0] * tokens,
         needs_host_load_back=lambda: False,
         extra_key=None,
@@ -372,6 +373,92 @@ def test_host_prefix_is_included_before_chunk_is_sized():
     with obj._request_budget(request):
         pass
     assert seen == [(16384, 16384)]
+
+
+@pytest.mark.parametrize("host", [0, 128])
+def test_window_restore_budgets_attention_without_crediting_the_prefix(host):
+    obj = adder()
+    request = req(32768, prefix=1024)
+    request.host_hit_length = host
+    request.needs_host_load_back = lambda: True
+    request.load_back_prefix_len = 24576
+    obj.cost.attn_ms_per_token_pair = 1e-8
+    obj.cost.target_ms = 11.25
+    with obj._request_budget(request) as cap:
+        assert cap == 4096
+        assert obj.rem_chunk_tokens == cap
+    assert request.prefix_len == 1024
+    assert request.host_hit_length == host
+    assert obj.rem_chunk_tokens == 16384
+    with obj._request_budget(request, include_pending_host_load=False) as cap:
+        assert cap > 4096
+
+
+@pytest.mark.parametrize(
+    "restored, projected, expected",
+    [
+        (24576, 2048, 2048),  # a smaller chunk when the window returns
+        (24576, 6144, 4096),  # never grant extra tokens on a prediction
+        (32760, 8, 4096),  # a complete tail does not shrink the fallback
+    ],
+)
+def test_pending_window_cost_only_limits_work(restored, projected, expected):
+    obj = adder()
+    request = req(32768)
+    request.needs_host_load_back = lambda: True
+    request.host_hit_length = 128
+    request.load_back_prefix_len = restored
+    obj.cost.chunk = lambda prefix, *args: projected if prefix == restored else 4096
+    with obj._request_budget(request) as cap:
+        assert cap == expected
+    request.needs_host_load_back = lambda: False
+    with obj._request_budget(request) as cap:
+        assert cap == 4096
+
+
+def test_window_restore_rechecks_schedule_capacity_for_minimum_chunk():
+    obj = adder()
+    obj.cost.schedule = (2048, 256, 256)
+    obj.step_schedule = 2048 - 128
+    request = req(32768)
+    request.needs_host_load_back = lambda: True
+    request.host_hit_length = 128
+    # Mixed decoder rows leave room for a short prefix but not a long one.
+    with obj._request_budget(request) as cap:
+        assert cap > 0
+    request.load_back_prefix_len = 24576
+    with obj._request_budget(request) as cap:
+        assert cap == 0
+    obj.step_schedule = 0
+    with obj._request_budget(request) as cap:
+        assert cap > 0
+
+
+def test_window_cost_does_not_change_match_counters_or_survive_a_rematch():
+    from array import array
+
+    from sglang.srt.mem_cache.base_prefix_cache import MatchResult
+    from sglang.srt.mem_cache.common import match_kv_cache
+
+    request = req(2048)
+    cache = Cache()
+    match = MatchResult(128, 1, 2, 2, host_hit_length=128, load_back_prefix_len=2048)
+    cache.match_prefix = lambda params: match
+    token_ids = array("q", request.origin_input_ids)
+    match_kv_cache(request, cache, token_ids)
+    assert request.load_back_prefix_len == 2047
+    assert request.prefix_len == 128
+    assert request.num_matched_prefix_tokens == 256
+    match = MatchResult(0, 0, 0, 0)
+    match_kv_cache(request, cache, token_ids)
+    assert request.load_back_prefix_len == 0
+    # Third-party and decode match providers may omit the optional field.
+    fields = match._asdict()
+    del fields["load_back_prefix_len"]
+    request.load_back_prefix_len = 512
+    match = NS(**fields)
+    match_kv_cache(request, cache, token_ids)
+    assert request.load_back_prefix_len == 0
 
 
 def test_new_partial_request_stops_admission(monkeypatch):

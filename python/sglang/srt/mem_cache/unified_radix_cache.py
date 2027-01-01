@@ -707,6 +707,7 @@ class UnifiedRadixCache(BasePrefixCache):
         same_params=["params"],
         same_results=[
             "result.full_kv_hit_length",
+            "result.load_back_prefix_len",
             "sorted(result.window_host_hit_lengths.items())",
         ],
     )

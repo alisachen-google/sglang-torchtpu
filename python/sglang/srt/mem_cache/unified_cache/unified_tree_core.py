@@ -1133,6 +1133,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         best_match_device_node = node
         best_match_device_value_len = 0
         full_kv_hit_length = 0
+        validated_len = 0
         action: Optional[CacheAction | ComponentAction] = None
         separate_device_match = self.enable_hicache
         if params.ignore_swa_kv_miss:
@@ -1150,11 +1151,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             return all([validator(node) for validator in validators])
 
         def _update_best_if_valid(node):
-            nonlocal best_match_node
+            nonlocal best_match_node, validated_len
             nonlocal best_match_device_value_len, best_match_device_node
             matched = _all_valid(validators, node)
             if matched:
                 best_match_node = node
+                validated_len = full_kv_hit_length
 
             if not separate_device_match:
                 if matched:
@@ -1206,6 +1208,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             action,
             last_visited_node_id=node.id if node is not self.root_node else None,
             device_validators=device_validators,
+            validated_len=validated_len,
         )
 
     def _describe_match_tail(
@@ -1329,6 +1332,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         action: Optional[CacheAction | ComponentAction],
         last_visited_node_id: Optional[NodeId],
         device_validators: tuple[Callable[[UnifiedTreeNode], bool], ...],
+        validated_len: int = 0,
     ) -> MatchResult:
         node_update = best_match_node
         for comp in self.components:
@@ -1376,8 +1380,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 value_chunks=value,
                 best_value_len=best_match_device_value_len,
             )
+        # The deepest FULL hit may lack a required window. Only the
+        # validated anchor can bound the prefix after a successful restore.
+        hidden = validated_len > result.device_prefix_len + result.host_hit_length
         # Expose only NodeIds outside TreeCore.
         return result._replace(
+            load_back_prefix_len=validated_len if hidden else 0,
             last_device_node=result.last_device_node.id,
             last_host_node=result.last_host_node.id,
             best_match_node=result.best_match_node.id,

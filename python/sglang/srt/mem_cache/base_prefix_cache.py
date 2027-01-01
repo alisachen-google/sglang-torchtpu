@@ -405,6 +405,10 @@ class MatchResult(NamedTuple):
     # the cache hands the match out (`with_window_hits_by_sub_pool`).
     window_host_hit_lengths: Mapping[ComponentType | str, int] = MappingProxyType({})
 
+    # Total prefix usable if the host restore succeeds, when it can
+    # reveal resident KV beyond the FULL host hits. Cost hint only.
+    load_back_prefix_len: int = 0
+
     def with_window_hits_by_sub_pool(
         self, sub_pool_of_slot: Callable[[ComponentType], str]
     ) -> MatchResult:
@@ -439,6 +443,7 @@ def zero_match_result(
         full_kv_hit_length=0,
         last_visited_node_id=None,
         full_device_match_len=None,
+        load_back_prefix_len=0,
     )
 
 

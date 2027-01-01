@@ -255,15 +255,7 @@ class TpuPipelinePrefillAdder(PrefillAdder):
         self.step_squares += tokens * tokens
         self.step_schedule += self.cost.pairs(tokens, prefix)
 
-    @contextmanager
-    def _request_budget(
-        self, req: Req, *, include_pending_host_load: bool = True
-    ) -> Iterator[int]:
-        original = self.rem_chunk_tokens
-        prefix = req.prefix_len
-        if include_pending_host_load and req.needs_host_load_back():
-            prefix += req.host_hit_length
-        remaining = len(req.full_untruncated_fill_ids) - prefix
+    def _chunk_cap(self, prefix: int, remaining: int) -> int:
         cap = self.cost.chunk(
             prefix,
             remaining,
@@ -277,7 +269,7 @@ class TpuPipelinePrefillAdder(PrefillAdder):
         if (
             cap < min(remaining, self.page_size)
             and not self.can_run_list
-            and original > 0
+            and self.rem_chunk_tokens > 0
         ):
             granule = min(remaining, self.cost.granularity)
             if (
@@ -292,6 +284,29 @@ class TpuPipelinePrefillAdder(PrefillAdder):
                     "reduce --chunked-prefill-size or --context-length."
                 )
             # Otherwise mixed decode rows hold the capacity; the request waits a step.
+        return cap
+
+    @contextmanager
+    def _request_budget(
+        self, req: Req, *, include_pending_host_load: bool = True
+    ) -> Iterator[int]:
+        original = self.rem_chunk_tokens
+        prefix = req.prefix_len
+        total = len(req.full_untruncated_fill_ids)
+        restored = 0
+        if include_pending_host_load and req.needs_host_load_back():
+            prefix += req.host_hit_length
+            restored = req.load_back_prefix_len
+        remaining = total - prefix
+        cap = self._chunk_cap(prefix, remaining)
+        if prefix < restored < total:
+            # Restoring a window can expose resident FULL pages. Charge
+            # attention for the deeper prefix without assuming the restore
+            # will succeed or increasing the ordinary admission budget.
+            tail = total - restored
+            projected = self._chunk_cap(restored, tail)
+            if projected < tail:
+                cap = min(cap, projected)
         # Admission reserves whole KV pages; the cost model counts query tokens.
         budget = (
             self.ceil_paged_tokens(cap)

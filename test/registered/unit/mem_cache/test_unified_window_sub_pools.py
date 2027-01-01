@@ -681,6 +681,43 @@ class TestThreeWindowTree(CustomTestCase):
         )
         return storage, cache
 
+    def test_window_restore_exposes_only_the_validated_prefix(self):
+        from sglang.srt.mem_cache.base_prefix_cache import (
+            InsertParams,
+            MatchPrefixParams,
+            zero_match_result,
+        )
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+
+        storage, cache = self._cache()
+        core = cache.tree_core
+        window = cache.window_slots()[0]
+        nodes = []
+        for length in (4, 8, 12):
+            key = RadixKey(array("q", range(length)))
+            cache.insert(
+                InsertParams(key=key, value=storage.allocator.alloc(length).clone())
+            )
+            match = cache.match_prefix(MatchPrefixParams(key=key))
+            nodes.append(core.node_by_id(match.last_device_node))
+        self.assertEqual(match.load_back_prefix_len, 0)
+
+        # FULL exists through 12. The middle window needs a host restore,
+        # and the last window has no backup, so only 8 is recoverable.
+        core.enable_hicache = True
+        middle = nodes[1].component_data[window]
+        middle.host_value, middle.value = middle.value, None
+        nodes[2].component_data[window].value = None
+        match = cache.match_prefix(MatchPrefixParams(key=key))
+        self.assertEqual(match.full_kv_hit_length, 12)
+        self.assertEqual(match.device_prefix_len, 4)
+        self.assertEqual(match.host_hit_length, 0)
+        self.assertEqual(sum(match.window_host_hit_lengths.values()), 4)
+        self.assertEqual(match.load_back_prefix_len, 8)
+        self.assertEqual(
+            zero_match_result(cache, match, extra_key=None).load_back_prefix_len, 0
+        )
+
     def test_each_window_slot_matches_locks_and_evicts_alone(self):
         from sglang.srt.mem_cache.base_prefix_cache import (
             EvictParams,
