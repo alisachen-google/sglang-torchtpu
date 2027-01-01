@@ -531,3 +531,98 @@ def test_auto_respects_disabled_priority_and_budget_paths(options):
     ):
         assert admit([request(8)], Ordered([a, b]), **opts)[0] == [a]
         assert a.decode_join_bypasses == 0
+
+
+def test_balance_only_the_floor_then_backfill_in_ready_order():
+    blocked, near, first, later = [request(n) for n in (40, 2, 7, 4)]
+    waiting = [blocked, near, first, later]
+    joined, _, _ = admit(
+        [request(18)],
+        waiting,
+        cap=3,
+        budget=33,
+        floor=2,
+        target=10,
+        row_cost=2,
+        bypasses=2,
+    )
+    # 18 + 2 brings the mean to 10. The first remaining fit costs
+    # 7 + 2 and uses all remaining credit, including the per-row cost.
+    assert joined == [near, first]
+    assert waiting == [blocked, near, first, later]
+    assert [r.decode_join_bypasses for r in waiting] == [2, 0, 0, 0]
+
+
+def test_floor_and_optional_rows_share_a_single_overtake_limit():
+    blocked, near, first, later = [request(n) for n in (60, 2, 7, 4)]
+    waiting = [blocked, near, first, later]
+    joined, _, _ = admit(
+        [request(18)],
+        waiting,
+        cap=4,
+        budget=40,
+        floor=2,
+        target=10,
+        bypasses=2,
+    )
+    # The remaining 13 tokens could fit the last request too, but
+    # the head already yielded once at the floor and once above it.
+    assert joined == [near, first]
+    assert blocked.decode_join_bypasses == 2
+    again, _, _ = admit(
+        [request(18)],
+        [blocked, later],
+        cap=2,
+        budget=40,
+        floor=2,
+        target=10,
+        bypasses=2,
+    )
+    assert again == [blocked]
+    assert blocked.decode_join_bypasses == 2
+
+
+@pytest.mark.parametrize("target", [-1, 0])
+def test_budgeted_floor_needs_an_explicit_positive_target(target):
+    waiting = [request(n) for n in (40, 2, 7)]
+    joined, _, _ = admit(
+        [request(18)],
+        waiting,
+        cap=3,
+        budget=22,
+        floor=2,
+        target=target,
+        bypasses=2,
+    )
+    assert joined == waiting[:1]
+    assert not any(r.decode_join_bypasses for r in waiting)
+
+
+def test_floor_never_reorders_health_or_restoring_rows():
+    a, b, c = [request(n) for n in (40, 2, 7)]
+    opts = dict(cap=3, budget=22, floor=2, target=10, bypasses=2)
+    probe = request(1, "HEALTH_CHECK_idle")
+    probe.health_check_admission_seq = 0
+    joined, _, retire = admit([request(18)], [a, b, c, probe], **opts)
+    assert joined == [a]
+    assert retire.call_args.args[1] is probe
+    for req in (a, b, c):
+        req.kv.restore_done_event = object()
+    joined, restore, _ = admit(
+        [request(18)], [a, b, c], ready={id(a), id(b), id(c)}, **opts
+    )
+    assert joined == [a]
+    assert restore.call_args.args[0] is a
+    assert not any(r.decode_join_bypasses for r in (a, b, c))
+
+
+def test_balance_recomputes_the_floor_as_rows_join():
+    a, b, c, d, e = [request(n) for n in (24, 4, 6, 11, 2)]
+    waiting = [a, b, c, d, e]
+    joined, _, _ = admit(
+        [request(15)], waiting, cap=4, budget=33, floor=3, target=10, bypasses=4
+    )
+    # The first two distances tie at 4 and 6. Ready order picks 4
+    # and the next desired length becomes 11. Only 2 fits above the floor.
+    assert joined == [b, d, e]
+    assert [r.decode_join_bypasses for r in waiting] == [3, 0, 2, 0, 0]
