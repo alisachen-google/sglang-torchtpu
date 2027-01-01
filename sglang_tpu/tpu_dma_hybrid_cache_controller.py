@@ -80,6 +80,21 @@ class BatchGateCounter(BatchDoneCounter):
         self.wait()
 
 
+class _TimedBatchGateCounter(BatchGateCounter):
+    """Measure occupied slots. Keep the original events and wait semantics."""
+
+    def update_producer(self) -> int:
+        index = (self.producer_index + 1) % self.num_counters
+        if self.events[index] is None:
+            return super().update_producer()
+        return cache_wait_diag.time_reload_gate("h2d_reuse", super().update_producer)
+
+    def wait(self) -> None:
+        if self.consumer_index < 0 or self.events[self.consumer_index] is None:
+            return super().wait()
+        return cache_wait_diag.time_reload_gate("h2d_gate", super().wait)
+
+
 class _FencedDeviceToHostEngine(L2TransferEngine):
     """The L2 engine for the unified cache's blocking backup, a host-only state
     checkpoint (SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT). The base engine's torch
@@ -154,7 +169,11 @@ class TpuDMAHybridCacheController(HybridCacheController):
         # re-register it on the device pool wrapper (SWAKVPool holds the
         # counter itself; its sub-pools carry None), so CompiledForwardShim's
         # whole-batch ``wait()`` resolves against the reload event.
-        self.layer_done_counter = BatchGateCounter()
+        self.layer_done_counter = (
+            _TimedBatchGateCounter()
+            if cache_wait_diag.reload_gate_metrics_enabled()
+            else BatchGateCounter()
+        )
         self.mem_pool_device.register_layer_transfer_counter(self.layer_done_counter)
         # A packed MTP draft pool's forward gates on its own counter; its pages
         # land in the same engine call as the target's.
