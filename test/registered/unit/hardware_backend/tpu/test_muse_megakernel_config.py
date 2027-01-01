@@ -1340,12 +1340,30 @@ def test_global_pair_chunks(count):
                 slot = (start + t) % ring
                 assert kv.pop(slot) == t
                 order.append(("pv", t))
+                return acc + (t,)
+
+            def refill(t):
+                # Both reads in a pair must complete before the first
+                # refill, including when the two slots wrap the ring.
+                base = t - t % 2
+                assert order[-2:] == [("pv", base), ("pv", base + 1)]
+                slot = (start + t) % ring
+                assert slot not in kv
+                scheduled.append(t)
                 if t < remaining:
                     kv[slot] = t + ring
                     issued.append(t)
-                return acc + (t,)
 
-            acc, left, right = _global_pair_chunks(count, qk, pv, ())
+            scheduled = []
+            acc, left, right = _global_pair_chunks(count, qk, pv, (), refill)
+            assert scheduled == list(range(count))
+            # No-inline path still uses exactly the same reductions.
+            assert (acc, left, right) == _global_pair_chunks(
+                count,
+                lambda t, a, b: ((a or ()) + (t + 2,), (b or ()) + (t + 2,)),
+                lambda t, c: c + (t,),
+                (),
+            )
             assert left == right == tuple(range(2, count + 2))
             assert acc == tuple(range(count))
             assert issued == list(range(remaining))
