@@ -586,9 +586,10 @@ def rpa_body(
             run_full_q = run_tile
 
             def run_tile(apply_mask):
-                partial_q = q_rows <= transposed.skip_pad_q_max_rows(
-                    cfgs, apply_mask=apply_mask
-                )
+                limit = transposed.skip_pad_q_max_rows(cfgs, apply_mask=apply_mask)
+                if not limit:
+                    return run_full_q(apply_mask=apply_mask)
+                partial_q = q_rows <= limit
                 pl.when(partial_q)(
                     lambda: run_full_q(apply_mask=apply_mask, q_rows=q_rows)
                 )

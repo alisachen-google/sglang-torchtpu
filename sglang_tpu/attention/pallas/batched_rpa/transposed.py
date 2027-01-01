@@ -109,7 +109,7 @@ def refresh_qt(
 # skip_pad_q's grouped tile runs its groups in a rolled loop, which costs more per row
 # than the unrolled full tile. Measured on v7x (16 q / 2 KV heads, head_dim 64): it lost
 # whenever a q block had only 2 groups (bq 512) or more than half of its groups were live.
-# Groups per q block for the grouped tile to be compiled at all.
+# Minimum groups for a rolled tile. Static slices need no such loop.
 SKIP_PAD_Q_MIN_GROUPS = 4
 # Most live groups, as a fraction of the block's, for a partial block to take it.
 SKIP_PAD_Q_MAX_LIVE_FRACTION = 0.5
@@ -126,22 +126,25 @@ def skip_group_tokens(cfgs: configs.RpaConfigs) -> int:
 
 
 def skips_pad_q(cfgs: configs.RpaConfigs) -> bool:
-    """Whether skip_pad_q compiles the grouped tile: enough groups per q block."""
+    """Use a rolled tile for large blocks or static ranges for clear global tiles."""
     groups = cfgs.bq_sz // skip_group_tokens(cfgs)
-    return cfgs.serve.skip_pad_q and groups >= SKIP_PAD_Q_MIN_GROUPS
+    return cfgs.serve.skip_pad_q and (
+        groups >= SKIP_PAD_Q_MIN_GROUPS
+        or (cfgs.serve.skip_full_tile_mask and _unrolled_group_tokens(cfgs) > 0)
+    )
 
 
 def _unrolled_group_tokens(cfgs: configs.RpaConfigs) -> int:
     """Static query ranges for a partial, unmasked global tile, or 0 to roll.
 
-    Split each of four groups in two. Bound the unrolled dot count and
+    Split each group in half for blocks with two or four groups. Bound the unrolled dot count and
     operand shapes to keep the partial path inside the instruction budget.
     Wider tiles and sliding windows retain the existing loop.
     """
     group = skip_group_tokens(cfgs)
     if (
         cfgs.model.sliding_window is not None
-        or cfgs.bq_sz != 4 * group
+        or cfgs.bq_sz not in (2 * group, 4 * group)
         or group % (2 * cfgs.bq_c_sz)
         or cfgs.bq_sz // cfgs.bq_c_sz * cfgs.model.num_kv_heads > 64
         or cfgs.bq_c_sz * cfgs.aligned_num_q_heads_per_kv_head > 256
@@ -159,6 +162,9 @@ def skip_pad_q_max_rows(cfgs: configs.RpaConfigs, *, apply_mask: bool = True) ->
         return cfgs.bq_sz - width
     group_tokens = skip_group_tokens(cfgs)
     groups = cfgs.bq_sz // group_tokens
+    if groups < SKIP_PAD_Q_MIN_GROUPS:
+        # On a small block only the unmasked static path can skip rows.
+        return 0
     return int(groups * SKIP_PAD_Q_MAX_LIVE_FRACTION) * group_tokens
 
 
