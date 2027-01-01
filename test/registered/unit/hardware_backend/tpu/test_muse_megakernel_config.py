@@ -4552,3 +4552,76 @@ def test_use_global_shallow_r80_to_r128_gates(q: int, n_req: int, want_shallow: 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize("requests", [4, 5, 6, 8])
+def test_remote_owner_pairs_only_group_end_fp4(requests):
+    from sglang_tpu.megakernels.muse_megakernel.decode.tp.tiled_moe import (
+        _remote_owner_pairs,
+    )
+
+    mk = _megakernel(expert_groups=ops.expert_groups_of(_KINDS, 15))
+    with tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256):
+        c = ops.MuseMegakernel.config(
+            mk,
+            rows=ops.step_rows(requests * 8, 8, mk.moe_mode),
+            q=8,
+            n_req=requests,
+            n_page_entries=requests * 4098,
+            page_size=256,
+            capture=(),
+            **_FP8_SAL,
+        ).validate()
+
+    def pairs(config=c, kind="fp4", block=True, pair_y=False):
+        return _remote_owner_pairs(config, kind, y_block=block, use_pair_y=pair_y)
+
+    assert pairs() == 3
+    assert not pairs(kind="fp8")
+    assert not pairs(block=False)
+    assert not pairs(pair_y=True)
+    for change in [
+        dict(y_send_group_end=False),
+        dict(tiled_vmem_pads=False),
+        dict(vec_route=False),
+        dict(tiled_vmem_y=0),
+        dict(qblock=0),
+        dict(expert_split=2),
+        dict(ex_pair=False),
+        dict(tp=4),
+        dict(coll_order="ring"),
+        dict(row_tile=0),
+        dict(rows=96),
+    ]:
+        assert not pairs(msgspec.structs.replace(c, **change))
+
+
+@pytest.mark.parametrize("pairs", [0, 3])
+def test_owner_groups_close_before_send(pairs):
+    import jax.numpy as jnp
+    from sglang_tpu.megakernels.muse_megakernel.decode.tp.tiled_attn import _owner_group
+    from sglang_tpu.megakernels.muse_megakernel.decode.tp.tiled_moe import (
+        _send_owner_group,
+    )
+
+    keys = np.asarray(_owner_group(jnp.arange(8, dtype=jnp.int32), pairs))
+    np.testing.assert_array_equal(keys, [0, 0, 1, 1, 2, 2, 3, 4] if pairs else range(8))
+    sent = []
+    for group in range(8 - pairs):
+
+        def send(key, enabled):
+            key = int(key)
+            assert 0 <= key < 8
+            if enabled:
+                assert keys[key] == group
+                sent.append(key)
+
+        end = _send_owner_group(jnp.int32(group), pairs, 8, send)
+        assert sent == list(range(int(end)))
+        # An expert may serve any subset of owners. It must have finished
+        # by the time we publish the first destination that uses it.
+        for mask in range(1, 256):
+            uses = [i for i in range(8) if mask & (1 << i)]
+            if any(i in sent for i in uses):
+                assert min(keys[uses]) <= group
+    assert sent == list(range(7))

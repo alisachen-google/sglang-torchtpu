@@ -57,11 +57,21 @@ from sglang_tpu.megakernels.muse_megakernel.common.trace import (
 from sglang_tpu.megakernels.muse_megakernel.decode.tp.ctx import KernelCtx
 
 
+def _owner_group(owner_key, remote_pairs: int):
+    """Coarsen adjacent remote send keys, leaving the partner and self last."""
+    if not remote_pairs:
+        return owner_key
+    return jnp.maximum(
+        jax.lax.shift_right_logical(owner_key, 1), owner_key - remote_pairs
+    )
+
+
 def route_tiled(
     k: KernelCtx,
     *,
     on_uniq_ready=None,
     async_dma=False,
+    remote_pairs: int = 0,
 ):
     """_route_table from ids_v row tile by row tile: per-expert counts and keys, then
 
@@ -76,6 +86,7 @@ def route_tiled(
             transferring into ``S["ids_s"]`` (SMEM). Lets the caller issue
             expert prologue DMAs ahead of ``route_perm``, ``pool_ag``, and
             ``ex_setup``.
+        remote_pairs: Number of leading pairs of owner blocks to route together.
         async_dma: When True, return the final ``route_v -> route_s`` async copy
             handle without waiting so the caller can overlap it with ``pool_ag``
             and ``ex_setup``.
@@ -136,7 +147,8 @@ def route_tiled(
             return (3 - jnp.bitwise_xor(r // (2 * Rc), me // 2)).astype(f32)
         if not y_block or use_pair_y:
             return jnp.zeros(r.shape, f32)
-        return k.y_owner_key(y_rank_of_block(r // Rc, chip_perm)).astype(f32)
+        owner_key = k.y_owner_key(y_rank_of_block(r // Rc, chip_perm))
+        return _owner_group(owner_key, remote_pairs).astype(f32)
 
     R_ct = 64 if R % 64 == 0 else (48 if R == 48 else (32 if R % 32 == 0 else RT))
 
