@@ -60,12 +60,49 @@ class TestDeviceLeaves(CustomTestCase):
     def hits(self):
         return [device_hit(self.cache, key) for key in self.keys]
 
+    def test_tiny_demand_on_a_sparse_tree(self):
+        self.fill(80, 1, 8)
+        self.assertEqual(self.evict(1), 8)
+        self.assertEqual(self.hits(), [80, 1, 0])
+        self.trace.emit.assert_called_once_with(
+            "decode_leaf_fit", need=1, target=7, oldest=80, selected=8
+        )
+
+    def test_many_small_leaves_keep_an_exact_match(self):
+        self.fill(80, 1, 8, *([1] * 20))
+        self.assertEqual(self.evict(1), 1)
+        self.assertEqual(self.hits()[:3], [80, 0, 8])
+
+    def test_the_target_cannot_extend_the_walk(self):
+        self.fill(4, 1, 80)
+        self.assertEqual(self.evict(1), 4)
+        self.assertEqual(self.hits(), [0, 1, 80])
+        self.trace.emit.assert_not_called()
+
+    def test_respect_a_larger_allocation_shortfall(self):
+        self.fill(80, 1, 8, 11)
+        goal = self.allocator.available_size() + 10
+        self.cache.evict_pool_shortfalls(KVDemand(full_tokens=goal))
+        self.assertEqual(self.hits(), [80, 1, 8, 0])
+        self.assertEqual(self.allocator.available_size(), goal + 1)
+
+    def test_never_budget_locked_memory(self):
+        self.fill(80, 24, 1, 8)
+        k = RadixKey(array("q", self.keys[0]))
+        hit = self.cache.match_prefix(MatchPrefixParams(key=k))
+        lock = self.cache.lock(hit.last_device_node)
+        try:
+            self.assertEqual(self.evict(1), 1)
+            self.assertEqual(self.hits(), [80, 24, 0, 8])
+        finally:
+            self.cache.unlock(lock)
+
     def test_only_the_remaining_demand_matters(self):
         self.fill(4, 20, 10, 6)
         self.assertEqual(self.evict(14), 14)
         self.assertEqual(self.hits(), [0, 20, 0, 6])
         self.trace.emit.assert_called_once_with(
-            "decode_leaf_fit", need=10, oldest=20, selected=10
+            "decode_leaf_fit", need=10, target=10, oldest=20, selected=10
         )
 
     def test_allocate_by_shortfall_instead_of_the_whole_walk_quota(self):
@@ -75,7 +112,7 @@ class TestDeviceLeaves(CustomTestCase):
         self.assertEqual(result.num_tokens_evicted, 4)
         self.assertEqual(self.allocator.available_size(), free + 4)
         self.trace.emit.assert_called_once_with(
-            "decode_leaf_fit", need=4, oldest=24, selected=4
+            "decode_leaf_fit", need=4, target=4, oldest=24, selected=4
         )
         self.assertEqual(self.hits(), [24, 0, 8])
         self.assertIsNone(self.extension.leaf_order.target)
