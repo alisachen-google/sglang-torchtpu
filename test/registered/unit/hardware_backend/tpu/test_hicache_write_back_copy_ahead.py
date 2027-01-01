@@ -23,7 +23,10 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.managers.cache_controller import HiCacheAck
-from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator import (
+    PagedTokenToKVPoolAllocator,
+    TokenToKVPoolAllocator,
+)
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
@@ -200,16 +203,19 @@ class _FakeRaidenController(TpuDMAHybridCacheController):
 def _build_cache(
     *,
     kv_size: int = 64,
+    page_size: int = 1,
     enable_session_radix_cache: bool = False,
     session_coverage_host_only: bool = False,
-) -> tuple[UnifiedRadixCache, TokenToKVPoolAllocator]:
-    set_global_server_args_for_scheduler(ServerArgs(model_path="dummy", page_size=1))
+) -> tuple[UnifiedRadixCache, TokenToKVPoolAllocator | PagedTokenToKVPoolAllocator]:
+    set_global_server_args_for_scheduler(
+        ServerArgs(model_path="dummy", page_size=page_size)
+    )
     req_to_token_pool = ReqToTokenPool(
         size=8, max_context_len=128, device="cpu", enable_memory_saver=False
     )
     kv_pool = MHATokenToKVPool(
         size=kv_size,
-        page_size=1,
+        page_size=page_size,
         dtype=torch.bfloat16,
         head_num=2,
         head_dim=64,
@@ -217,18 +223,23 @@ def _build_cache(
         device="cpu",
         enable_memory_saver=False,
     )
-    allocator = TokenToKVPoolAllocator(
+    kwargs = dict(
         size=kv_size,
         dtype=torch.bfloat16,
         device="cpu",
         kvcache=kv_pool,
         need_sort=False,
     )
+    allocator = (
+        TokenToKVPoolAllocator(**kwargs)
+        if page_size == 1
+        else PagedTokenToKVPoolAllocator(page_size=page_size, **kwargs)
+    )
     params = CacheInitParams(
         disable=False,
         req_to_token_pool=req_to_token_pool,
         token_to_kv_pool_allocator=allocator,
-        page_size=1,
+        page_size=page_size,
         tree_slots=tree_slots_of((FULL,)),
         tree_core_backend="python",
         enable_session_radix_cache=enable_session_radix_cache,
@@ -394,6 +405,148 @@ class TestWriteBackCopyAhead(CustomTestCase):
             receipt = cache.inc_host_lock_ref(child).to_dec_params()
             self.addCleanup(cache.dec_host_lock_ref, child, receipt)
         return cache, allocator, controller, parent, child
+
+    def test_paged_lru_evicts_backed_nodes_in_policy_order(self):
+        cache, allocator = _build_cache(page_size=4)
+        controller = _attach_write_back(cache, host_capacity=64, copy_ahead_tokens=8)
+        a, b, c = [_insert(cache, allocator, [k] * 8) for k in (1, 2, 3)]
+        self.assertTrue(cache.components[FULL].prefer_settled_writes)
+        for x in (c, b):
+            self.assertTrue(cache.backup_node_for_write_back(x))
+        controller.waits.clear()
+        free = allocator.available_size()
+        self.assertEqual(cache.evict(EvictParams(num_tokens=8)).num_tokens_evicted, 8)
+        self.assertEqual(allocator.available_size(), free + 8)
+        self.assertTrue(_node(cache, b).evicted)
+        self.assertFalse(_node(cache, a).evicted or _node(cache, c).evicted)
+        self.assertEqual(controller.waits, [])
+        self.assertEqual(cache.evict(EvictParams(num_tokens=8)).num_tokens_evicted, 8)
+        self.assertTrue(_node(cache, c).evicted)
+        self.assertEqual(controller.waits, [])
+
+    def test_paged_copy_looks_past_a_settled_victim(self):
+        cache, allocator = _build_cache(page_size=4)
+        controller = _attach_write_back(cache, host_capacity=64, copy_ahead_tokens=8)
+        first, second, third = [_insert(cache, allocator, [k] * 8) for k in (1, 2, 3)]
+        self.assertTrue(cache.backup_node_for_write_back(first))
+        controller.waits.clear()
+        cache.check_hicache_events()
+        self.assertEqual(set(cache.ongoing_write_through), {second})
+        self.assertEqual(cache._write_back_copy_ahead.num_tokens, 8)
+        self.assertEqual(cache.evict(EvictParams(num_tokens=8)).num_tokens_evicted, 8)
+        self.assertTrue(_node(cache, first).evicted)
+        self.assertEqual(controller.waits, [])
+        self.assertEqual(set(cache.ongoing_write_through), {second})
+        controller.land_all()
+        cache.check_hicache_events()
+        self.assertEqual(set(cache.ongoing_write_through), {third})
+        self.assertTrue(_node(cache, second).backuped)
+
+    def test_window_or_pending_state_does_not_get_a_free_priority(self):
+        cache, allocator = _build_swa_cache(sliding_window_size=8)
+        _attach_write_back(
+            cache, host_capacity=64, swa_host_capacity=64, copy_ahead_tokens=8
+        )
+        full = cache.components[FULL]
+        # Exercise the ordering on this fixture's one-token pages too.
+        full.prefer_settled_writes = True
+        a, b = [_insert(cache, allocator, [k] * 8) for k in (1, 2)]
+        self.assertTrue(cache.backup_node_for_write_back(b))
+        x, y = _node(cache, a), _node(cache, b)
+        key = full._device_eviction_key
+        self.assertLess(key(y), key(x))
+        self.assertGreater(full._copy_ahead_key(y), full._copy_ahead_key(x))
+        self.assertIsNotNone(y.component_data[SWA].host_value)
+        for obj, attr, val in (
+            (y.component_data[SWA], "host_value", None),
+            (y, "write_through_pending_id", a),
+            (y, "load_back_pending_id", a),
+            (y, "write_back_queued", True),
+        ):
+            with self.subTest(attr=attr), patch.object(obj, attr, val):
+                self.assertLess(key(x), key(y))
+                self.assertLess(full._copy_ahead_key(x), full._copy_ahead_key(y))
+        with patch.object(cache.tree_core, "keeps_full_host_duplicates", True):
+            self.assertLess(key(x), key(y))
+
+    def test_demand_still_checks_locks_and_host_reclaim(self):
+        for reclaim in (False, True):
+            with self.subTest(reclaim=reclaim):
+                cache, allocator = _build_cache(page_size=4)
+                controller = _attach_write_back(
+                    cache, host_capacity=64, copy_ahead_tokens=8
+                )
+                older, ready = [_insert(cache, allocator, [k] * 8) for k in (1, 2)]
+                self.assertTrue(cache.backup_node_for_write_back(ready))
+                controller.waits.clear()
+                if reclaim:
+                    self.assertEqual(cache.evict_host(8), 8)
+                    self.assertFalse(_node(cache, ready).backuped)
+                else:
+                    lock = cache.inc_lock_ref(ready).to_dec_params()
+                    self.addCleanup(cache.dec_lock_ref, ready, lock)
+                self.assertEqual(
+                    cache.evict(EvictParams(num_tokens=8)).num_tokens_evicted, 8
+                )
+                self.assertTrue(_node(cache, older).evicted)
+                self.assertFalse(_node(cache, ready).evicted)
+                self.assertEqual(len(controller.waits), 1)
+
+    def test_paged_eviction_uses_shared_ack_state_not_local_readiness(self):
+        relay = _Relay()
+        stages = []
+        for rank in range(3):
+            cache, allocator = _build_cache(page_size=4)
+            c = _attach_write_back(cache, host_capacity=64, copy_ahead_tokens=8)
+            relay.join(cache, rank=rank, size=3)
+            a, b = [_insert(cache, allocator, [k] * 8) for k in (1, 2)]
+            self.assertTrue(cache.backup_node_for_write_back(b))
+            c.waits.clear()
+            cache.check_hicache_events()
+            if rank != 0:
+                c.land_all()
+            stages.append((cache, c, a, b))
+        for cache, c, a, b in stages:
+            cache.check_hicache_events()
+            self.assertEqual(set(cache.ongoing_write_through), {a})
+            self.assertEqual(
+                cache.evict(EvictParams(num_tokens=8)).num_tokens_evicted, 8
+            )
+            self.assertTrue(_node(cache, b).evicted)
+            self.assertFalse(_node(cache, a).evicted)
+            self.assertEqual(c.waits, [])
+
+    def test_paged_order_preserves_device_session_coverage(self):
+        for host_only in (False, True):
+            with self.subTest(host_only=host_only):
+                cache, _ = _build_cache(
+                    page_size=4,
+                    enable_session_radix_cache=True,
+                    session_coverage_host_only=host_only,
+                )
+                _attach_write_back(cache, host_capacity=64, copy_ahead_tokens=8)
+                self.assertEqual(
+                    cache.components[FULL].prefer_settled_writes, host_only
+                )
+
+    def test_paged_order_skips_free_ahead_and_non_lru(self):
+        from sglang.srt.mem_cache.evict_policy import LFUStrategy
+
+        cache, allocator = _build_cache(page_size=4)
+        _attach_write_back(cache, host_capacity=64, copy_ahead_tokens=8)
+        self.assertTrue(cache.components[FULL].prefer_settled_writes)
+        for reserve, policy in (
+            (8, cache.tree_core.eviction_strategy),
+            (0, LFUStrategy()),
+        ):
+            with (
+                self.subTest(reserve=reserve),
+                patch.object(cache.tree_core, "eviction_strategy", policy),
+            ):
+                cache._write_back_copy_ahead = WriteBackCopyAhead(
+                    cache=cache, copy_ahead_tokens=8, free_ahead_tokens=reserve
+                )
+                self.assertFalse(cache.components[FULL].prefer_settled_writes)
 
     def test_blocked_full_write_back_demotes_only_requested_tail_after_ack(self):
         for ahead in (0, 8):
