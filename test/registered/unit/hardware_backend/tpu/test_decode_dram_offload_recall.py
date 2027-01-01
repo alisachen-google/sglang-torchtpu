@@ -23,7 +23,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
-from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertParams
 from sglang.srt.mem_cache.hicache_storage import PoolName, SidecarPoolSpec
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
@@ -1276,6 +1276,33 @@ class TestPushThenRecallBetweenTwoEngines(CustomTestCase):
 class TestHybridWindowTravelsWithTheBranch(TestPushThenRecallBetweenTwoEngines):
     """A hybrid sliding-window model moves the window that ends where the
     branch ends, through the SWA host pools, with the full pages."""
+
+    def test_offer_becomes_redundant_after_the_first_coverage_check(self):
+        page = HYBRID_PAGE
+        p = self._engine(
+            prefill_manager(), hybrid_cache(window=2 * page), page_size=page
+        )
+        puller = PrefillDramPrefixPuller(p.ctx)
+        tokens = list(range(4 * page))
+        req = pushed_req(room=ROOM, tokens=tokens + [len(tokens)])
+        self.assertEqual(puller._local_covered_pages(req), 0)
+
+        # While waiting for the offer, another request populated the tree.
+        # Under pressure only the first half remains, with FULL on device
+        # and the window on host. The original coverage vote is stale.
+        p.cache.insert(
+            InsertParams(
+                key=RadixKey(array("q", tokens)),
+                value=torch.arange(1, len(tokens) + 1),
+            )
+        )
+        sub_pool = p.cache.window_sub_pool_of_slot(ComponentType.SWA)
+        p.cache.evict(EvictParams(window_num_tokens={sub_pool: len(tokens)}))
+        p.cache.check_hicache_events()
+        p.cache.evict_host(len(tokens), FULL)
+        puller._offered[ROOM] = ([0, 1], [0, 1])
+        self.assertIsNone(puller._propose_pull(req))
+        self.assertEqual(puller.stats["skipped_local_host"], 1)
 
     def test_hybrid_window_over_a_held_window_returns_its_pages(self):
         """A branch that returns one page longer brings a window that overlaps

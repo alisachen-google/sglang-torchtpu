@@ -40,6 +40,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
     offer_limit,
     prefix_radix_key,
     reclaim_full_host_duplicates,
+    resumable_prefix_len,
     unlock_host_path,
 )
 from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
@@ -325,7 +326,7 @@ class PrefillDramPrefixPuller:
         match = self._cache.match_prefix(MatchPrefixParams(key=key))
         # Reuse the part of the prefix this engine already holds in host RAM.
         node, have, have_indices = host_backed_prefix(self._cache, key, tokens, page)
-        covered = match.device_prefix_len + match.host_hit_length >= tokens
+        own = resumable_prefix_len(self._cache, match)
         if self._tracer is not None:
             self._trace(
                 "recall_eval",
@@ -333,9 +334,10 @@ class PrefillDramPrefixPuller:
                 offered=tokens,
                 device=match.device_prefix_len,
                 host=match.host_hit_length,
+                resumable=own,
                 host_whole=have,
             )
-        if covered or (have >= tokens and not swa_blocks):
+        if own >= tokens or (have >= tokens and not swa_blocks):
             self.stats["skipped_local_host"] += 1
             self._trace("recall_decision", room, pages=len(blocks), decision="held")
             return None

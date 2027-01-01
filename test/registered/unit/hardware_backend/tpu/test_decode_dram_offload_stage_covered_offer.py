@@ -12,8 +12,14 @@ from array import array
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch
+
 from sglang.srt.disaggregation.base.conn import KVPoll
-from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+from sglang.srt.mem_cache.base_prefix_cache import (
+    EvictParams,
+    InsertParams,
+    MatchPrefixParams,
+)
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -588,6 +594,46 @@ class TestAHybridModel(_PairCase):
         self._leaves(pair)
         self._nothing_left(pair)
         self.assertEqual((landing.store.used_pages, landing.store.used_windows), (4, 1))
+
+    def test_resident_full_resumes_with_a_host_window_only_up_to_that_window(self):
+        page, window = self.PAGE, self.WINDOW
+        pair = _Pair(self, lambda: hybrid_cache(window=window), page_size=page)
+        tokens = list(range(4 * page))
+        pair.request(7, tokens + [len(tokens)])
+        for stage in pair.stages:
+            cache = stage.cache
+            key = RadixKey(array("q", tokens))
+            slots = torch.arange(1, len(tokens) + 1)
+            cache.insert(InsertParams(key=key, value=slots))
+
+            # Back up both windows, then drop the host FULL copies. The
+            # first half stays on device with only its window on the host.
+            sub_pool = cache.window_sub_pool_of_slot(ComponentType.SWA)
+            cache.evict(EvictParams(window_num_tokens={sub_pool: len(tokens)}))
+            cache.check_hicache_events()
+            cache.evict_host(len(tokens), FULL)
+
+            # Add a FULL-only suffix. The walk reaches four pages, but
+            # only the two-page prefix has a complete resumable window.
+            cache.insert(
+                InsertParams(
+                    key=key,
+                    value=slots,
+                    prev_prefix_len=window,
+                    component_evicted_seqlens={ComponentType.SWA: len(tokens)},
+                )
+            )
+            hit = cache.match_prefix(MatchPrefixParams(key=key))
+            self.assertEqual(hit.device_prefix_len, 0)
+            self.assertEqual(hit.host_hit_length, 0)
+            self.assertEqual(hit.window_host_hit_lengths[sub_pool], window)
+            self.assertEqual(hit.full_kv_hit_length, len(tokens))
+
+            recall = stage.extension.recall
+            self.assertEqual(recall.covered(7), 2)
+            self.assertFalse(recall.lacks(7, 2))
+            self.assertTrue(recall.lacks(7, 4))
+            self.assertEqual(stage.swa_host.transfer.reads, {})
 
     def test_full_pages_without_their_window_do_not_cover_the_offer(self):
         """The prefill holds every full page of the offered prefix and lost

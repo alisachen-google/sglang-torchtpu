@@ -13,7 +13,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import torch
 
-from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams, MatchResult
 from sglang.srt.mem_cache.common import page_align_floor
 from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
@@ -46,6 +46,30 @@ def offer_limit(*, req: Any, page_size: int) -> int:
     return page_align_floor(len(req.origin_input_ids) - 1, page_size)
 
 
+def resumable_prefix_len(cache: Any, match: MatchResult) -> int:
+    """Prefix covered by this engine's tiers at the time of the match.
+
+    A host-only window can make resident FULL pages usable. Those pages
+    are in neither the device-only match nor the count of FULL host hits.
+    Count up to the boundary accepted by all components. A longer FULL
+    path by itself says nothing about the window at its end.
+    """
+    known = match.device_prefix_len + match.host_hit_length
+    if known >= match.full_kv_hit_length or not any(
+        match.window_host_hit_lengths.values()
+    ):
+        return known
+    if (
+        match.last_visited_node_id is not None
+        and match.best_match_node == match.last_visited_node_id
+    ):
+        return match.full_kv_hit_length
+    # An earlier window was usable. Count logical keys, without another
+    # lookup (which can split nodes and refresh eviction order).
+    anchor = cache.tree_core.node_by_id(match.best_match_node)
+    return sum(len(node.key) for node in _path_to_root(cache, anchor))
+
+
 def covered_pages(cache: Any, *, req: Any, page_size: int) -> int:
     """The prompt pages the request resumes from without a recall: this
     engine's device and host match up to the longest prefix a decode can
@@ -57,7 +81,7 @@ def covered_pages(cache: Any, *, req: Any, page_size: int) -> int:
         return 0
     key = prefix_radix_key(req=req, num_tokens=tokens)
     match = cache.match_prefix(MatchPrefixParams(key=key))
-    return (match.device_prefix_len + match.host_hit_length) // page_size
+    return resumable_prefix_len(cache, match) // page_size
 
 
 def _path_to_root(cache: Any, node: Any) -> Iterator[Any]:
