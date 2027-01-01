@@ -942,8 +942,10 @@ class Envs:
     SGLANG_DECODE_JOIN_ROW_COST_TOKENS = EnvInt(0)
     # With no prompt budget, use immutable input lengths to balance the
     # mean context per running stream. Requires a positive bypass limit.
-    # Zero disables balancing. The target never withholds capacity.
-    SGLANG_DECODE_JOIN_TARGET_TOKENS_PER_REQUEST = EnvInt(0)
+    # With a positive bypass limit, -1 learns the occupied-row mean for LPF.
+    # Zero disables balancing. A positive value sets a fixed target.
+    # No setting of this target withholds a running slot.
+    SGLANG_DECODE_JOIN_TARGET_TOKENS_PER_REQUEST = EnvInt(-1)
     # For prompt budgets and balancing, limit both the number of ready
     # rows a user can pass and the number of times each can be passed.
     # Zero preserves strict ready order. Explicit priorities take precedence.
