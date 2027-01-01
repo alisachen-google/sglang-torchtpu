@@ -178,9 +178,12 @@ def storage_prefetch_end(
 
 
 def touch_waiting_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
-    tree_cache.touch_prefix(
-        _req_radix_key(tree_cache, req, req.origin_input_ids + req.output_ids)
-    )
+    # A recency walk consumes the key synchronously. Avoid copying a long
+    # prompt just to append an empty output buffer on first admission.
+    tokens = req.origin_input_ids
+    if req.output_ids:
+        tokens = tokens + req.output_ids
+    tree_cache.touch_prefix(_req_radix_key(tree_cache, req, tokens))
 
 
 def match_kv_cache(
