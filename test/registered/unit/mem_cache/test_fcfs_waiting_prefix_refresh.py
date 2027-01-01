@@ -1,10 +1,12 @@
 import time
 import unittest
 from array import array
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
+from sglang.srt.managers import schedule_policy as sched
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.schedule_policy import SchedulePolicy
 from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
@@ -34,7 +36,9 @@ class TestFcfsWaitingPrefixRefresh(CustomTestCase):
         self.addCleanup(reset_context)
         torch.set_default_device(None)
 
-    def _run_and_evict_one_prefix(self, eviction_policy, second_refresh_time=None):
+    def _run_and_evict_one_prefix(
+        self, eviction_policy, second_refresh_time=None, bootstrap=False
+    ):
         kv_cache = MHATokenToKVPool(
             size=16,
             page_size=1,
@@ -88,7 +92,16 @@ class TestFcfsWaitingPrefixRefresh(CustomTestCase):
         with patch("sglang.srt.managers.schedule_policy.time", create=True) as clock:
             clock.monotonic.return_value = 100.0
             queue = policy.calc_priority(queue)
-            if second_refresh_time is not None:
+            if bootstrap:
+                cache.touch_prefix(RadixKey(array("q", NEWER_PREFIX)))
+                queue[0].arrival_seq = 0
+                with patch.object(
+                    sched,
+                    "get_disagg",
+                    return_value=SimpleNamespace(disaggregation_mode="prefill"),
+                ):
+                    policy.calc_priority(queue[1:], bootstrap_queue=queue[:1])
+            elif second_refresh_time is not None:
                 cache.touch_prefix(RadixKey(array("q", NEWER_PREFIX)))
                 clock.monotonic.return_value = second_refresh_time
                 queue = policy.calc_priority(queue)
@@ -106,6 +119,12 @@ class TestFcfsWaitingPrefixRefresh(CustomTestCase):
             with self.subTest(policy=policy):
                 self.assertEqual(self._run_and_evict_one_prefix(policy), [4, 0])
 
+    def test_bootstrap_arrival_protects_a_cached_prefix_before_next_pass(self):
+        self.assertEqual(self._run_and_evict_one_prefix("lru", bootstrap=True), [4, 0])
+        self.assertEqual(
+            self._run_and_evict_one_prefix("state_cost", bootstrap=True), [0, 4]
+        )
+
     def test_rank_local_clock_does_not_change_eviction(self):
         before_interval = self._run_and_evict_one_prefix("lru", 100.49)
         after_interval = self._run_and_evict_one_prefix("lru", 100.51)
@@ -115,6 +134,83 @@ class TestFcfsWaitingPrefixRefresh(CustomTestCase):
     def test_mru_keeps_plain_order(self):
         # MRU evicts the most recent first, so a refresh would invert its intent.
         self.assertEqual(self._run_and_evict_one_prefix("mru"), [4, 0])
+
+
+class TestBootstrapArrivalRefresh(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy"), role="test")
+        self.cache = RadixCache.create_simulated()
+        self.policy = SchedulePolicy("fcfs", self.cache, False, False, False)
+        self.disagg = SimpleNamespace(disaggregation_mode="prefill")
+        self.memory = SimpleNamespace(radix_eviction_policy="lru")
+        self.touched = []
+        self.enterContext(patch.object(sched, "get_disagg", return_value=self.disagg))
+        self.enterContext(patch.object(sched, "get_memory", return_value=self.memory))
+        self.enterContext(
+            patch.object(
+                sched,
+                "touch_waiting_prefix",
+                new=lambda req, cache: self.touched.append(req.arrival_seq),
+            )
+        )
+        self.enterContext(
+            sched.envs.SGLANG_ENABLE_WAITING_PREFIX_REFRESH.override(True)
+        )
+
+    def check_refresh(self, bootstrap, expected, waiting=()):
+        def rows(seqs):
+            return [SimpleNamespace(arrival_seq=i) for i in seqs]
+
+        self.touched.clear()
+        requests = rows(waiting)
+        self.assertEqual(
+            self.policy.calc_priority(requests, bootstrap_queue=rows(bootstrap)),
+            requests,
+        )
+        self.assertEqual(self.touched, expected)
+
+    def test_only_new_rows_between_full_passes(self):
+        with patch.object(sched, "WAITING_PREFIX_REFRESH_INTERVAL", 4):
+            self.check_refresh([0, 1], [1, 0, 9, 8], [8, 9])
+            self.check_refresh([0, 1, 2, 3], [3, 2], [8, 9])
+            self.check_refresh([3, 2, 0, None], [])
+            self.check_refresh([2, 0, None], [])
+            self.check_refresh([0, None], [None, 0, 9, 8], [8, 9])
+
+    def test_cap_exposes_rows_without_reading_the_tail(self):
+        with sched.envs.SGLANG_WAITING_PREFIX_REFRESH_BOOTSTRAP_MAX.override(2):
+            queue = iter(SimpleNamespace(arrival_seq=i) for i in (4, 7, 2))
+            self.policy.calc_priority([], bootstrap_queue=queue)
+            self.assertEqual(self.touched, [7, 4])
+            self.assertEqual(next(queue).arrival_seq, 2)
+            self.check_refresh([7, 2, 8], [2])
+            self.check_refresh([], [])
+            self.check_refresh([7], [7])
+            self.assertEqual(self.policy._bootstrap_arrivals, {7})
+
+    def test_disabled_and_ineligible_paths(self):
+        with sched.envs.SGLANG_WAITING_PREFIX_REFRESH_BOOTSTRAP_MAX.override(0):
+            self.check_refresh([0], [9], [9])
+        with sched.envs.SGLANG_ENABLE_WAITING_PREFIX_REFRESH.override(False):
+            self.check_refresh([1], [], [9])
+        self.disagg.disaggregation_mode = "decode"
+        self.check_refresh([2], [], [9])
+        self.disagg.disaggregation_mode = "prefill"
+        for eviction in ("mru", "fifo", "joint_lru", "state_cost"):
+            self.memory.radix_eviction_policy = eviction
+            self.check_refresh([3], [], [9])
+        self.memory.radix_eviction_policy = "lru"
+        with patch.object(self.cache, "supports_prefix_sharing", return_value=False):
+            self.check_refresh([4], [])
+        with patch.object(self.cache, "supports_fast_match_prefix", return_value=True):
+            self.check_refresh([5], [])
+        self.policy._touch_waiting_prefixes(
+            sched.CacheAwarePolicy.LPM, [], [SimpleNamespace(arrival_seq=6)]
+        )
+        self.assertEqual(self.touched, [])
+        self.check_refresh([0], [0])
 
 
 if __name__ == "__main__":

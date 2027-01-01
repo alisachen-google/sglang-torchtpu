@@ -47,6 +47,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import lru_cache
+from itertools import islice
 from typing import (
     TYPE_CHECKING,
     Callable,
@@ -324,6 +325,7 @@ class SchedulePolicy:
         self.shortest_prefill_aging_factor = shortest_prefill_aging_factor
         self._shortest_prefill_calls = 0
         self._waiting_prefix_refresh_calls = 0
+        self._bootstrap_arrivals: Set[int] = set()
 
         # It is used to find the matching prefix for in-batch prefix caching.
         self.waiting_queue_radix_tree = RadixCache.create_simulated()
@@ -566,12 +568,14 @@ class SchedulePolicy:
         # Head last, so LRU evicts in reverse admission order; cache-aware policies
         # already touch while matching, and other eviction strategies ignore recency.
         bootstrap_max = envs.SGLANG_WAITING_PREFIX_REFRESH_BOOTSTRAP_MAX.get()
+        if self._bootstrap_arrivals and (not bootstrap_queue or bootstrap_max <= 0):
+            self._bootstrap_arrivals.clear()
         if (
             isinstance(policy, CacheAwarePolicy)
             or not (waiting_queue or (bootstrap_queue and bootstrap_max > 0))
             or not envs.SGLANG_ENABLE_WAITING_PREFIX_REFRESH.get()
-            or get_disagg().disaggregation_mode == "decode"
-            or get_memory().radix_eviction_policy.lower()
+            or (mode := get_disagg().disaggregation_mode) == "decode"
+            or (eviction := get_memory().radix_eviction_policy.lower())
             not in ("lru", "joint_lru", "state_cost")
             or self.tree_cache.supports_fast_match_prefix()
             or not self.tree_cache.supports_prefix_sharing()
@@ -581,13 +585,33 @@ class SchedulePolicy:
             self._waiting_prefix_refresh_calls % WAITING_PREFIX_REFRESH_INTERVAL == 0
         )
         self._waiting_prefix_refresh_calls += 1
-        if not refresh:
-            return
-        # Bootstrap-queued requests run after the waiting queue, so touch them first.
-        for r in reversed(list(bootstrap_queue)[:bootstrap_max]):
-            touch_waiting_prefix(r, self.tree_cache)
-        for r in reversed(waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]):
-            touch_waiting_prefix(r, self.tree_cache)
+        # A short stay in bootstrap can fall entirely between periodic passes.
+        # Keep scheduler sequence numbers, never requests or rank-local times.
+        # Consider only the capped window, including rows exposed as it advances.
+        if bootstrap_queue and bootstrap_max > 0:
+            window = islice(bootstrap_queue, bootstrap_max)
+            if mode == "prefill" and eviction == "lru":
+                visible = set()
+                pending = []
+                for req in window:
+                    seq = req.arrival_seq
+                    if seq is not None:
+                        visible.add(seq)
+                    if refresh or (
+                        seq is not None and seq not in self._bootstrap_arrivals
+                    ):
+                        pending.append(req)
+                self._bootstrap_arrivals = visible
+            elif refresh:
+                pending = list(window)
+            else:
+                return
+            # Waiting requests are admitted first, so give them the last touch.
+            for req in reversed(pending):
+                touch_waiting_prefix(req, self.tree_cache)
+        if refresh:
+            for req in reversed(waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]):
+                touch_waiting_prefix(req, self.tree_cache)
 
     def _determine_active_policy(self, waiting_queue: List[Req]) -> Policy:
         if (
