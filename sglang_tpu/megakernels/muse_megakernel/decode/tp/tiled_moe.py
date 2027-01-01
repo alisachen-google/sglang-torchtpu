@@ -295,13 +295,13 @@ def expert_io_tiled(k: KernelCtx, l, kind, n_u, *, uniq_early=None, before_slot4
         for_layer_experts_flat, l, kind, layer_ex, kind_layers, group_lo
     )
 
-    def issue_one_direct(t, sl, cond=None):
-        """Issue all four slabs of distinct expert ``t`` into ``sl`` when ``t < n_u`` (and ``cond``)."""
+    def issue_one_direct(t, sl, cond=None, *, j_parts=(0, 1, 2, 3)):
+        """Issue selected slabs of expert ``t`` into ``sl`` under the tail guard."""
         e = rget("uniq", jnp.minimum(t, jnp.maximum(n_u - 1, 0)))
         t_ok = (t < n_u) if cond is None else ((t < n_u) & cond)
 
         def _leaf1(refs, off):
-            for j in range(4):
+            for j in j_parts:
                 slab_copy(refs, off, e, sl, j).start()
 
         if flat_layer:
@@ -3133,7 +3133,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
         Stages both ``A.w2`` and ``B.w2`` f32 outputs into disjoint ``S["acc"]`` slices
         (``[0:16]`` for ``A``, ``[16:32]`` for ``B``) sequentially (retiring ``sl0``
-        immediately after ``A.w2`` and ``sl1`` immediately after ``B.w2``), and defers
+        in two phases and retiring ``sl1`` the same way), and defers
         both ``pack + scatter`` stages into the next iteration's ``A.w13`` and ``B.w13``
         windows inside a single hot basic block (keeping both ``wait_expert`` calls
         together at loop entry so the compiler emits one 768-push chain and one MXU
@@ -3202,7 +3202,12 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     yp_pb = _pack_y_staged_f32(b_01, b_23, He, pb_amax, c)
                     _scatter_p4(yp_pb, pb_off, pb_cnt)
                     hs_b = _w13_4(sl1, off_b, cnt_b)
-                    # 3. Sequential A.w2 -> immediate sl0 retirement.
+                    # Both W13 reads are complete. Refill their gates, up
+                    # projections and scales together, before either W2 dot.
+                    # The slot's existing semaphore covers all four slabs.
+                    issue_one_direct(i + nslot, sl0, j_parts=(0, 1))
+                    issue_one_direct(i + nslot + 1, sl1, j_parts=(0, 1))
+                    # 3. A.w2 -> retire the W2 half of sl0.
                     amax_a = _fp4_qblock_w2_stage_f32(
                         hs_a,
                         W2.at[sl0],
@@ -3214,8 +3219,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         c.qblock,
                         compute_amax=bool(c.y_quant),
                     )
-                    issue_one_direct(i + nslot, sl0)
-                    # 4. Sequential B.w2 -> immediate sl1 retirement.
+                    issue_one_direct(i + nslot, sl0, j_parts=(2, 3))
+                    # 4. B.w2 -> retire the W2 half of sl1.
                     amax_b = _fp4_qblock_w2_stage_f32(
                         hs_b,
                         W2.at[sl1],
@@ -3227,7 +3232,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         c.qblock,
                         compute_amax=bool(c.y_quant),
                     )
-                    issue_one_direct(i + nslot + 1, sl1)
+                    issue_one_direct(i + nslot + 1, sl1, j_parts=(2, 3))
                 next_amax_a = amax_a if c.y_quant else jnp.int32(0)
                 next_amax_b = amax_b if c.y_quant else jnp.int32(0)
                 return (

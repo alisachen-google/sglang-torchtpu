@@ -1996,6 +1996,80 @@ class TestMuseMegakernelWaves2To4Bs8To16:
         assert err_f32 < 1e-4
 
 
+@pytest.mark.parametrize("n_req", [4, 5])
+def test_pipelined_expert_slab_refill(n_req):
+    """Both refill phases use the same slot and skip a missing tail partner."""
+    from sglang_tpu.megakernels.muse_megakernel.decode.tp import tiled_moe as tm
+
+    mk = _megakernel(expert_groups=ops.expert_groups_of(_KINDS, 15))
+    with (
+        tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
+        tpu_envs.SGLANG_TPU_MUSE_MK_DEV_BASE_STEP_MAX_ROWS.override(24),
+    ):
+        cfg = _config(mk, 8, n_req, **_FP8_SAL)
+    slots = cfg.expert_depth + 1
+    trace = []
+
+    class Ref:
+        def __init__(self, key, indices=()):
+            self.key, self.indices = key, indices
+
+        @property
+        def at(self):
+            return self
+
+        def __getitem__(self, index):
+            i = index[0] if isinstance(index, tuple) else index
+            return Ref(self.key, self.indices + (i,))
+
+        def bitcast(self, *args):
+            return self
+
+        def reshape(self, *args):
+            return self
+
+    def copy(src, dst, sem):
+        def start():
+            slot = int(dst.indices[0])
+            assert sem.key == "w13_sems" and int(sem.indices[0]) == slot
+            trace.append((int(src.indices[-1]), dst.key, slot))
+
+        return SimpleNamespace(start=start)
+
+    names = ("w13", "w13s", "w2", "w2s")
+    scratch = {name: Ref(name) for name in names + ("w13_sems",)}
+    refs = tuple(Ref("source") for _ in names)
+    k = SimpleNamespace(
+        c=cfg,
+        S=scratch,
+        He=cfg.expert_hidden,
+        Il=cfg.inter_local,
+        group_lo={1},
+        kind_layers={"fp4": [1]},
+        layer_ex={1: (refs, 0)},
+    )
+    # Trace the actual issue helper, including the prologue and the bounds check.
+    with (
+        patch.object(tm, "_make_fast_rget", return_value=lambda key, i: i + 7),
+        patch.object(tm.pltpu, "make_async_copy", side_effect=copy),
+        patch.object(
+            tm.pl, "when", side_effect=lambda pred: lambda fn: fn() if pred else None
+        ),
+    ):
+        io = tm.expert_io_tiled(k, 1, "fp4", slots + 1)
+        assert io[0] == slots and io[-3]
+        issue = io[-2]
+        assert trace == [(i + 7, part, i) for i in range(slots) for part in names]
+        trace.clear()
+        for parts in ((0, 1), (2, 3)):
+            issue(slots, 0, j_parts=parts)
+            issue(slots + 1, 1, j_parts=parts)
+            assert trace == [(slots + 7, names[i], 0) for i in parts]
+            trace.clear()
+        issue(slots, 0)
+        assert trace == [(slots + 7, part, 0) for part in names]
+
+
 if __name__ == "__main__":
     unittest.main()
 
