@@ -583,11 +583,12 @@ def rpa_body(
             s_idx = jnp.maximum(0, schedule_ref.s_idx[step, 0])
             q_len = cu_q_lens_ref[s_idx + 1] - cu_q_lens_ref[s_idx]
             q_rows = q_len - schedule_ref.q_idx[step, 0] * cfgs.bq_sz
-            # Only when at most half of the block's groups are live (see transposed.py).
-            partial_q = q_rows <= transposed.skip_pad_q_max_rows(cfgs)
             run_full_q = run_tile
 
             def run_tile(apply_mask):
+                partial_q = q_rows <= transposed.skip_pad_q_max_rows(
+                    cfgs, apply_mask=apply_mask
+                )
                 pl.when(partial_q)(
                     lambda: run_full_q(apply_mask=apply_mask, q_rows=q_rows)
                 )
