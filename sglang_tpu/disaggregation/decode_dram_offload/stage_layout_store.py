@@ -275,6 +275,9 @@ class StageLayoutStore:
                 "landed",
                 "landed_pages",
                 "reused_pages",
+                # Eligible window pages found before reservation, including
+                # attempts that could be cancelled or declined later.
+                "extension_window_pages_found",
                 "evicted_pages",
                 "evicted_windows",
                 # Windows given back, when ids were needed, because a later
@@ -430,7 +433,9 @@ class StageLayoutStore:
             node = nodes[count - 1]
             if node.window is not None or node.window_landing:
                 continue
-            shared = self._held_window_pages(nodes, count, planned)
+            # The committed prefix plus this landing's plan. New nodes do
+            # not have committed windows, even if they extend this prefix.
+            shared = self._held_window_pages(path, count, planned)
             self._hold(shared.values())
             fresh = self.window_pages - len(shared)
             # Not from this path, which the landing pins: the push may bring
@@ -457,7 +462,7 @@ class StageLayoutStore:
         """Page of the branch -> window id, for the pages of the window that
         ends after ``count`` pages which a window of the path already holds:
         one a landing in progress takes (``planned``), or one stored on
-        ``nodes``, the path's pages in order. A page of a path holds the same
+        ``nodes``, the committed prefix in order. A page of a path holds the same
         KV whichever window brought it, so the two windows share its id."""
         wanted = self._window_pages_of(count)
         held: Dict[int, int] = {}
@@ -472,7 +477,38 @@ class StageLayoutStore:
         for page in wanted:
             if page in planned:
                 held[page] = planned[page]
+        # A longer stored branch can also cover part of this window.
+        # No id past the shared prefix belongs to the incoming branch.
+        shared = min(count, len(nodes))
+        if shared > wanted.start and len(held) < len(wanted):
+            self._reuse_extension(nodes[-1], wanted.start, shared, held)
         return held
+
+    def _reuse_extension(
+        self, node: _Page, start: int, stop: int, held: Dict[int, int]
+    ) -> None:
+        """Fill missing shared ids from the nearest committed extension.
+
+        A fork can have a new child for this very landing. Ignore in-flight
+        children, and stop at competing committed paths. The caller holds
+        these ids before making room, so even eviction of the source leaf
+        cannot invalidate the transfer plan.
+        """
+        while node.depth < stop + self.window_pages - 1:
+            if not node.children or len(node.children) > 2:
+                return
+            children = [child for child in node.children.values() if not child.landing]
+            if len(children) != 1:
+                return
+            node = children[0]
+            if node.window is None:
+                continue
+            first = self._window_pages_of(node.depth).start
+            for page in range(max(start, first), stop):
+                if page not in held:
+                    held[page] = node.window[page - first]
+                    self.stats["extension_window_pages_found"] += 1
+            return
 
     def _take_window(
         self,
@@ -623,7 +659,9 @@ class StageLayoutStore:
                 (
                     "miss_no_window"
                     if stored
-                    else "miss_landing" if landing else "miss_not_stored"
+                    else "miss_landing"
+                    if landing
+                    else "miss_not_stored"
                 )
             ] += 1
             return None
