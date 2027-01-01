@@ -472,6 +472,9 @@ class UnifiedTreeCoreInterface(ABC):
         """
         ...
 
+    def split_acked_full_tail(self, node_id: NodeId, tokens: int) -> None:
+        """Optionally narrow the last acknowledged victim to a Full suffix."""
+
     def split_write_back_tail(
         self, node_id: NodeId, tokens: int
     ) -> Optional[BackupKV]:
