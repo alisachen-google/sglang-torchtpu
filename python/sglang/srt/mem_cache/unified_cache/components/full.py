@@ -52,6 +52,8 @@ class FullComponent(TreeComponent):
         super().__init__(cache, params, slot)
         # HiCache state: set to host KV pool when HiCache enabled
         self._full_kv_pool_host = None
+        # Opt-in for a paged cache that also drives a background copy walk.
+        self.prefer_settled_writes = False
         # Lazy bind eviction strategy since tree core is initialized after component init.
         self.session_ref_eviction_strategy = (
             self._session_ref_eviction_strategy
@@ -208,11 +210,36 @@ class FullComponent(TreeComponent):
         ref = self.session_ref(node)
         return ref > 0, ref, self.tree_core.eviction_strategy.get_priority(node)
 
+    def _has_settled_backup(self, node: UnifiedTreeNode) -> bool:
+        # Only shared tree state can order an eviction across ranks. Even
+        # with a Full copy, the window may still require a synchronous write.
+        return (
+            node.backuped
+            and not node.write_back_queued
+            and node.write_through_pending_id is None
+            and node.load_back_pending_id is None
+            and not self.tree_core._needs_incremental_component_backup(node)
+        )
+
     def _device_eviction_key(self, node: UnifiedTreeNode):
-        """Device order: plain policy priority when session coverage is host-only."""
-        if self.tree_core.session_orders_device:
+        """Prefer settled backups on demand. The walk rechecks eligibility."""
+        core = self.tree_core
+        if core.session_orders_device:
             return self.session_ref_eviction_strategy(node)
-        return self.tree_core.eviction_strategy.get_priority(node)
+        priority = core.eviction_strategy.get_priority(node)
+        if self.prefer_settled_writes and not core.keeps_full_host_duplicates:
+            return (not self._has_settled_backup(node), priority)
+        return priority
+
+    def _copy_ahead_key(self, node: UnifiedTreeNode):
+        """Spend the copy budget on missing backups in policy order."""
+        core = self.tree_core
+        if core.session_orders_device or core.keeps_full_host_duplicates:
+            return self._device_eviction_key(node)
+        return (
+            self._has_settled_backup(node),
+            core.eviction_strategy.get_priority(node),
+        )
 
     def _evict_device_start(self, request_cnt: int) -> None:
         self._ensure_eviction_strategy()

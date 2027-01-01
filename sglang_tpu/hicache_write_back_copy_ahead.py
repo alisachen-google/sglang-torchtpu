@@ -7,8 +7,10 @@ Why: under ``--hicache-write-policy write_back`` the unified cache copies a
      is also fenced behind every in-flight forward, so each such eviction
      stalls the scheduler for a device sync plus the copy, on the allocation
      path of the batch being formed.
-How: ``WriteBackCopyAhead`` keeps the next ``copy_ahead_tokens`` of KV in
-     eviction order, the copy-ahead window, copied to host. Eviction still
+How: ``WriteBackCopyAhead`` keeps a bounded window of candidate KV on host.
+     With paged LRU and no early frees, this window looks for entries that
+     need a write first. Device eviction prefers the already settled ones.
+     Both use the same policy order within each group. Eviction still
      runs only when allocation needs pages, and the copied nodes stay on
      device until then. Once per scheduler step, after the cache's own ack
      poll, it walks the two orders the eviction takes (FULL device leaves by
@@ -103,6 +105,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     EvictResult,
     IncLockRefResult,
 )
+from sglang.srt.mem_cache.evict_policy import LRUStrategy
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.kv.plan import TREE_STATE
 from sglang.srt.mem_cache.unified_cache.cache_action import BackupKV
@@ -194,6 +197,24 @@ class WriteBackCopyAhead:
         free_ahead_tokens: int = 0,
     ) -> None:
         self._cache = cache
+        core = cache.tree_core
+        cache.components[BASE_COMPONENT_TYPE].prefer_settled_writes = (
+            cache.page_size > 1
+            and copy_ahead_tokens > 0
+            and not free_ahead_tokens
+            and core.is_write_back
+            and not core.session_orders_device
+            and not core.keeps_full_host_duplicates
+            and not core.is_host_memory_buffer_only
+            and not core.enable_storage
+            and not core.enable_external_cache_linker
+            and core.joint_lru is None
+            and type(core.eviction_strategy) is LRUStrategy
+            and all(
+                ct in (BASE_COMPONENT_TYPE, ComponentType.SWA)
+                for ct in core.component_types
+            )
+        )
         self.copy_ahead_tokens = copy_ahead_tokens
         self.swa_copy_ahead_tokens = swa_copy_ahead_tokens
         # Full-KV tokens kept free on device by demoting acked victims early; 0: off.
@@ -437,8 +458,12 @@ class WriteBackCopyAhead:
         self, *, core: UnifiedTreeCore, budget: int, window: set[int]
     ) -> None:
         full = self._cache.components[BASE_COMPONENT_TYPE]
-        # The device walk's key, which skips session coverage when it is host-only.
-        priority = full._device_eviction_key
+        # Use the ordinary key for caches with no separate copy priority.
+        priority = (
+            full._copy_ahead_key
+            if full.prefer_settled_writes
+            else full._device_eviction_key
+        )
         heap = [(priority(n), n) for n in core.evictable_device_leaves]
         heapq.heapify(heap)
         taken: set[int] = set()
@@ -628,6 +653,8 @@ def attach_copy_ahead(
     """Give a TPU DMA write_back cache a copy-ahead window; others get None."""
     from sglang_tpu.tpu_dma_hybrid_cache_controller import TpuDMAHybridCacheController
 
+    if getattr(cache, "_write_back_copy_ahead", None) is not None:
+        cache.components[BASE_COMPONENT_TYPE].prefer_settled_writes = False
     cache._write_back_copy_ahead = None
     controller = cache.cache_controller
     if (
@@ -683,6 +710,11 @@ def attach_copy_ahead(
         "HiCache write_back copy-ahead: %d tokens copied to host ahead of eviction.",
         copy_ahead_tokens,
     )
+    if cache.components[BASE_COMPONENT_TYPE].prefer_settled_writes:
+        logger.info(
+            "HiCache write_back: paged LRU prefers settled Full victims "
+            "and spends the copy window on outstanding writes first."
+        )
     if free_ahead_tokens > 0:
         logger.info(
             "HiCache write_back free-ahead: acked victims are demoted while fewer "
