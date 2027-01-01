@@ -151,6 +151,23 @@ class RadixKey:
         aligned_len = len(self) // page_size * page_size
         return self[:aligned_len]
 
+    def page_aligned_view(self, page_size: int) -> RadixKey:
+        """Borrow the aligned prefix for a synchronous lookup, never an insert."""
+        if page_size == 1:
+            return self
+        aligned = len(self) // page_size * page_size
+        # A nonempty bigram slice also needs the final boundary token.
+        raw = aligned + 1 if self.is_bigram and aligned else aligned
+        if raw == self._raw_len():
+            return self
+        return RadixKey(
+            self.token_ids,
+            self.extra_key,
+            is_bigram=self.is_bigram,
+            limit=raw,
+            cache_salt=self.cache_salt,
+        )
+
     def maybe_to_bigram_view(
         self,
         is_eagle: bool,
@@ -416,7 +433,7 @@ class RadixCache(BasePrefixCache):
         if self.disable or len(key) == 0:
             return self._empty_match_result
 
-        key = key.page_aligned(self.page_size)
+        key = key.page_aligned_view(self.page_size)
 
         if len(key) == 0:
             return self._empty_match_result
@@ -433,7 +450,7 @@ class RadixCache(BasePrefixCache):
         key, _ = key.maybe_to_bigram_view(self.is_eagle)
         if self.disable or len(key) == 0:
             return
-        key = key.page_aligned(self.page_size)
+        key = key.page_aligned_view(self.page_size)
         if len(key) == 0:
             return
         self._match_prefix_helper(self.root_node, key)
