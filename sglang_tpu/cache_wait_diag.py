@@ -11,9 +11,13 @@ How: the cache's entry points are wrapped once; with SGLANG_CACHE_WAIT_DIAG=1 (r
      synchronous backups, and a blocking writing_check (sync_wait) is, with the copy-ahead
      hooks, a wait on the ack queue (ack_wait), which those hooks also call directly: read
      ack_wait as the whole time blocked on device-to-host copies. "tokens:" gives the
-     Full-KV tokens behind the copies (backup_sync, backup_async) and the load-backs, so a
-     wait can be read as tokens per second. "Cache DMA queued" counts merged
-     operations submitted to the hybrid controller, their per-pool token counts
+     Full tokens behind writes and the new positions usable after a load.
+     This can include existing Full pages exposed by a window restore.
+     "h2d_reuse" times a producer reusing an occupied event slot.
+     "h2d_gate" times a consumer waiting at the forward gate. Both are
+     inclusive host call times and can include already completed events.
+     "Cache DMA queued" counts merged submissions (ops), the source
+     entries in those submissions (items), their per-pool token counts
      and estimated payload bytes (including draft sidecars). A write may still
      be behind a fence. These are logical counts, not wire traffic or completion
      timestamps. Tokens for sidecars using another pool's indices are included
@@ -38,6 +42,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 
 logger = logging.getLogger(__name__)
@@ -57,7 +62,21 @@ _NAMES = (
 
 class _Stats:
     def __init__(self) -> None:
+        # The forward can run on another thread. Keep the lock out of
+        # device calls and out of the logger.
+        self._gate_lock = threading.Lock()
+        self._gates: dict[str, tuple[int, float]] = {}
         self.reset()
+
+    def add_gate(self, name: str, seconds: float) -> None:
+        with self._gate_lock:
+            n, elapsed = self._gates.get(name, (0, 0.0))
+            self._gates[name] = n + 1, elapsed + seconds
+
+    def _take_gates(self) -> dict[str, tuple[int, float]]:
+        with self._gate_lock:
+            result, self._gates = self._gates, {}
+        return result
 
     def reset(self) -> None:
         self.count = {n: 0 for n in _NAMES}
@@ -89,6 +108,9 @@ class _Stats:
         span = now - self.since
         if span < _INTERVAL_S:
             return
+        for gate, (count, elapsed) in self._take_gates().items():
+            self.count[gate] = count
+            self.seconds[gate] = elapsed
         if self.dma:
             logger.info(
                 "Cache DMA queued over %.0fs: %s",
@@ -188,9 +210,26 @@ def record_dma(direction: str, ack) -> None:
         counts[key] = counts.get(key, 0) + amount
 
     add("ops", 1)
+    # merge_ops concatenates source node IDs. Count entries, including
+    # repeated anchors, without reading or logging the IDs themselves.
+    add("items", len(ack.node_ids))
     add("bytes", ack.num_bytes)
     for name, tokens in (ack.num_tokens_by_pool or {}).items():
         add(f"tokens_{name}", tokens)
+
+
+def reload_gate_metrics_enabled() -> bool:
+    """Choose the counter once in the serving process."""
+    return _enabled()
+
+
+def time_reload_gate(name, call):
+    """Time the original host call without polling or synchronizing again."""
+    start = time.perf_counter()
+    try:
+        return call()
+    finally:
+        _STATS.add_gate(name, time.perf_counter() - start)
 
 
 def _loaded_tokens(result) -> int:
@@ -234,7 +273,7 @@ def install(cache_cls=None) -> None:
         return
     cache_cls._cache_wait_diag = True
     cache_cls.evict = _timed("evict", cache_cls.evict)
-    # FULL tokens from a committed load. Auxiliary-only success counts as zero.
+    # Newly usable Full positions, including resident pages exposed by a restore.
     cache_cls.init_load_back = _timed(
         "init_load_back",
         cache_cls.init_load_back,

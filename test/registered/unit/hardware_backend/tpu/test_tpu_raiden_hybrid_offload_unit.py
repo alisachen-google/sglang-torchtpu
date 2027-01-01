@@ -197,6 +197,123 @@ class TestPlainKvController(CustomTestCase):
         device_pool.register_layer_transfer_counter.assert_called_once_with(counter)
 
 
+class TestReloadGates(CustomTestCase):
+    def _counter(self, enabled=True):
+        pool = MagicMock()
+        draft = MagicMock()
+
+        def init(ctrl):
+            ctrl.mem_pool_device = pool
+            entry = SimpleNamespace(name=PoolName.KV, packed_draft_device_pools=[draft])
+            ctrl.mem_pool_host = SimpleNamespace(entries=[entry])
+            ctrl.io_backend = "raiden"
+
+        with (
+            patch.object(HybridCacheController, "__init__", init),
+            patch.object(diag, "_ENABLED", enabled),
+        ):
+            ctrl = TpuDMAHybridCacheController()
+        counter = ctrl.layer_done_counter
+        pool.register_layer_transfer_counter.assert_called_once_with(counter)
+        draft.register_layer_transfer_counter.assert_called_once_with(counter)
+        return counter
+
+    def test_disabled_uses_the_ordinary_counter(self):
+        from sglang_tpu.tpu_dma_hybrid_cache_controller import BatchGateCounter
+
+        counter = self._counter(enabled=False)
+        self.assertIs(type(counter), BatchGateCounter)
+        with patch.object(diag, "time_reload_gate", side_effect=AssertionError):
+            ev = MagicMock()
+            counter.set_event(0, ev)
+            counter.set_consumer(0)
+            counter.wait()
+            self.assertEqual(counter.update_producer(), 0)
+            self.assertEqual(ev.synchronize.call_count, 2)
+
+    def test_count_only_occupied_slots_and_preserve_events(self):
+        counter = self._counter()
+        stats = diag._Stats()
+        with (
+            patch.object(diag, "_STATS", stats),
+            patch.object(diag.time, "perf_counter", side_effect=[1, 1.005, 2, 2.009]),
+        ):
+            counter.wait()
+            counter.set_consumer(0)
+            counter.wait()
+            self.assertEqual(counter.update_producer(), 0)
+            ev = MagicMock()
+            counter.set_event(0, ev)
+            counter.wait()
+            self.assertEqual(counter.update_producer(), 1)
+            self.assertEqual(counter.update_producer(), 0)
+            self.assertIs(counter.events[0], ev)
+            self.assertEqual(ev.synchronize.call_count, 2)
+            ev.query.assert_not_called()
+        with (
+            patch.object(diag, "_INTERVAL_S", 0),
+            self.assertLogs(diag.logger, level="INFO") as out,
+        ):
+            stats.maybe_log()
+        line = " ".join(out.output)
+        self.assertIn("h2d_gate 1 / 5 ms", line)
+        self.assertIn("h2d_reuse 1 / 9 ms", line)
+        self.assertEqual(stats._take_gates(), {})
+
+    def test_failed_reuse_does_not_advance_the_slot(self):
+        counter = self._counter()
+        stats = diag._Stats()
+        ev = MagicMock()
+        ev.synchronize.side_effect = ValueError("transfer failed")
+        counter.set_event(0, ev)
+        with patch.object(diag, "_STATS", stats):
+            with self.assertRaisesRegex(ValueError, "transfer failed"):
+                counter.update_producer()
+            self.assertEqual(counter.producer_index, -1)
+            counter.set_consumer(0)
+            with self.assertRaisesRegex(ValueError, "transfer failed"):
+                counter.wait_until(1)
+        gates = stats._take_gates()
+        self.assertEqual(gates["h2d_gate"][0], 1)
+        self.assertEqual(gates["h2d_reuse"][0], 1)
+        self.assertEqual(ev.synchronize.call_count, 2)
+
+    def test_wait_completing_during_log_goes_into_next_report(self):
+        stats = diag._Stats()
+        stats.add_gate("h2d_gate", 0.003)
+        with (
+            patch.object(diag, "_INTERVAL_S", 0),
+            patch.object(
+                diag.logger,
+                "info",
+                side_effect=lambda *a: stats.add_gate("h2d_gate", 0.007),
+            ),
+        ):
+            stats.maybe_log()
+        self.assertEqual(stats._take_gates(), {"h2d_gate": (1, 0.007)})
+
+    def test_concurrent_waits_are_accounted_once(self):
+        stats = diag._Stats()
+        barrier = threading.Barrier(5)
+
+        def produce():
+            barrier.wait(timeout=10)
+            for _ in range(256):
+                stats.add_gate("h2d_gate", 0.25)
+
+        writers = [threading.Thread(target=produce) for _ in range(4)]
+        for thread in writers:
+            thread.start()
+        barrier.wait(timeout=10)
+        reports = [stats._take_gates()]
+        for thread in writers:
+            thread.join(timeout=10)
+            self.assertFalse(thread.is_alive())
+            reports.append(stats._take_gates())
+        self.assertEqual(sum(r.get("h2d_gate", (0, 0))[0] for r in reports), 1024)
+        self.assertEqual(sum(r.get("h2d_gate", (0, 0))[1] for r in reports), 256.0)
+
+
 class TestCacheVolume(CustomTestCase):
     def test_committed_count_and_legacy_indices(self):
         # Exercise the timer itself: exceptions in its diagnostic callback
@@ -226,6 +343,8 @@ class TestCacheVolume(CustomTestCase):
             ctrl.start_loading()
             self.assertEqual(stats.dma["d2h_ops"], 1)
             self.assertEqual(stats.dma["h2d_ops"], 1)
+            self.assertEqual(stats.dma["d2h_items"], 1)
+            self.assertEqual(stats.dma["h2d_items"], 2)
             self.assertEqual(stats.dma["d2h_bytes"], 24)
             self.assertEqual(stats.dma["h2d_bytes"], 40)
             self.assertEqual(stats.dma[f"h2d_tokens_{PoolName.KV}"], 12)
