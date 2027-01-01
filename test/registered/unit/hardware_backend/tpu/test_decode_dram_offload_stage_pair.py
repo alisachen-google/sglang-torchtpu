@@ -2596,6 +2596,164 @@ class TestTrace(CustomTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_extend_trace_measures_the_room_check_before_slots_are_taken(self):
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+        from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
+
+        pool = object.__new__(SWATokenToKVPoolAllocator)
+        pool.page_size = 8
+        room = [8, 24, 4]
+        pool.full_available_size = lambda: room[0]
+        pool.swa_available_size = lambda: room[1]
+        pool.available_size = lambda: room[2]
+        storage = SimpleNamespace(_allocator=pool)
+        cache, tracer = object(), MagicMock(extend_checks=0)
+        dram_offload_hooks._trace_prefill_evictions(cache, None, tracer)
+        token = object()
+        result = object()
+
+        def make_room(n):
+            self.assertEqual(n, 16)
+            room[:] = [24, 24, 16]
+            return token
+
+        def take(owner, *, make_room, **kwargs):
+            self.assertIs(owner, storage)
+            self.assertIs(kwargs["tree_cache"], cache)
+            self.assertIs(make_room(16), token)
+            room[:] = [8, 8, 0]
+            return result
+
+        targets = dram_offload_hooks.trace_patch_targets()
+        (hook,) = [
+            impl
+            for owner, name, impl in targets
+            if owner is StaticKVStorage and name == "take_extend"
+        ]
+        with patch.object(time, "perf_counter_ns", side_effect=[120, 147]):
+            actual = hook(
+                take,
+                storage,
+                make_room=make_room,
+                tree_cache=cache,
+                seq_lens_cpu=torch.tensor([8, 9]),
+                num_tokens=9,
+            )
+        self.assertIs(actual, result)
+        tracer.emit.assert_called_once_with(
+            "extend_room",
+            rows=2,
+            added=9,
+            page=8,
+            demand=16,
+            free=4,
+            full=8,
+            window=24,
+            free_after=16,
+            full_after=24,
+            window_after=24,
+            room_ns=27,
+            check=1,
+            allocated=1,
+            full_final=8,
+            window_final=8,
+        )
+
+    def test_extend_trace_reports_the_result_even_when_reservation_is_unmet(self):
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+
+        pool = object.__new__(SWATokenToKVPoolAllocator)
+        pool.page_size = 8
+        pool.full_available_size = pool.swa_available_size = pool.available_size = (
+            lambda: 8
+        )
+        storage = SimpleNamespace(_allocator=pool)
+        cache, tracer = object(), MagicMock(extend_checks=0)
+        dram_offload_hooks._trace_prefill_evictions(cache, None, tracer)
+        for output in (torch.tensor([8]), None):
+
+            def take(storage, *, make_room, **kwargs):
+                make_room(9)
+                return output
+
+            actual = dram_offload_hooks._trace_extend_room(
+                take,
+                storage,
+                tree_cache=cache,
+                make_room=lambda n: None,
+                seq_lens_cpu=torch.tensor([1]),
+                num_tokens=1,
+            )
+            self.assertIs(actual, output)
+            fields = tracer.emit.call_args.kwargs
+            self.assertLess(fields["free_after"], fields["demand"])
+            self.assertEqual(fields["allocated"], int(output is not None))
+
+    def test_extend_trace_keeps_shadow_shortfalls_and_failed_takes(self):
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+
+        pool = object.__new__(SWATokenToKVPoolAllocator)
+        pool.page_size = 8
+        pool.full_available_size = pool.swa_available_size = pool.available_size = (
+            lambda: free
+        )
+        storage = SimpleNamespace(_allocator=pool)
+        cache, tracer = object(), offload_trace.Tracer()
+        tracer._write = MagicMock()
+        dram_offload_hooks._trace_prefill_evictions(cache, None, tracer)
+
+        def take(storage, *, make_room, **kwargs):
+            make_room(8)
+            return output
+
+        def run():
+            dram_offload_hooks._trace_extend_room(
+                take,
+                storage,
+                tree_cache=cache,
+                make_room=lambda n: None,
+                seq_lens_cpu=torch.tensor([1]),
+                num_tokens=1,
+            )
+
+        free, output = 16, object()
+        for _ in range(4):
+            run()
+        # Check 5 would have missed the old nine-token reserve.
+        free = 8
+        run()
+        # Check 6 has room but the take itself failed.
+        free, output = 16, None
+        run()
+        self.assertEqual(
+            [c.args[1]["check"] for c in tracer._write.call_args_list],
+            [1, 2, 4, 5, 6],
+        )
+        tracer.reset()
+        self.assertEqual(tracer.extend_checks, 0)
+
+    def test_extend_trace_leaves_other_pools_and_owners_alone(self):
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+
+        cache, tracer = object(), MagicMock(extend_checks=0)
+        dram_offload_hooks._trace_prefill_evictions(cache, None, tracer)
+        ring = object.__new__(SWATokenToKVPoolAllocator)
+        ring._swa_req_ring = True
+        for storage, owner in (
+            (object(), None),
+            (object(), object()),
+            (SimpleNamespace(_allocator=object()), cache),
+            (SimpleNamespace(_allocator=ring), cache),
+        ):
+            take, callback = MagicMock(), MagicMock()
+            result = dram_offload_hooks._trace_extend_room(
+                take, storage, tree_cache=owner, make_room=callback
+            )
+            self.assertIs(result, take.return_value)
+            take.assert_called_once_with(storage, tree_cache=owner, make_room=callback)
+            callback.assert_not_called()
+        tracer.emit.assert_not_called()
+
     def _push_evict_and_recall(self):
         """The scenario of the pairing test above: a session is served,
         pushed, evicted from the prefill's host RAM, and recalled when it
