@@ -52,6 +52,8 @@ class FullComponent(TreeComponent):
         super().__init__(cache, params, slot)
         # HiCache state: set to host KV pool when HiCache enabled
         self._full_kv_pool_host = None
+        # TPU paged LRU can reclaim settled reloads without changing copy order.
+        self.prefer_settled_reloads = False
         # Lazy bind eviction strategy since tree core is initialized after component init.
         self.session_ref_eviction_strategy = (
             self._session_ref_eviction_strategy
@@ -165,6 +167,8 @@ class FullComponent(TreeComponent):
         if child_cd.value is not None:
             new_parent.component_data[ct].value = child_cd.value[:split_len].clone()
             child_cd.value = child_cd.value[split_len:].clone()
+            if self.prefer_settled_reloads and child_cd.metadata.get("reloaded"):
+                new_parent.component_data[ct].metadata["reloaded"] = True
         if child_cd.host_value is not None:
             new_parent.component_data[ct].host_value = child_cd.host_value[
                 :split_len
@@ -199,6 +203,8 @@ class FullComponent(TreeComponent):
             host_freed = len(cd.host_value)
             host_frees[self.component_type].append(cd.host_value)
             cd.host_value = None
+        if self.prefer_settled_reloads and (freed or host_freed):
+            cd.metadata.pop("reloaded", None)
         return freed, host_freed
 
     def eviction_priority(self, is_leaf: bool) -> int:
@@ -214,13 +220,39 @@ class FullComponent(TreeComponent):
             return self.session_ref_eviction_strategy(node)
         return self.tree_core.eviction_strategy.get_priority(node)
 
+    def _reload_eviction_key(self, node: UnifiedTreeNode):
+        # Only copies restored by a prior load get this hint. Speculative
+        # writes alone must not make a recent leaf an immediate victim.
+        # Use shared tree state, never local DMA readiness. The walk still
+        # checks locks and transfer state after every heap pop.
+        priority = self._device_eviction_key(node)
+        core = self.tree_core
+        restored = (
+            node.component_data[self.component_type].metadata.get("reloaded")
+            and not core.session_orders_device
+            and not core.keeps_full_host_duplicates
+            and node.backuped
+            and not node.write_back_queued
+            and node.write_through_pending_id is None
+            and node.load_back_pending_id is None
+            and not core._needs_incremental_component_backup(node)
+        )
+        return (not restored, priority)
+
+    def _demand_priority(self):
+        return (
+            self._reload_eviction_key
+            if self.prefer_settled_reloads
+            else self._device_eviction_key
+        )
+
     def _evict_device_start(self, request_cnt: int) -> None:
         self._ensure_eviction_strategy()
         self._evict_device_request_cnt = request_cnt
         self._evict_device_last_node = None
+        priority = self._demand_priority()
         self._evict_device_heap = [
-            (self._device_eviction_key(n), n)
-            for n in self.tree_core.evictable_device_leaves
+            (priority(n), n) for n in self.tree_core.evictable_device_leaves
         ]
         heapq.heapify(self._evict_device_heap)
 
@@ -238,9 +270,10 @@ class FullComponent(TreeComponent):
             and lv.parent is not None
             and self.tree_core._is_device_walk_candidate(lv.parent)
         ):
+            priority = self._demand_priority()
             heapq.heappush(
                 self._evict_device_heap,
-                (self._device_eviction_key(lv.parent), lv.parent),
+                (priority(lv.parent), lv.parent),
             )
         self._evict_device_last_node = None
         while tracker[ct] < self._evict_device_request_cnt and self._evict_device_heap:
@@ -463,6 +496,8 @@ class FullComponent(TreeComponent):
         if phase == CacheTransferPhase.BACKUP_HOST:
             if transfers and transfers[0].host_indices is not None:
                 node.component_data[ct].host_value = transfers[0].host_indices.clone()
+                if self.prefer_settled_reloads:
+                    node.component_data[ct].metadata.pop("reloaded", None)
 
         elif phase == CacheTransferPhase.LOAD_BACK:
             if not transfers or transfers[0].device_indices is None:
@@ -484,6 +519,8 @@ class FullComponent(TreeComponent):
                 cd = n.component_data[ct]
                 n_len = len(cd.host_value)
                 cd.value = device_indices[offset : offset + n_len].clone()
+                if self.prefer_settled_reloads:
+                    cd.metadata["reloaded"] = True
                 offset += n_len
                 # Full uses leaf sets, not LRU. A value materialized under
                 # lock is protected; the last release moves it to evictable.

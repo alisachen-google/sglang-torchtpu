@@ -23,7 +23,10 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.managers.cache_controller import HiCacheAck
-from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator import (
+    PagedTokenToKVPoolAllocator,
+    TokenToKVPoolAllocator,
+)
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
@@ -200,16 +203,19 @@ class _FakeRaidenController(TpuDMAHybridCacheController):
 def _build_cache(
     *,
     kv_size: int = 64,
+    page_size: int = 1,
     enable_session_radix_cache: bool = False,
     session_coverage_host_only: bool = False,
-) -> tuple[UnifiedRadixCache, TokenToKVPoolAllocator]:
-    set_global_server_args_for_scheduler(ServerArgs(model_path="dummy", page_size=1))
+) -> tuple[UnifiedRadixCache, TokenToKVPoolAllocator | PagedTokenToKVPoolAllocator]:
+    set_global_server_args_for_scheduler(
+        ServerArgs(model_path="dummy", page_size=page_size)
+    )
     req_to_token_pool = ReqToTokenPool(
         size=8, max_context_len=128, device="cpu", enable_memory_saver=False
     )
     kv_pool = MHATokenToKVPool(
         size=kv_size,
-        page_size=1,
+        page_size=page_size,
         dtype=torch.bfloat16,
         head_num=2,
         head_dim=64,
@@ -217,18 +223,23 @@ def _build_cache(
         device="cpu",
         enable_memory_saver=False,
     )
-    allocator = TokenToKVPoolAllocator(
+    kwargs = dict(
         size=kv_size,
         dtype=torch.bfloat16,
         device="cpu",
         kvcache=kv_pool,
         need_sort=False,
     )
+    allocator = (
+        TokenToKVPoolAllocator(**kwargs)
+        if page_size == 1
+        else PagedTokenToKVPoolAllocator(page_size=page_size, **kwargs)
+    )
     params = CacheInitParams(
         disable=False,
         req_to_token_pool=req_to_token_pool,
         token_to_kv_pool_allocator=allocator,
-        page_size=1,
+        page_size=page_size,
         tree_slots=tree_slots_of((FULL,)),
         tree_core_backend="python",
         enable_session_radix_cache=enable_session_radix_cache,
@@ -394,6 +405,156 @@ class TestWriteBackCopyAhead(CustomTestCase):
             receipt = cache.inc_host_lock_ref(child).to_dec_params()
             self.addCleanup(cache.dec_host_lock_ref, child, receipt)
         return cache, allocator, controller, parent, child
+
+    def _paged_reload(self, *, finish=True):
+        cache, allocator = _build_cache(page_size=4)
+        controller = _attach_write_back(cache, host_capacity=64, copy_ahead_tokens=8)
+        cache.load_back_threshold = 1
+
+        def load(host_indices, node_id, extra_pools=None):
+            self.assertFalse(extra_pools)
+            dest = allocator.alloc(len(host_indices))
+            self.assertIsNotNone(dest)
+            controller.ack_load_queue.append(
+                HiCacheAck(
+                    start_event=NOOP_EVENT,
+                    finish_event=_FakeFuture([]),
+                    node_ids=[node_id],
+                    num_tokens=len(dest),
+                )
+            )
+            return dest
+
+        first = _insert(cache, allocator, [1] * 8)
+        self.assertEqual(cache.evict(EvictParams(num_tokens=8)).num_tokens_evicted, 8)
+        self.assertTrue(_node(cache, first).evicted)
+        older = _insert(cache, allocator, [2] * 8)
+        with patch.object(controller, "load", load):
+            self.assertTrue(cache.load_back(first))
+        if finish:
+            cache.loading_check(finish_count=1)
+        hit = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", [1] * 8))))
+        self.assertEqual(hit.last_device_node, first)
+        controller.waits.clear()
+        return cache, allocator, controller, _node(cache, first), _node(cache, older)
+
+    def test_demand_prefers_reloads_but_the_copy_window_stays_lru(self):
+        cache, allocator, c, restored, old = self._paged_reload()
+        full = cache.components[FULL]
+        self.assertLess(
+            full._device_eviction_key(old), full._device_eviction_key(restored)
+        )
+        self.assertLess(
+            full._reload_eviction_key(restored), full._reload_eviction_key(old)
+        )
+        cache.check_hicache_events()
+        self.assertEqual(set(cache.ongoing_write_through), {old.id})
+        c.land_all()
+        cache.check_hicache_events()
+        self.assertTrue(old.backuped)
+        free = allocator.available_size()
+        self.assertEqual(cache.evict(EvictParams(num_tokens=8)).num_tokens_evicted, 8)
+        self.assertEqual(allocator.available_size(), free + 8)
+        self.assertTrue(restored.evicted)
+        self.assertNotIn("reloaded", restored.component_data[FULL].metadata)
+        self.assertFalse(old.evicted)
+        self.assertEqual(c.waits, [])
+
+    def test_reload_priority_waits_for_the_shared_ack(self):
+        cache, _, c, restored, old = self._paged_reload(finish=False)
+        key = cache.components[FULL]._reload_eviction_key
+        self.assertIsNotNone(restored.load_back_pending_id)
+        self.assertLess(key(old), key(restored))
+        c.ack_load_queue[0].finish_event.ready = True
+        self.assertLess(key(old), key(restored))
+        cache.loading_check(finish_count=1)
+        self.assertLess(key(restored), key(old))
+
+    def test_reloaded_prefix_keeps_the_hint_on_split(self):
+        cache, _, c, restored, old = self._paged_reload()
+        short = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", [1] * 4))))
+        prefix = _node(cache, short.last_device_node)
+        self.assertIs(restored.parent, prefix)
+        self.assertTrue(prefix.component_data[FULL].metadata["reloaded"])
+        self.assertTrue(restored.component_data[FULL].metadata["reloaded"])
+        self.assertEqual(cache.evict(EvictParams(num_tokens=8)).num_tokens_evicted, 8)
+        self.assertTrue(restored.evicted and prefix.evicted)
+        self.assertFalse(old.evicted)
+        self.assertEqual(c.waits, [])
+
+    def test_host_reclaim_and_device_lock_override_reload_priority(self):
+        for reclaim in (True, False):
+            with self.subTest(reclaim=reclaim):
+                cache, _, c, restored, old = self._paged_reload()
+                if reclaim:
+                    self.assertEqual(cache.evict_host(8), 8)
+                    self.assertFalse(restored.backuped)
+                    self.assertNotIn("reloaded", restored.component_data[FULL].metadata)
+                else:
+                    lock = cache.inc_lock_ref(restored.id).to_dec_params()
+                    self.addCleanup(cache.dec_lock_ref, restored.id, lock)
+                self.assertEqual(
+                    cache.evict(EvictParams(num_tokens=8)).num_tokens_evicted, 8
+                )
+                self.assertFalse(restored.evicted)
+                self.assertTrue(old.evicted)
+                self.assertEqual(len(c.waits), 1)
+
+    def test_settled_copy_and_missing_window_stay_in_lru_order(self):
+        cache, allocator = _build_swa_cache(sliding_window_size=8)
+        _attach_write_back(
+            cache, host_capacity=64, swa_host_capacity=64, copy_ahead_tokens=8
+        )
+        full = cache.components[FULL]
+        full.prefer_settled_reloads = True
+        a, b = [_insert(cache, allocator, [k] * 8) for k in (1, 2)]
+        self.assertTrue(cache.backup_node_for_write_back(b))
+        x, y = _node(cache, a), _node(cache, b)
+        key = full._reload_eviction_key
+        self.assertLess(key(x), key(y))
+        y.component_data[FULL].metadata["reloaded"] = True
+        self.assertLess(key(y), key(x))
+        for obj, attr, val in (
+            (y.component_data[SWA], "host_value", None),
+            (y, "write_through_pending_id", a),
+            (y, "load_back_pending_id", a),
+            (y, "write_back_queued", True),
+            (cache.tree_core, "keeps_full_host_duplicates", True),
+        ):
+            with self.subTest(attr=attr), patch.object(obj, attr, val):
+                self.assertLess(key(x), key(y))
+
+    def test_paged_order_preserves_device_session_coverage(self):
+        for host_only in (False, True):
+            with self.subTest(host_only=host_only):
+                cache, _ = _build_cache(
+                    page_size=4,
+                    enable_session_radix_cache=True,
+                    session_coverage_host_only=host_only,
+                )
+                _attach_write_back(cache, host_capacity=64, copy_ahead_tokens=8)
+                self.assertEqual(
+                    cache.components[FULL].prefer_settled_reloads, host_only
+                )
+
+    def test_paged_order_skips_free_ahead_and_non_lru(self):
+        from sglang.srt.mem_cache.evict_policy import LFUStrategy
+
+        cache, allocator = _build_cache(page_size=4)
+        _attach_write_back(cache, host_capacity=64, copy_ahead_tokens=8)
+        self.assertTrue(cache.components[FULL].prefer_settled_reloads)
+        for reserve, policy in (
+            (8, cache.tree_core.eviction_strategy),
+            (0, LFUStrategy()),
+        ):
+            with (
+                self.subTest(reserve=reserve),
+                patch.object(cache.tree_core, "eviction_strategy", policy),
+            ):
+                cache._write_back_copy_ahead = WriteBackCopyAhead(
+                    cache=cache, copy_ahead_tokens=8, free_ahead_tokens=reserve
+                )
+                self.assertFalse(cache.components[FULL].prefer_settled_reloads)
 
     def test_blocked_full_write_back_demotes_only_requested_tail_after_ack(self):
         for ahead in (0, 8):
