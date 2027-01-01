@@ -987,6 +987,7 @@ class TestAdmissionOverlap(CustomTestCase):
             scheduler = SimpleNamespace(
                 _get_new_prebuilt_batch=lambda _, *, health_check_only=False: batch,
                 _nonblocking_admit_in_scope=lambda _: nonblocking,
+                result_queue=[],
                 _verify_kv_checksums=lambda _: calls.append("verify"),
                 ngram_embedding_manager=MagicMock(),
                 chunked_req=None,

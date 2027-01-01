@@ -438,3 +438,96 @@ def test_join_target_fills_available_slots_and_charges_only_actual_passes():
             remaining.pop(k)
         assert max(before) <= limit
         assert [r.decode_join_bypasses for r in queue] == before
+
+
+def test_automatic_target_tracks_occupied_rows_without_reading_generated_tokens():
+    context = decode._DecodeJoinContext()
+    assert context.observe([]) == 0
+    assert context.observe([request(4), request(8)]) == 6
+    assert context.observe([request(21)]) == 11
+    assert context.observe([]) == 0
+    assert (context.tokens, context.rows) == (33, 3)
+
+
+def test_automatic_target_requires_competing_lpf_users_and_never_samples_a_probe():
+    s = SimpleNamespace()
+    active = [request(12)]
+    waiting = [request(2), request(14)]
+    with (
+        envs.SGLANG_DECODE_JOIN_TARGET_TOKENS_PER_REQUEST.override(-1),
+        patch.object(decode, "decode_admission_key", return_value=None) as key,
+    ):
+        assert decode._decode_join_target(s, active, waiting) == 0
+        key.return_value = schedule_policy.longest_prompt_key
+        assert decode._decode_join_target(s, [], waiting) == 0
+        probe = request(1, "HEALTH_CHECK_testing")
+        assert decode._decode_join_target(s, active, [probe, *waiting]) == 0
+        assert not hasattr(s, "_decode_join_context")
+        assert decode._decode_join_target(s, active, waiting) == 12
+        assert decode._decode_join_target(s, [request(4)], waiting) == 8
+        other = SimpleNamespace()
+        assert decode._decode_join_target(other, [request(4)], waiting) == 4
+        assert s._decode_join_context.rows == 2
+
+
+def test_automatic_target_fills_slots_and_bounds_overtakes():
+    class Ordered(list):
+        def reorder(self, order):
+            self[:] = order
+
+    a, b, c = request(20), request(8), request(6)
+    opts = dict(
+        budget=0,
+        floor=1,
+        cap=2,
+        target=-1,
+        bypasses=1,
+        policy_key=schedule_policy.longest_prompt_key,
+    )
+    with patch.object(
+        schedule_policy,
+        "get_schedule",
+        return_value=SimpleNamespace(lpf_yield_tokens_per_arrival=1),
+    ):
+        for i, req in enumerate((a, b, c)):
+            req.arrival_seq = i
+        q = Ordered([c, b, a])
+        assert admit([request(8)], q, **opts)[0] == [b]
+        assert a.decode_join_bypasses == 1
+        q.remove(b)
+        assert admit([request(6)], q, **opts)[0] == [a]
+        assert a.decode_join_bypasses == 1
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        dict(target=0),
+        dict(bypasses=0),
+        dict(priority=True),
+        dict(budget=50),
+    ],
+)
+def test_auto_respects_disabled_priority_and_budget_paths(options):
+    class Ordered(list):
+        def reorder(self, order):
+            self[:] = order
+
+    a, b = request(20), request(8)
+    a.arrival_seq, b.arrival_seq = 0, 1
+    opts = dict(
+        budget=0,
+        floor=1,
+        cap=2,
+        target=-1,
+        bypasses=1,
+        policy_key=schedule_policy.longest_prompt_key,
+    )
+    opts.update(options)
+    with patch.object(
+        schedule_policy,
+        "get_schedule",
+        return_value=SimpleNamespace(lpf_yield_tokens_per_arrival=1),
+    ):
+        assert admit([request(8)], Ordered([a, b]), **opts)[0] == [a]
+        assert a.decode_join_bypasses == 0

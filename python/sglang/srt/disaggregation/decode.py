@@ -4446,6 +4446,45 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             )
 
 
+@dataclass
+class _DecodeJoinContext:
+    """Mean prompt length across occupied rows at contested admissions.
+
+    Use the same integer counts on every rank. Longer-lived streams
+    contribute once per admission opportunity, reflecting the context
+    other streams run alongside. No tokens, requests or device state
+    are retained.
+    """
+
+    tokens: int = 0
+    rows: int = 0
+
+    def observe(self, running) -> int:
+        if not running:
+            return 0
+        self.tokens += sum(len(req.origin_input_ids) for req in running)
+        self.rows += len(running)
+        return self.tokens // self.rows
+
+
+def _decode_join_target(scheduler, running, waiting) -> int:
+    target = envs.SGLANG_DECODE_JOIN_TARGET_TOKENS_PER_REQUEST.get()
+    if target != -1:
+        return target
+    # Derive a target only for a contested LPF join. Respect other policies
+    # and keep idle starts and health checks in their scheduled order.
+    if (
+        not running
+        or decode_admission_key() is None
+        or any(is_health_check_req(req) for req in waiting)
+    ):
+        return 0
+    context = getattr(scheduler, "_decode_join_context", None)
+    if context is None:
+        context = scheduler._decode_join_context = _DecodeJoinContext()
+    return context.observe(running)
+
+
 def _balanced_decode_joins(waiting, running, slots: int, target: int, limit: int):
     """Choose ready rows near a target mean prompt length without idling a slot.
 
@@ -5004,8 +5043,13 @@ class SchedulerDisaggregationDecodeMixin:
             and 0 < num_not_used_batch < len(self.waiting_queue)
             and not (health_check_only or finished_probes or host_restore)
             and not self.enable_priority_scheduling
-            and (target := envs.SGLANG_DECODE_JOIN_TARGET_TOKENS_PER_REQUEST.get()) > 0
             and (limit := envs.SGLANG_DECODE_JOIN_MAX_BYPASSES.get()) > 0
+            and (
+                target := _decode_join_target(
+                    self, running_batch.reqs, self.waiting_queue
+                )
+            )
+            > 0
         ):
             candidates = _balanced_decode_joins(
                 self.waiting_queue,
