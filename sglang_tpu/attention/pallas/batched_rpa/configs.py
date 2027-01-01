@@ -170,8 +170,8 @@ class ServingConfigs:
     # 4 groups (transposed.SKIP_PAD_Q_*); exact.
     skip_pad_q: bool = False
     skip_pad_q_group: int = 256
-    # no_max transposed tile: a masked tile whose first query minus first key is a
-    # multiple of gcd(bq, bkv) scores only its visible 128-key chunks; exact.
+    # Whole no_max query blocks at static offsets (multiples of gcd(bq, bkv)
+    # and selected page-aligned edges) score only visible 128-key chunks.
     transposed_tri: bool = False
     # Transposed tile: the output's KV head 0 slot holds the q block token major,
     # o[0] = [T, Hkv * G * head_dim] (head h = kv * G + g); slot 1 is left unwritten.
