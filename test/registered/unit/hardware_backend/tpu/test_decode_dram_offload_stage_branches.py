@@ -571,6 +571,41 @@ class TestSlidingWindow(unittest.TestCase):
         match = decode.stores()[0].match((None, None), _tokens(1, 2, 3, 4, 9))
         self.assertEqual((match.pages, match.window), ([0, 1, 2, 3], [1, 5]))
 
+    def test_a_complete_returned_window_needs_no_new_read(self):
+        decode = _Decode(ranks=8, stages=8, window_pages=3, budget_pages=128)
+        decode.land(1, _tokens(1, 2, 3, 4, 5), window_ends=[3, 5])
+        for channel in decode.channels:
+            channel.started.clear()
+        # The centre checkpoint uses the last two slots from the earlier
+        # window and the middle slot from the later one, in path order.
+        decode.land(2, _tokens(1, 2, 3, 4))
+        for channel, store in zip(decode.channels, decode.stores()):
+            self.assertEqual(channel.started, [])
+            self.assertFalse(store.has_pins())
+            self.assertEqual(store.stats["extension_window_pages_found"], 1)
+            match = store.match((None, None), _tokens(1, 2, 3, 4, 99))
+            self.assertEqual((match.pages, match.window), ([0, 1, 2, 3], [4, 0, 1]))
+        self.assertEqual(decode.acks(), {f"stage{i}": [True, True] for i in range(8)})
+
+    def test_fork_reads_only_its_own_last_page(self):
+        decode = _Decode(ranks=2, stages=2, window_pages=3, budget_pages=128)
+        decode.land(1, _tokens(1, 2, 3, 4, 5))
+        for channel in decode.channels:
+            channel.started.clear()
+        decode.land(2, _tokens(1, 2, 3, 4, 99))
+        for stage, channel in enumerate(decode.channels):
+            full, swa = channel.started
+            self.assertEqual(full[3], [1000 * stage + 4])
+            self.assertEqual(swa[3], [5000 * (stage + 1) + 4])
+            self.assertEqual(len(swa[4]), 1)
+            self.assertNotIn(swa[4][0], [0, 1, 2])
+        for store in decode.stores():
+            sibling = store.match((None, None), _tokens(1, 2, 3, 4, 99))
+            self.assertEqual(sibling.window, [0, 1, 3])
+            self.assertEqual(
+                store.match((None, None), _tokens(1, 2, 3, 4, 5)).window, [0, 1, 2]
+            )
+
     def test_stages_that_bring_different_windows_are_not_landed(self):
         decode = _Decode(ranks=2, stages=2, window_pages=2)
         decode.push(1, _tokens(1, 2, 3, 4, 5), window_ends=[2, 5])

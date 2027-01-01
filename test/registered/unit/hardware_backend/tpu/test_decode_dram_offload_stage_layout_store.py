@@ -346,9 +346,107 @@ class TestSlidingWindows(unittest.TestCase):
         _land(store, "s", _tokens(1, 2, 3), with_window=True)
         landing = store.reserve("s", _tokens(1, 2), with_window=True)
         self.assertEqual((landing.new_pages, landing.first_new_page), ([], 2))
-        self.assertEqual(landing.window, [2, 3])
+        # Page 2 of the shorter branch is also page 2 of the longer one.
+        self.assertEqual(landing.window, [2, 0])
+        self.assertEqual(landing.window_reads, [(0, 2)])
         store.commit(landing)
         self.assertEqual(store.match("s", _tokens(1, 2, 8)).pages, [0, 1])
+
+    def test_shorter_checkpoint_reuses_both_sides_without_a_read(self):
+        store = self._store(pages=14, window_pages=4, windows=2)
+        tokens = _tokens(*range(14))
+        _land(store, "s", tokens, with_window=True, window_ends=[12])
+        before = dict(store._window_refs)
+        shorter = tokens[:-PAGE]
+        landing = store.reserve("s", shorter, with_window=True)
+        self.assertEqual(landing.window, [5, 0, 1, 2])
+        self.assertEqual((landing.new_pages, landing.window_reads), ([], []))
+        self.assertEqual(store.stats["extension_window_pages_found"], 1)
+        _check(self, store, [landing])
+        store.abort(landing)
+        self.assertEqual(store._window_refs, before)
+        self.assertFalse(store.has_pins())
+        _check(self, store)
+
+        # Only commit publishes the new checkpoint and it needs no new ids.
+        landing = _land(store, "s", shorter, with_window=True)
+        self.assertEqual(landing.window_reads, [])
+        self.assertEqual(store.match("s", shorter).window, [5, 0, 1, 2])
+        self.assertTrue(store.holds("s", shorter, with_window=True))
+        self.assertEqual(set(store._window_refs), set(before))
+        _check(self, store)
+
+    def test_source_leaf_can_be_evicted_before_reused_pages_commit(self):
+        # Room for only one of two seven-page branches sharing six pages.
+        store = self._store(pages=7, window_pages=4, windows=2)
+        _land(store, "s", _tokens(*range(7)), with_window=True)
+        tokens = _tokens(*range(6), 99)
+        slot = store.reserve("s", tokens, with_window=True)
+        self.assertEqual(store.stats["evicted_pages"], 1)
+        self.assertEqual(slot.first_new_page, 6)
+        self.assertEqual(slot.window[:3], [0, 1, 2])
+        self.assertEqual(slot.window_reads, [(6, slot.window[-1])])
+        _check(self, store, [slot])
+        store.commit(slot)
+        self.assertEqual(store.match("s", tokens).window, slot.window)
+        _check(self, store)
+
+    def test_shared_ids_are_released_after_a_failed_reservation(self):
+        store = self._store(pages=7, window_pages=4, windows=2)
+        tokens = _tokens(*range(7))
+        _land(store, "s", tokens, with_window=True)
+        pinned = store.match("s", tokens)
+        store.pin(pinned)
+        before = dict(store._window_refs)
+        self.assertIsNone(store.reserve("s", _tokens(*range(6), 99), with_window=True))
+        self.assertEqual(store.stats["extension_window_pages_found"], 3)
+        self.assertEqual(store._window_refs, before)
+        store.unpin(pinned)
+        _check(self, store)
+
+    def test_a_push_can_still_supply_a_missing_earlier_window(self):
+        store = self._store(pages=15, window_pages=4, windows=4)
+        _land(store, "s", _tokens(*range(14)), with_window=True, window_ends=[12])
+        slot = store.reserve(
+            "s", _tokens(*range(13)), with_window=True, window_ends=[6]
+        )
+        self.assertEqual(slot.window, [5, 0, 1, 2])
+        self.assertEqual([i for i, _ in slot.window_reads], [2, 3, 4, 5])
+        store.commit(slot)
+        self.assertEqual(store.match("s", _tokens(*range(6), 99)).num_pages, 6)
+        _check(self, store)
+
+    def test_shared_pages_of_an_interior_window_survive_an_abort(self):
+        store = self._store(pages=16, window_pages=4, windows=4)
+        _land(store, "s", _tokens(*range(8)), with_window=True)
+        before = dict(store._window_refs)
+        slot = store.reserve(
+            "s", _tokens(*range(7), *range(20, 25)), with_window=True, window_ends=[7]
+        )
+        self.assertEqual(slot.first_new_page, 7)
+        self.assertEqual(slot.checkpoints[0][1][1:], [0, 1, 2])
+        self.assertEqual([i for i, _ in slot.window_reads], [8, 9, 10, 11, 3])
+        _check(self, store, [slot])
+        store.abort(slot)
+        self.assertEqual(store._window_refs, before)
+        _check(self, store)
+
+    def test_never_take_uncommitted_ambiguous_or_foreign_pages(self):
+        store = self._store(pages=22, window_pages=4, windows=5)
+        tokens = _tokens(*range(7))
+        head = tokens[:-PAGE]
+        _land(store, "other", tokens, with_window=True)
+        _land(store, "s", head)
+        pending = store.reserve("s", tokens, with_window=True)
+        for phase in ("pending", "fork"):
+            if phase == "fork":
+                store.commit(pending)
+                _land(store, "s", _tokens(*range(6), 99), with_window=True)
+            slot = store.reserve("s", head, with_window=True)
+            self.assertEqual([i for i, _ in slot.window_reads], [2, 3, 4, 5])
+            store.abort(slot)
+        self.assertEqual(store.stats["extension_window_pages_found"], 3)
+        _check(self, store)
 
     def test_eviction_leaves_no_path_that_cannot_be_resumed(self):
         store = self._store(pages=4, windows=2)
@@ -934,7 +1032,9 @@ class TestRanksHoldTheSameIndex(unittest.TestCase):
             for _ in range(3)
         ]
         open_landings, pinned = [], []
-        for step in range(900):
+        # Reusing extension ids changes when a spare is actually needed.
+        # Exercise both reclaim and a subsequent read at a spare.
+        for step in range(3600):
             action = rng.random()
             scope = rng.choice(("a", "b"))
             tokens = _tokens(*(rng.randrange(3) for _ in range(rng.randrange(1, 6))))
@@ -995,6 +1095,7 @@ class TestRanksHoldTheSameIndex(unittest.TestCase):
         self.assertGreater(ranks[0].stats["handed_back"], 0)
         self.assertEqual(ranks[0].stats["superseded_windows"] > 0, stride > 0)
         self.assertEqual(ranks[0].stats["resumed_at_spare"] > 0, stride > 0)
+        self.assertGreater(ranks[0].stats["extension_window_pages_found"], 0)
         # Windows that overlap shared ids on the way.
         self.assertTrue(self.shared_ids)
 
