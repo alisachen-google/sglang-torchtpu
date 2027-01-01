@@ -395,6 +395,64 @@ class TestWriteBackCopyAhead(CustomTestCase):
             self.addCleanup(cache.dec_host_lock_ref, child, receipt)
         return cache, allocator, controller, parent, child
 
+    def test_size_first_victim_once_the_full_deficit_is_known(self):
+        for goal, expected in ((3, 8), (8, 8), (9, 9), (12, 12), (13, 20), (20, 20)):
+            with self.subTest(goal=goal):
+                cache, allocator, c, parent, child = self._blocked_parent(
+                    spare=24, copy_ahead=8
+                )
+                before = allocator.available_size()
+                leaf = _node(cache, parent)
+                age = leaf.last_access_time
+                values = leaf.component_data[FULL].value.clone()
+                c.waits.clear()
+                cache.check_hicache_events()
+                self.assertFalse(cache.ongoing_write_through)
+                self.assertEqual(len(leaf.key), 20)
+                result = cache.evict(EvictParams(num_tokens=goal))
+                self.assertEqual(result.num_tokens_evicted, expected)
+                self.assertEqual(allocator.available_size(), before + expected)
+                self.assertEqual(c.host.available_size(), 24 - expected)
+                self.assertEqual(len(c.waits), 1)
+                self.assertIs(_node(cache, child).parent, leaf)
+                self.assertTrue(leaf.evicted and leaf.backuped)
+                if expected < 20:
+                    self.assertEqual(leaf.parent.last_access_time, age)
+                    self.assertTrue(
+                        torch.equal(
+                            leaf.parent.component_data[FULL].value, values[:-expected]
+                        )
+                    )
+
+    def test_size_first_victim_preserves_device_priority(self):
+        cache, allocator, c, parent, _ = self._blocked_parent(spare=28, copy_ahead=8)
+        other = _insert(cache, allocator, [9] * 4)
+        c.waits.clear()
+        self.assertEqual(cache.evict(EvictParams(num_tokens=3)).num_tokens_evicted, 8)
+        self.assertTrue(_node(cache, parent).evicted)
+        self.assertFalse(_node(cache, other).evicted)
+        self.assertEqual(len(c.waits), 1)
+
+    def test_size_first_victim_does_not_consume_host_or_touch_other_paths(self):
+        for spare, keep in ((7, False), (24, True)):
+            with self.subTest(spare=spare, keep=keep):
+                cache, _, c, parent, _ = self._blocked_parent(spare=spare, copy_ahead=8)
+                cache.tree_core.keeps_full_host_duplicates = keep
+                ca = cache._write_back_copy_ahead
+                ca.fit_full_shortfall(0)
+                ca.fit_full_shortfall(3)
+                self.assertFalse(cache.ongoing_write_through)
+                self.assertEqual(len(_node(cache, parent).key), 20)
+                self.assertEqual(c.host.available_size(), spare)
+        cache, allocator, c, parent, _ = self._blocked_parent(spare=24, copy_ahead=8)
+        before = allocator.available_size()
+        r = cache._evict(
+            EvictParams(num_tokens=4),
+            satisfied=lambda: allocator.available_size() >= before + 4,
+        )
+        self.assertEqual(r.num_tokens_evicted, 20)
+        self.assertEqual(len(_node(cache, parent).key), 20)
+
     def test_blocked_full_write_back_demotes_only_requested_tail_after_ack(self):
         for ahead in (0, 8):
             with self.subTest(ahead=ahead):
