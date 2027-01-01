@@ -731,6 +731,76 @@ class TestOneWindowAResumeStride(unittest.TestCase):
         ends = [store.match("s", _tokens(8, 9)).window for store in stores]
         self.assertEqual(ends[0], ends[1])
 
+    def test_reclaim_prefers_a_nearby_fallback_with_the_same_page_relief(self):
+        for previous, kept in ((None, True), (5, True), (6, False)):
+            with self.subTest(previous=previous):
+                # 10 and 11 are in one stride. For a request that leaves
+                # at 10, losing that boundary means going back to the last
+                # committed window, possibly all the way to the root.
+                store = self._store(windows=4 + int(previous is not None))
+                self._turns(store, ([previous] if previous else []) + [10, 11])
+                self._turns(store, [1, 2], first=50)
+                self.assertIsNotNone(_land(store, "s", _tokens(90), with_window=True))
+                self.assertEqual(store.stats["window_reclaim_reordered"], int(kept))
+                self.assertEqual(store.stats["superseded_windows"], 1)
+                self.assertEqual(store.stats["evicted_pages"], 0)
+                a = store.match("s", _tokens(*range(1, 11), 99))
+                self.assertEqual(a.num_pages, 10 if kept else previous)
+                b = store.match("s", _tokens(50, 99))
+                self.assertEqual(b is None, kept)
+                _check(self, store)
+
+    def test_a_handed_back_branch_still_goes_first(self):
+        store = self._store()
+        self._turns(store, [10, 11])
+        self._turns(store, [1, 2], first=50)
+        store.match("s", _tokens(*range(1, 12)))
+        _land(store, "s", _tokens(90), with_window=True)
+        self.assertEqual(store.stats["window_reclaim_reordered"], 0)
+        self.assertIsNone(store.match("s", _tokens(*range(1, 11), 99)))
+        self.assertEqual(store.match("s", _tokens(50, 99)).num_pages, 1)
+        _check(self, store)
+
+    def test_pinned_alternative_never_blocks_reclaim(self):
+        store = self._store()
+        self._turns(store, [10, 11])
+        self._turns(store, [1, 2], first=50)
+        pinned = store.match("s", _tokens(50, 99))
+        store.pin(pinned)
+        self.assertIsNotNone(_land(store, "s", _tokens(90), with_window=True))
+        self.assertEqual(store.match("s", _tokens(50, 99)).window, pinned.window)
+        self.assertEqual(store.stats["evicted_pages"], 0)
+        self.assertEqual(store.stats["window_reclaim_reordered"], 0)
+        store.unpin(pinned)
+        _check(self, store)
+
+    def test_one_shared_id_is_not_two_free_ids(self):
+        store = self._store(pages=24, windows=5, window_pages=2)
+        self._turns(store, [10, 12])
+        for first in (50, 70):
+            self._turns(store, [2, 3], first=first)
+        # Ten physical window pages in use. Each short branch has a
+        # spare, but neither releases both of the needed pages by itself.
+        self.assertEqual(store._windows.free(), 0)
+        self.assertIsNotNone(_land(store, "s", _tokens(90, 91), with_window=True))
+        self.assertEqual(store.stats["window_reclaim_reordered"], 0)
+        self.assertEqual(store.stats["superseded_windows"], 1)
+        self.assertEqual(store.stats["evicted_pages"], 0)
+        _check(self, store)
+
+    def test_a_pending_parent_window_is_not_a_fallback(self):
+        store = self._store(pages=32, windows=5)
+        self._turns(store, [10, 11])
+        pending = store.reserve("s", _tokens(*range(1, 7)), with_window=True)
+        self.assertIsNotNone(pending)
+        self._turns(store, [1, 2], first=50)
+        self.assertIsNotNone(_land(store, "s", _tokens(90), with_window=True))
+        self.assertEqual(store.stats["window_reclaim_reordered"], 1)
+        self.assertEqual(store.stats["evicted_pages"], 0)
+        store.abort(pending)
+        self.assertEqual(store.match("s", _tokens(*range(1, 11), 99)).num_pages, 10)
+        _check(self, store)
+
     def test_a_negative_stride_is_refused(self):
         with self.assertRaises(ValueError):
             self._store(resume_stride_pages=-1)
