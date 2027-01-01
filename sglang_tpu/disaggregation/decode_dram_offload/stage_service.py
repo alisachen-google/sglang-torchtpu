@@ -29,16 +29,28 @@ class DecodeService:
         self.boots = deque(maxlen=2 * stages)
         self.starts = deque(maxlen=2 * stages)
         self.reports = deque(maxlen=self.boots.maxlen)
+        self._supply: dict[str, int] = {}
 
     def reset(self):
         self.boots.clear()
         self.starts.clear()
         self.reports.clear()
+        self._supply.clear()
 
     def bootstrap(self, req, margin: int | None = None):
         peer = _peer(req)
         if peer:
+            oldest = self.boots[0] if self.boots else None
             self.boots.append(peer)
+            if oldest and oldest not in self.boots:
+                self._supply.pop(oldest, None)
+            if margin is None:
+                self._supply.pop(peer, None)
+            else:
+                # A first checkpoint can still need more chunks or a transfer.
+                # Rank halfway between none and all of these starts reaching
+                # decode. Count confirmed rows twice, in-flight starts once.
+                self._supply[peer] = 2 * margin
             # The last observation for a peer wins, including a missing
             # report. Expire it by admission count, without a wall clock.
             self.reports.append((peer, margin))
@@ -49,6 +61,8 @@ class DecodeService:
         if peer:
             req._pd_first_service = None
             self.starts.append(peer)
+            if peer in self._supply:
+                self._supply[peer] += 1
 
     def propose(self, waiting, key, tokens_per_arrival: int):
         """Only pass an ordinary LPF head within the two windows' age budget."""
@@ -63,7 +77,6 @@ class DecodeService:
         gap.subtract(self.starts)
         if len(gap) < 2:
             return None
-        reports = dict(self.reports)
         head = min(waiting, key=key)
         peer = _peer(head)
         ordinary, rank = key(head)
@@ -76,11 +89,9 @@ class DecodeService:
             other = _peer(req)
             if not other or peer == other or req.arrival_seq is None:
                 continue
-            here, there = reports.get(peer), reports.get(other)
+            here, there = self._supply.get(peer), self._supply.get(other)
             if here is not None and there is not None:
-                # Negative means unfilled rows. Prefer the less supplied
-                # peer and leave ties in LPF order. A report is never a
-                # reservation, permission to run or a reason to wait.
+                # Leave equal estimates in LPF order.
                 if there >= here:
                     continue
             elif not gap[peer] < 0 < gap[other]:
