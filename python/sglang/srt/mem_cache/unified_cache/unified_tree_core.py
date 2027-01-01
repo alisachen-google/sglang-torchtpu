@@ -492,6 +492,8 @@ class _InsertWalkState(msgspec.Struct):
 
     phase: _InsertPhase
     node: UnifiedTreeNode
+    # Keep the aligned key intact across barriers. total_prefix_length is
+    # the logical offset into it, while value follows the unmatched suffix.
     key: RadixKey
     value: torch.Tensor
     params: InsertParams
@@ -1300,14 +1302,14 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         node = self.root_node
         matched_len = 0
         pinned_len = 0
-        while len(key) > 0:
-            child = node.children.get(key.child_key(self.page_size))
+        while matched_len < len(key):
+            child = node.children.get(key.child_key_at(matched_len, self.page_size))
             if child is None:
                 break
             value = child.component_data[BASE_COMPONENT_TYPE].value
             if value is None:
                 break
-            prefix_len = child.key.match(key, page_size=self.page_size)
+            prefix_len = child.key.match_at(key, matched_len, page_size=self.page_size)
             if prefix_len == 0:
                 break
             matched_len += prefix_len
@@ -1315,7 +1317,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             pinned_len += len(child.key)
             if prefix_len < len(child.key):
                 break
-            key = key[prefix_len:]
         return matched_len, node.id, pinned_len
 
     def _match_post_processor(
@@ -1531,15 +1532,16 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """
         node = self.root_node
         total_prefix_length = 0
-        while len(key) > 0:
-            child_key = key.child_key(self.page_size)
+        while total_prefix_length < len(key):
+            child_key = key.child_key_at(total_prefix_length, self.page_size)
             if child_key not in node.children:
                 break
             child = node.children[child_key]
-            prefix_len = child.key.match(key, page_size=self.page_size)
+            prefix_len = child.key.match_at(
+                key, total_prefix_length, page_size=self.page_size
+            )
             node = child
             total_prefix_length += prefix_len
-            key = key[prefix_len:]
             if prefix_len < len(child.key):
                 # The walk would split here; the fragment inherits this base.
                 break
@@ -1600,7 +1602,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def _insert_walk_step(self, state: _InsertWalkState) -> None:
         """Process one walked node, appending its barrier actions to the state."""
         key = state.key
-        child_key = key.child_key(self.page_size) if len(key) else None
+        offset = state.total_prefix_length
+        child_key = (
+            key.child_key_at(offset, self.page_size) if offset < len(key) else None
+        )
         if child_key not in state.node.children:
             state.phase = _InsertPhase.COMMIT
             return
@@ -1609,7 +1614,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # Under joint_lru an access to only the prefix keeps the suffix's recency.
         suffix_time = node.last_access_time if self.joint_lru is not None else None
         self._touch_node(node)
-        prefix_len = node.key.match(key, page_size=self.page_size)
+        prefix_len = node.key.match_at(key, offset, page_size=self.page_size)
         if prefix_len < len(node.key):
             suffix = node
             node, action = self._split_node(node.key, node, prefix_len)
@@ -1718,7 +1723,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             state.pending_actions.append(self._insert_backup_action(state, node))
         state.node = node
         state.total_prefix_length += prefix_len
-        state.key = state.key[prefix_len:]
         state.value = state.value[prefix_len:]
         state.overlap_node = None
         state.overlap_prefix_len = 0
@@ -1730,25 +1734,21 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # value alone; auxiliary components (SWA, Mamba) may legitimately hold
         # only a tombstone for this span (e.g. the whole leaf is outside the SWA
         # window). Materialize it anyway so the Full KV stays cacheable.
-        if len(state.key):
-            state.result.record_adopted_range(
-                BASE_COMPONENT_TYPE,
-                state.total_prefix_length,
-                state.total_prefix_length + len(state.key),
-            )
+        start = state.total_prefix_length
+        end = len(state.key)
+        if start < end:
+            state.result.record_adopted_range(BASE_COMPONENT_TYPE, start, end)
             state.target_node = self._add_new_node(
                 state.node,
-                state.key,
+                state.key[start:] if start else state.key,
                 state.value,
                 priority=state.priority,
                 session_id=state.params.session_id,
                 rotation_base=state.params.rotation_base,
             )
             output_start = state.params.output_start
-            if output_start is not None and output_start < (
-                state.total_prefix_length + len(state.key)
-            ):
-                offset = max(0, output_start - state.total_prefix_length)
+            if output_start is not None and output_start < end:
+                offset = max(0, output_start - start)
                 state.target_node.output_offset = offset
                 state.target_node.created_output_offset = offset
             state.is_new_leaf = True
@@ -1819,7 +1819,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self, key: RadixKey, child: UnifiedTreeNode, split_len: int
     ) -> tuple[UnifiedTreeNode, Optional[CacheAction | ComponentAction]]:
         new_node = self._new_node(priority=child.priority)
-        new_node.children = {key[split_len:].child_key(self.page_size): child}
+        new_node.children = {key.child_key_at(split_len, self.page_size): child}
         new_node.parent = child.parent
         new_node.key = child.key[:split_len]
         new_node.hit_count = child.hit_count
@@ -2980,19 +2980,13 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         host_prefix_len = 0
         refilled_host_node = None
         cache_actions: list[CacheAction | ComponentAction] = []
-        while len(key) > 0 and child_key in node.children:
+        while matched_length < total_len and child_key in node.children:
             node = node.children[child_key]
             # Under joint_lru an access to only the prefix keeps the suffix's recency.
             suffix_time = node.last_access_time if self.joint_lru is not None else None
             self._touch_node(node)
-            prefix_len = node.key.match(key, page_size=self.page_size)
-
-            matched_host_value = host_value[:prefix_len]
-            matched_hash_value = hash_value[: prefix_len // self.page_size]
-
-            key = key[prefix_len:]
-            host_value = host_value[prefix_len:]
-            hash_value = hash_value[prefix_len // self.page_size :]
+            start = matched_length
+            prefix_len = node.key.match_at(key, start, page_size=self.page_size)
             matched_length += prefix_len
 
             if prefix_len < len(node.key):
@@ -3006,9 +3000,13 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             if not self.is_write_back:
                 full_data = node.component_data[BASE_COMPONENT_TYPE]
                 if full_data.host_value is None:
-                    full_data.host_value = matched_host_value.clone()
+                    full_data.host_value = host_value[start:matched_length].clone()
                     if node.hash_value is None:
-                        node.hash_value = list(matched_hash_value)
+                        node.hash_value = list(
+                            hash_value[
+                                start // self.page_size : matched_length // self.page_size
+                            ]
+                        )
                     self.kv_events.record_store(node, medium=StorageMedium.CPU)
                     self._update_evictable_leaf_sets(node)
                     if node.parent is not None:
@@ -3022,15 +3020,15 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     )
                     host_prefix_len += prefix_len
 
-            if len(key):
-                child_key = key.child_key(self.page_size)
+            if matched_length < total_len:
+                child_key = key.child_key_at(matched_length, self.page_size)
 
         result = InsertResult(
             prefix_len=(matched_length if self.is_write_back else host_prefix_len),
             total_len=total_len,
             cache_actions=cache_actions,
         )
-        if len(key) == 0:
+        if matched_length == total_len:
             if node is not self.root_node and (
                 refilled_host_node is not None
                 or node.component_data[BASE_COMPONENT_TYPE].host_value is not None
@@ -3042,12 +3040,16 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         if node is not self.root_node and not node.backuped and not self.is_write_back:
             logger.info(
                 "HiCache prefetch dropped %d-token refill under un-backed-up node %d",
-                len(host_value),
+                len(host_value[matched_length:]),
                 node.id,
             )
             result.host_insert_dropped = True
             return result
 
+        if matched_length:
+            key = key[matched_length:]
+            host_value = host_value[matched_length:]
+            hash_value = hash_value[matched_length // self.page_size :]
         new_node = self._new_node(priority=node.priority)
         new_node.parent = node
         new_node.key = key
@@ -3456,12 +3458,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """Yield nodes and their matched spans along ``key`` through ``end``."""
         node = self.root_node
         pos = 0
-        remaining = key
-        while pos < end and len(remaining) > 0:
-            child = node.children.get(remaining.child_key(self.page_size))
+        while pos < end and pos < len(key):
+            child = node.children.get(key.child_key_at(pos, self.page_size))
             if child is None or (child.evicted and not child.backuped):
                 return
-            prefix_len = child.key.match(remaining, page_size=self.page_size)
+            prefix_len = child.key.match_at(key, pos, page_size=self.page_size)
             if prefix_len == 0:
                 return
             yield child, pos, prefix_len
@@ -3469,7 +3470,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 return
             node = child
             pos += prefix_len
-            remaining = remaining[prefix_len:]
 
     def swa_tombstone_ranges(
         self,
