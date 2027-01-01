@@ -138,6 +138,18 @@ def _make_fast_rget(k: KernelCtx):
     return _rget
 
 
+def _can_pair_p8(rget, i, hi):
+    """Test two adjacent experts in a nonempty owner tail, including loop exit.
+
+    With tail_p8_enabled, route_tiled sorts <=8 before >8 *within* each
+    owner. Counts inside a bucket may be unordered. Only the second
+    count is needed. The guard alone doesn't prevent the scalar load
+    when i == hi, so clamp to the owner's last valid entry.
+    """
+    nxt = i + 1
+    return (nxt < hi) & (rget("ex_cnt", jnp.minimum(nxt, hi - 1)) <= 8)
+
+
 def expert_io_tiled(k: KernelCtx, l, kind, n_u, *, uniq_early=None, before_slot4=None):
     """Expert slab ring of layer l for the row-tiled expert loop (the base program's
 
@@ -2770,14 +2782,13 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
     def _run_pipelined_p8(lo, hi, sl0):
         """Isolated software-pipelined ``ex_p8`` prefix consuming all consecutive ``<=8`` pairs.
 
-        Guarded by ``can_start_p8`` so at least one pair runs whenever entered; zeros
+        Guarded by ``_can_pair_p8`` so at least one pair runs whenever entered; zeros
         ``b8_refs`` in ``S["acc"][0:16, :He//2]`` once on entry and drains ``last_B``
         immediately on exit before any ``ex_p16``/``ex_c8``/``ex_f16`` arm touches ``S["acc"]``.
         Because ``route_tiled`` sub-sorts ``<=8`` before ``>8`` when ``tail_p8_enabled``,
         no ``<=8`` pair can remain after exit.
         """
         q_w = He // 4
-        n_max = jnp.maximum(hi - 1, 0)
         b8_refs = [
             S["acc"].at[pl.ds(0, 8), pl.ds(0, q_w)],
             S["acc"].at[pl.ds(0, 8), pl.ds(q_w, q_w)],
@@ -2787,7 +2798,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         for q in range(4):
             for c0 in range(0, q_w, 512):
                 b8_refs[q][:, pl.ds(c0, 512)] = jnp.zeros((8, 512), f32)
-        init_off = rget("ex_off", jnp.minimum(lo, n_max))
+        init_off = rget("ex_off", lo)
         init_cnt = jnp.int32(1)
         init_amax = jnp.zeros((8, LANE), f32) if c.y_quant else jnp.int32(0)
 
@@ -2820,15 +2831,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             )
 
         def _p8_cond(st):
-            i, _, _, _, _ = st
-            has_nxt = i + 1 < hi
-            nxt_i = jnp.minimum(i + 1, n_max)
-            return has_nxt & (
-                jnp.maximum(
-                    rget("ex_cnt", jnp.minimum(i, n_max)), rget("ex_cnt", nxt_i)
-                )
-                <= 8
-            )
+            return _can_pair_p8(rget, st[0], hi)
 
         def _p8_step(st):
             i, sl_a, prev_off, prev_cnt, prev_amax = st
@@ -3005,17 +3008,12 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         """Run ``[lo, hi)`` (optional odd <=4 tail, then 5..8 experts, then >8 experts):
         pairs adjacent <=8-row experts in ``ex_p8`` (and 9..16-row experts in ``ex_p16``
         when ``use_tail_p16``). Never cross the owner boundary at ``hi``."""
-        n_max = jnp.maximum(hi - 1, 0)
+        if sl0 is None:
+            sl0 = _slot_mod(lo)
+        n_max = hi - 1
         if pipe_p8_bpack:
-            can_start_p8 = (lo + 1 < hi) & (
-                jnp.maximum(
-                    rget("ex_cnt", jnp.minimum(lo, n_max)),
-                    rget("ex_cnt", jnp.minimum(lo + 1, n_max)),
-                )
-                <= 8
-            )
             lo, sl0 = jax.lax.cond(
-                can_start_p8,
+                _can_pair_p8(rget, lo, hi),
                 lambda: _run_pipelined_p8(lo, hi, sl0),
                 lambda: (lo, sl0),
             )
@@ -3276,7 +3274,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     tail_lo = lo + 2 * n_p4
                     if pipe_p4_bpack:
                         _run_pipelined_p4(lo, n_p4)
-                        sl_tail = _slot_mod(tail_lo)
+                        sl_tail = None
                     elif nslot & (nslot - 1) == 0:
                         carry = jax.lax.fori_loop(
                             0,
@@ -3284,7 +3282,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                             lambda t, cr: pair_body(lo + 2 * t, cr, "few"),
                             carry,
                         )
-                        sl_tail = _slot_mod(tail_lo)
+                        sl_tail = None
                     else:
 
                         def pstep4(t, st):
@@ -3295,7 +3293,13 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         carry, sl_tail = jax.lax.fori_loop(
                             0, n_p4, pstep4, (carry, _slot_mod(lo))
                         )
-                    carry = tail_p8_run(tail_lo, hi, carry, sl_tail)
+                    # Keep the owner send below, even when all experts were
+                    # paired by p4 or this owner has no local experts.
+                    carry = jax.lax.cond(
+                        tail_lo < hi,
+                        lambda: tail_p8_run(tail_lo, hi, carry, sl_tail),
+                        lambda: carry,
+                    )
                 else:
                     carry = expert_run(lo, mid, carry, part="few")
                     if split16:
