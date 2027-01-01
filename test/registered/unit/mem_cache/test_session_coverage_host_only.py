@@ -231,6 +231,7 @@ class TestHostOrder(CustomTestCase):
             host_lru_lists={SWA: host_lru},
             enable_session_radix_cache=True,
             swa_host_evict_passed_first=False,
+            swa_host_keep_chained=False,
             evictable_host_leaves=set(),
             _evict_component_and_detach_lru=evict,
             _cascade_evict=lambda *args, **kwargs: None,
