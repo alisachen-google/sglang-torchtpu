@@ -329,6 +329,7 @@ class TestAdmissionAbortNotEnqueued(CustomTestCase):
             waiting_queue=IndexedReqList(ListKind.WAITING),
             processed_tokens_counter=0,
             _set_or_validate_priority=MagicMock(return_value=True),
+            arrival_seq_counter=0,
             _abort_on_queued_limit=MagicMock(return_value=False),
             _prefetch_kvcache=MagicMock(),
             invariant_checker=MagicMock(),
