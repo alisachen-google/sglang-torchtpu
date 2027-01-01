@@ -433,6 +433,45 @@ class WriteBackCopyAhead:
     def _inflight(self, *, swa: bool) -> int:
         return self._inflight_tokens[swa]
 
+    def _fit_first_full_victim(
+        self, core: UnifiedTreeCore, node: UnifiedTreeNode, budget: int
+    ) -> bool:
+        """A Full-only suffix can occupy an otherwise idle copy window.
+
+        Only split an actual leaf, never a projected parent behind another
+        candidate. Use a whole window of pages, without reclaiming host
+        memory for speculation. The normal copy path still owns its ack.
+        """
+        cache = self._cache
+        if (
+            budget != self._caps[False]
+            or cache.buffer_pipeline is not None
+            or core.joint_lru is not None
+            or core.keeps_full_host_duplicates
+        ):
+            return False
+        size = cache.page_size
+        tokens = budget // size * size
+        host = cache.cache_controller.mem_pool_host
+        if (
+            not tokens
+            or host.anchor_entry.host_pool.shared_allocation_domain is not None
+            or host.available_size() < tokens
+        ):
+            return False
+        if (
+            cache.is_swa_enabled
+            and core.has_swa_host_pool
+            and core.lru_lists[ComponentType.SWA].skips_host_backup(node)
+        ):
+            return False
+        age = node.last_access_time
+        if core.split_write_back_tail(node.id, tokens) is None:
+            return False
+        # Splitting for a copy did not access this branch.
+        node.parent.last_access_time = node.last_access_time = age
+        return True
+
     def _cover_full(
         self, *, core: UnifiedTreeCore, budget: int, window: set[int]
     ) -> None:
@@ -453,7 +492,13 @@ class WriteBackCopyAhead:
                 continue
             covered += len(value)
             if covered > budget:
-                # Crossing the window's end: left to the synchronous backup.
+                # A smaller victim crossing the window's end can fit on a
+                # later refill. Don't cut it, or fragment a busy window.
+                if covered == len(value) and self._fit_first_full_victim(
+                    core, node, budget
+                ):
+                    window.add(node.id)
+                    self._keep_copied(node, swa=False)
                 break
             window.add(node.id)
             self._keep_copied(node, swa=False)

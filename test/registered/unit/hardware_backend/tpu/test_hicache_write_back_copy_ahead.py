@@ -395,6 +395,71 @@ class TestWriteBackCopyAhead(CustomTestCase):
             self.addCleanup(cache.dec_host_lock_ref, child, receipt)
         return cache, allocator, controller, parent, child
 
+    def test_oversized_victim_copies_first_window_without_freeing_it(self):
+        for ready in (False, True):
+            with self.subTest(ready=ready):
+                cache, allocator, c, parent, child = self._blocked_parent(
+                    spare=24, copy_ahead=8
+                )
+                before = allocator.available_size()
+                leaf = _node(cache, parent)
+                age = leaf.last_access_time
+                values = leaf.component_data[FULL].value.clone()
+                c.waits.clear()
+                cache.check_hicache_events()
+                self.assertEqual(len(leaf.key), 8)
+                self.assertEqual(leaf.last_access_time, age)
+                self.assertEqual(leaf.parent.last_access_time, age)
+                self.assertEqual(len(leaf.parent.key), 12)
+                self.assertIs(_node(cache, child).parent, leaf)
+                self.assertEqual(allocator.available_size(), before)
+                self.assertEqual(c.host.available_size(), 16)
+                self.assertEqual(set(cache.ongoing_write_through), {parent})
+                self.assertTrue(
+                    torch.equal(leaf.component_data[FULL].value, values[-8:])
+                )
+                if ready:
+                    c.land_all()
+                    cache.check_hicache_events()
+                result = cache.evict(EvictParams(num_tokens=3))
+                self.assertEqual(result.num_tokens_evicted, 8)
+                self.assertEqual(len(c.waits), int(not ready))
+                self.assertEqual(allocator.available_size(), before + 8)
+                self.assertEqual(c.host.available_size(), 16)
+                self.assertTrue(leaf.evicted and leaf.backuped)
+                self.assertTrue(
+                    torch.equal(leaf.parent.component_data[FULL].value, values[:-8])
+                )
+
+    def test_oversized_copy_protects_idle_host_and_does_not_cut_second_victim(self):
+        cache, _, c, parent, _ = self._blocked_parent(spare=7, copy_ahead=8)
+        cache.check_hicache_events()
+        self.assertEqual(len(_node(cache, parent).key), 20)
+        self.assertEqual(c.host.available_size(), 7)
+        cache, allocator, c, parent, _ = self._blocked_parent(spare=28, copy_ahead=8)
+        first = _insert(cache, allocator, [7] * 4)
+        _node(cache, first).last_access_time = 0
+        cache.check_hicache_events()
+        self.assertEqual(set(cache.ongoing_write_through), {first})
+        self.assertEqual(len(_node(cache, parent).key), 20)
+        self.assertEqual(c.host.available_size(), 24)
+
+    def test_oversized_copy_needs_a_whole_idle_window_and_an_eligible_leaf(self):
+        for attr in ("keeps_full_host_duplicates", "enable_storage"):
+            with self.subTest(attr=attr):
+                cache, _, c, parent, _ = self._blocked_parent(spare=24, copy_ahead=8)
+                with patch.object(cache.tree_core, attr, True):
+                    cache._write_back_copy_ahead.refill()
+                self.assertFalse(cache.ongoing_write_through)
+                self.assertEqual(len(_node(cache, parent).key), 20)
+                self.assertEqual(c.host.available_size(), 24)
+        cache, _, c, parent, _ = self._blocked_parent(spare=24, copy_ahead=8)
+        ca = cache._write_back_copy_ahead
+        self.assertFalse(
+            ca._fit_first_full_victim(cache.tree_core, _node(cache, parent), 4)
+        )
+        self.assertEqual(len(_node(cache, parent).key), 20)
+
     def test_blocked_full_write_back_demotes_only_requested_tail_after_ack(self):
         for ahead in (0, 8):
             with self.subTest(ahead=ahead):
