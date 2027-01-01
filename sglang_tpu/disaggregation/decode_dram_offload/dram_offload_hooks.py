@@ -573,7 +573,12 @@ def _move_bootstrapped_on_a_stage(
             req, recalled=req.bootstrap_room in extension.recall.recalled
         )
         if extension.service is not None:
-            extension.service.bootstrap(req)
+            margin = extension.push._ctx.channel.decode_queue_margin(req.bootstrap_room)
+            extension.service.bootstrap(req, margin)
+            if margin is not None and extension.push._tracer is not None:
+                extension.push._tracer.emit(
+                    "decode_queue_report", room=req.bootstrap_room, margin=margin
+                )
     extension.recall.drop_departed(queue.queue)
     return bootstrapped
 
@@ -679,6 +684,26 @@ def _record_scheduler_state_for_paused_engine(upstream: Callable, scheduler: Any
     return upstream(scheduler)
 
 
+def _report_decode_queue(queue: DecodePreallocQueue, room: int) -> None:
+    from sglang.srt.runtime_context import get_disagg
+
+    manager = getattr(queue, "kv_manager", None)
+    if manager is None or manager.attn_tp_rank != 0:
+        return
+    scheduler = queue.scheduler
+    # With a staged receive a waiting user can still need a host copy.
+    if (
+        scheduler.enable_priority_scheduling
+        or get_disagg().disaggregation_decode_host_receive_threshold < 1
+    ):
+        return
+    capacity = min(scheduler.req_to_token_pool.size, scheduler.max_running_requests)
+    if capacity <= 0:
+        return
+    available = scheduler.running_batch.batch_size() + len(scheduler.waiting_queue)
+    manager.dram_offload_channel.set_decode_queue_margin(room, available - capacity)
+
+
 def _send_kv_metadata(
     upstream: Callable,
     queue: DecodePreallocQueue,
@@ -699,6 +724,7 @@ def _send_kv_metadata(
     if tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get():
         source = _extension(queue.tree_cache).source
         req = decode_req.req
+        _report_decode_queue(queue, req.bootstrap_room)
         limit = offer_limit(req=req, page_size=page_size)
         source.offer_stage_prefix(
             room=req.bootstrap_room,

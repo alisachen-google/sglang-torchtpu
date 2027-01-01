@@ -317,6 +317,9 @@ class DramOffloadChannel:
         # Pipeline stage: the decode ranks that asked for a room's KV, as
         # (ranks of the decode, {rank: endpoint}); a push goes to them.
         self._stage_peers: Dict[int, Tuple[int, Dict[int, str]]] = {}
+        # Optional scheduling hint on the existing pipeline request. The
+        # decode and stage each retain it only for the life of the room.
+        self._queue_margins: Dict[int, int] = {}
 
     @property
     def _lock(self) -> Any:
@@ -340,6 +343,7 @@ class DramOffloadChannel:
         self._stage_offers.pop(room, None)
         # A leaf's route keeps its own reference to the peers.
         self._stage_peers.pop(room, None)
+        self._queue_margins.pop(room, None)
         for req_id in [
             req_id
             for req_id, done in self._reads.items()
@@ -708,13 +712,26 @@ class DramOffloadChannel:
 
     # ----- pipeline-parallel prefill, stage side --------------------------------------
 
+    def set_decode_queue_margin(self, room: int, margin: int) -> None:
+        """Snapshot taken on the decode scheduling thread before registration."""
+        with self._lock:
+            if room not in self._mgr._aborted:
+                self._queue_margins[room] = margin
+
+    def decode_queue_margin(self, room: int) -> Optional[int]:
+        with self._lock:
+            return self._queue_margins.get(room)
+
     def pipeline_consumer_fields(self, room: int) -> Dict[str, Any]:
         """Decode: what a room's pipeline request adds for the offload, the
         same to every stage: the offered page ids name a page in every stage
         pool."""
         with self._lock:
             pages, window = self.stage_offer_locked(room)
-            return dict(kv_offload=True, offer=list(pages), offer_window=list(window))
+            fields = dict(kv_offload=True, offer=list(pages), offer_window=list(window))
+            if room in self._queue_margins:
+                fields["decode_queue_margin"] = self._queue_margins[room]
+            return fields
 
     def on_pipeline_request(
         self, room: int, endpoint: str, consumer: Dict[str, Any]
@@ -724,7 +741,11 @@ class DramOffloadChannel:
         with self._lock:
             ranks = int(consumer["attn_tp_size"])
             peers = self._stage_peers.setdefault(room, (ranks, {}))
-            peers[1][int(consumer["attn_tp_rank"])] = endpoint
+            rank = int(consumer["attn_tp_rank"])
+            peers[1][rank] = endpoint
+            margin = consumer.get("decode_queue_margin")
+            if rank == 0 and type(margin) is int and room not in self._mgr._aborted:
+                self._queue_margins[room] = margin
             offer = consumer.get("offer")
             if (
                 offer
