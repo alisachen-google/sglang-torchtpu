@@ -75,11 +75,29 @@ QKVG_KNOBS: dict[str, int | bool] = {
 RPA_BLOCKS = ((1024, 1024), (512, 1024))
 # _dense_pallas (tm, tn)
 DENSE_TILES = (1024, 1024)
-# rows a chunk pads to (qkvg row tile)
+# Keep continuation cuts and the regular qkvg tile aligned. An optional
+# smaller compile bucket covers completed short batches only.
 ROW_ALIGN = 1024
+SHORT_ROWS = ROW_ALIGN // 2
 # stage operands before the weights: pos, kv_lens, cu_q, dist, pf, psw, stream
 N_STEP_ARGS = 7
 N_DENSE_WEIGHTS = 7  # rope, smalls, wqkvg, wo, wpool, wrouter, wunpool
+
+
+def supports_rows(rows: int) -> bool:
+    return rows == SHORT_ROWS or (rows > 0 and rows % ROW_ALIGN == 0)
+
+
+def _qkvg_knobs(rows: int):
+    if rows == SHORT_ROWS:
+        # Preserve the two sub-blocks pipelined by the q/k/v epilogues.
+        return dict(QKVG_KNOBS, tm=rows, sub=rows // 2)
+    return QKVG_KNOBS
+
+
+def _rpa_blocks(rows: int, swa: bool) -> tuple[int, int]:
+    bq, bkv = RPA_BLOCKS[1 if swa else 0]
+    return min(rows, bq), bkv
 
 
 def build_stage(
@@ -91,7 +109,7 @@ def build_stage(
     """-> body(pos, kv_lens, cu_q, dist, pf, psw, stream, rope, smalls, wqkvg, wo, wpool,
     wrouter, wunpool, *experts (4 per layer), *kv (one pool per layer)) -> (stream', [aux',] *kv').
 
-    stream f32 [T, H] (T a multiple of ROW_ALIGN); pf / psw the batched-RPA page tables of
+    stream f32 [T, H] (T satisfying supports_rows); pf / psw the batched-RPA page tables of
     the global / sliding-window pools; kv [pages, 2 * KV_HEADS, 16, 4, 256] fp8 per layer.
     When capture_layers is non-empty, each listed local layer's post-FFN residual stream
     (cast to bf16) is concatenated along the last axis and returned as aux' [T, C * H]
@@ -119,8 +137,10 @@ def build_stage(
         if len(kv) != n_layers:
             raise ValueError(f"{len(kv)} KV pools for {n_layers} layers")
         T = stream.shape[0]
-        if T % ROW_ALIGN:
-            raise ValueError(f"{T} rows: the PP stage needs multiples of {ROW_ALIGN}")
+        if not supports_rows(T):
+            raise ValueError(
+                f"{T} rows: the PP stage needs {SHORT_ROWS} or positive multiples of {ROW_ALIGN}"
+            )
         rope2 = rope_tables(jnp.take(rope, pos, axis=0))
         stream = stream.astype(F32)
         xq = None
@@ -144,7 +164,7 @@ def build_stage(
                     rope2,
                     use_rope=swa,
                     kv_direct=True,
-                    **QKVG_KNOBS,
+                    **_qkvg_knobs(T),
                 )
             with jax.named_scope("pp_rpa"):
                 os_ = []
@@ -161,7 +181,7 @@ def build_stage(
                         num_q_heads=KV_GROUP * gq,
                         sm_scale=ATTN_SCALE,
                         sliding_window=WINDOW if swa else None,
-                        blocks=RPA_BLOCKS[1 if swa else 0],
+                        blocks=_rpa_blocks(T, swa),
                         skip_zero_roll_stitch=True,
                         # the model's weightless attention-output head norm (the o-gate
                         # has none)

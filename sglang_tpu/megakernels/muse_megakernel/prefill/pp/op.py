@@ -20,7 +20,9 @@ from sglang_tpu.megakernels.muse_megakernel.prefill.pp.stage import (
     N_DENSE_WEIGHTS,
     N_STEP_ARGS,
     ROW_ALIGN,
+    SHORT_ROWS,
     build_stage,
+    supports_rows,
 )
 
 logger = logging.getLogger(__name__)
@@ -105,10 +107,10 @@ class MusePPStage(torch.nn.Module):
                 "SGLANG_TPU_MUSE_PP_PREFILL runs P/D prefill engines only (no decode steps)"
             )
         tokens = get_exec().graph.tpu_compile_tokens or ()
-        bad = [t for t in tokens if t % ROW_ALIGN]
+        bad = [t for t in tokens if not supports_rows(t)]
         if not tokens or bad:
             raise NotImplementedError(
-                f"SGLANG_TPU_MUSE_PP_PREFILL: tpu_compile_tokens must be multiples of "
+                f"SGLANG_TPU_MUSE_PP_PREFILL: tpu_compile_tokens must be {SHORT_ROWS} or positive multiples of "
                 f"{ROW_ALIGN}, got {bad}"
             )
         cfg = model.text_config
@@ -140,9 +142,9 @@ class MusePPStage(torch.nn.Module):
             raise NotImplementedError(
                 f"the Muse PP prefill stage runs pure extend batches, got {mode}"
             )
-        if num_tokens % ROW_ALIGN:
+        if not supports_rows(num_tokens):
             raise ValueError(
-                f"{num_tokens}-token extend step: the Muse PP prefill stage needs multiples "
+                f"{num_tokens}-token extend step: the Muse PP prefill stage needs {SHORT_ROWS} or positive multiples "
                 f"of {ROW_ALIGN} tokens (tpu_compile_tokens)"
             )
         return True
