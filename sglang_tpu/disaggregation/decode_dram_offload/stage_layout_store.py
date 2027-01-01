@@ -21,10 +21,10 @@ ends, so a window (its own pool, its own ids) hangs off the last page of each
 pushed length. Two windows of a path that overlap share the ids of the pages
 they both cover.
 
-A request that leaves a branch before its end resumes at the last window above
-where it leaves, as on the tensor-parallel pairing, where the decode's radix
-cache keeps the window of every pushed length until its window pool needs the
-room. So here: a window that a later one in its resume stride supersedes stays
+A request that leaves a branch between two committed windows can use their
+pages up to the fork if they cover its own sliding window. Otherwise it
+resumes at the last window above the fork. As on the tensor-parallel pairing,
+a window that a later one in its resume stride supersedes stays
 while window ids are idle, and is given back, least recently used first,
 before anything is evicted for a window.
 
@@ -178,6 +178,8 @@ class Match:
     end: _Page
     pages: List[int]
     window: List[int]
+    # For a window assembled at a fork, the two committed owners of its ids.
+    window_sources: Optional[Tuple[_Page, _Page]] = None
 
     @property
     def num_pages(self) -> int:
@@ -282,6 +284,7 @@ class StageLayoutStore:
                 "superseded_windows",
                 # Requests that resumed at such a window while it was kept.
                 "resumed_at_spare",
+                "resumed_between_windows",
                 # Offers: the prefill took the branch back, so the copy here
                 # goes first when room is needed.
                 "handed_back",
@@ -590,9 +593,51 @@ class StageLayoutStore:
 
     # ----- recall ----------------------------------------------------------------
 
+    def _resume_at(
+        self, end: _Page
+    ) -> Tuple[Optional[_Page], Optional[Tuple[_Page, _Page]]]:
+        """Use only committed windows. A fork can fall between two that
+        leave no gap: take the earlier window up to its end, then the later
+        one's pages up to the fork. Never search alternate children or
+        use any page after the fork.
+        """
+        if not self.window_pages or end.window is not None:
+            return end, None
+        before = end.parent
+        while before is not None and before.window is None:
+            before = before.parent
+        if before is not None:
+            after = end
+            while (
+                after.depth < before.depth + self.window_pages
+                and len(after.children) == 1
+            ):
+                (after,) = after.children.values()
+                if after.landing:
+                    break
+                if after.window is not None:
+                    return end, (before, after)
+        return before, None
+
+    def _resume_ids(
+        self, end: _Page, sources: Optional[Tuple[_Page, _Page]]
+    ) -> List[int]:
+        if sources is None:
+            # Short branches fill just the first ids.
+            return (end.window or [])[: end.depth]
+        before, after = sources
+        assert before.window is not None and after.window is not None
+        first = self._window_pages_of(end.depth).start
+        left = self._window_pages_of(before.depth).start
+        right = self._window_pages_of(after.depth).start
+        return (
+            before.window[first - left : before.depth - left]
+            + after.window[before.depth - right : end.depth - right]
+        )
+
     def match(self, scope: Hashable, tokens: Sequence[int]) -> Optional[Match]:
         """The longest stored prefix of ``tokens`` a prefill can resume from:
-        with windows, the longest that ends where a stored window ends."""
+        with windows, include a fully covered fork between two checkpoints."""
         level = self._roots.get(_root_digest(scope), {})
         path: List[_Page] = []
         node = None
@@ -607,9 +652,12 @@ class StageLayoutStore:
         # The request's prompt holds a stored branch to its end: the prefill
         # has all of it once the request ran, offered or not.
         whole = path[-1] if path and not path[-1].children else None
-        if self.window_pages:
-            while path and path[-1].window is None:
-                path.pop()
+        sources = None
+        if path and self.window_pages and path[-1].window is None:
+            end, sources = self._resume_at(path[-1])
+            del path[end.depth if end is not None else 0 :]
+            if sources is not None:
+                self.stats["resumed_between_windows"] += 1
         self.stats["matched"] += bool(path)
         if path and path[-1] in self._spares and self._superseded(path[-1]):
             self.stats["resumed_at_spare"] += 1
@@ -623,23 +671,26 @@ class StageLayoutStore:
                 (
                     "miss_no_window"
                     if stored
-                    else "miss_landing" if landing else "miss_not_stored"
+                    else "miss_landing"
+                    if landing
+                    else "miss_not_stored"
                 )
             ] += 1
             return None
         return Match(
             end=path[-1],
             pages=[node.page_id for node in path],
-            # A branch shorter than a window holds only its own pages of it.
-            window=list(path[-1].window or ())[: len(path)],
+            window=self._resume_ids(path[-1], sources),
+            window_sources=sources,
         )
 
     def explain(self, scope: Hashable, tokens: Sequence[int]) -> Dict[str, int]:
         """For the trace, changing nothing: how many leading pages of
         ``tokens`` are stored, how many more are landing, and the longest
-        stored prefix that ends with a window (all of it without windows)."""
+        prefix we can offer, including a fully covered fork."""
         level = self._roots.get(_root_digest(scope), {})
-        stored = landing = resumable = 0
+        stored = landing = 0
+        end = None
         for digest in self._digests_of(scope, tokens):
             node = level.get(digest)
             if node is None:
@@ -648,21 +699,30 @@ class StageLayoutStore:
                 landing += 1
             else:
                 stored += 1
-                if not self.window_pages or node.window is not None:
-                    resumable = stored
+                end = node
             level = node.children
+        if end is not None:
+            end, _ = self._resume_at(end)
         return dict(
-            stored_pages=stored, landing_pages=landing, resumable_pages=resumable
+            stored_pages=stored,
+            landing_pages=landing,
+            resumable_pages=end.depth if end else 0,
         )
 
     def pin(self, match: Match) -> None:
         """Keep an offered prefix until ``unpin``: a prefill may be reading it."""
-        self._pin(match.end)
-        match.end.window_pins += 1
+        # Pin once through the last source to prevent leaf eviction. Both
+        # sources need window pins since spare reclaim may ignore path pins.
+        owners = match.window_sources or (match.end,)
+        self._pin(owners[-1])
+        for owner in owners:
+            owner.window_pins += 1
 
     def unpin(self, match: Match) -> None:
-        self._unpin(match.end)
-        match.end.window_pins -= 1
+        owners = match.window_sources or (match.end,)
+        self._unpin(owners[-1])
+        for owner in owners:
+            owner.window_pins -= 1
 
     def has_pins(self) -> bool:
         return self._open_pins > 0

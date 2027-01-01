@@ -276,8 +276,9 @@ class TestSlidingWindows(unittest.TestCase):
         self.assertEqual((match.pages, match.window), ([0, 1], [2, 3]))
         match = store.match("s", _tokens(1, 2, 3, 4, 9))
         self.assertEqual((match.pages, match.window), ([0, 1, 2, 3], [4, 0]))
-        # Between two windows: back to the one before.
-        self.assertEqual(store.match("s", _tokens(1, 2, 3, 9)).pages, [0, 1])
+        # The adjacent windows supply exactly pages 2 and 3 of the branch.
+        hit = store.match("s", _tokens(1, 2, 3, 9))
+        self.assertEqual((hit.pages, hit.window), ([0, 1, 2], [3, 4]))
         self.assertEqual(len(store.match("s", _tokens(1, 2, 3, 4, 5, 6)).pages), 5)
 
     def test_windows_inside_are_taken_only_from_free_ids_and_once(self):
@@ -811,11 +812,106 @@ class TestARequestThatLeavesABranchBeforeItsEnd(unittest.TestCase):
         self.assertIsNone(store.match("s", self._sibling(13)))
         store.commit(landing)
         self.assertEqual(store._windows.count - store._windows.free(), 6)
-        for shared in (13, 12):
+        for shared, ids in ((13, [5, 0, 1, 2]), (12, [4, 5, 0, 1])):
             match = store.match("s", self._sibling(shared))
-            self.assertEqual(match.pages, landing.new_pages[:12], shared)
-            self.assertEqual(match.window, [4, 5, 0, 1], shared)
+            self.assertEqual(match.pages, landing.new_pages[:shared], shared)
+            self.assertEqual(match.window, ids, shared)
+        self.assertEqual(store.stats["resumed_between_windows"], 1)
         self.assertIsNone(store.match("s", self._sibling(11)))
+        _check(self, store)
+
+    def test_window_join_uses_the_exact_page_slice_and_never_padding(self):
+        # Assign unique page labels via the actual read plan, including
+        # cases where the earlier window is shorter and owns unused ids.
+        for width in range(1, 9):
+            for depth in range(1, width + 3):
+                for distance in range(2, width + 2):
+                    n = depth + distance
+                    store = self._store(pages=n, windows=2, window_pages=width)
+                    slots = {}
+                    for end in (depth, n):
+                        slot = _land(store, "s", _tokens(*range(end)), with_window=True)
+                        for i, window_id in slot.window_reads:
+                            slots[window_id] = i
+                    original = dict(store._window_refs)
+                    for common in range(depth, n + 1):
+                        prompt = _tokens(*range(common), 99)
+                        # A one-page hole is enough to preclude the join.
+                        expected = common if distance <= width or common == n else depth
+                        hit = store.match("s", prompt)
+                        self.assertEqual(hit.num_pages, expected)
+                        self.assertEqual(hit.end.depth, expected)
+                        self.assertEqual(
+                            store.explain("s", prompt)["resumable_pages"], expected
+                        )
+                        self.assertEqual(
+                            [slots[i] for i in hit.window],
+                            list(range(max(0, expected - width), expected)),
+                        )
+                        self.assertEqual(hit.pages, list(range(expected)))
+                        self.assertEqual(store._window_refs, original)
+                        self.assertIsNone(store.match("other", prompt))
+                    _check(self, store)
+
+    def test_a_pending_or_failed_extension_cannot_supply_pages(self):
+        store = self._store()
+        _land(store, "s", _tokens(*self.BRANCH[:12]), with_window=True)
+        slot = store.reserve("s", _tokens(*self.BRANCH), with_window=True)
+        prompt = self._sibling(13)
+        self.assertEqual(store.match("s", prompt).num_pages, 12)
+        self.assertEqual(
+            store.explain("s", prompt),
+            dict(stored_pages=12, landing_pages=1, resumable_pages=12),
+        )
+        store.abort(slot)
+        self.assertEqual(store.match("s", prompt).num_pages, 12)
+        self.assertEqual(store.stats["resumed_between_windows"], 0)
+        _check(self, store)
+
+    def test_pending_window_on_stored_pages_cannot_supply_a_join(self):
+        store = self._store()
+        tokens = _tokens(*self.BRANCH)
+        _land(store, "s", _tokens(*self.BRANCH[:12]), with_window=True)
+        _land(store, "s", tokens)
+        slot = store.reserve("s", tokens, with_window=True)
+        self.assertTrue(slot.end.window_landing)
+        prompt = self._sibling(13)
+        self.assertEqual(store.match("s", prompt).num_pages, 12)
+        self.assertEqual(store.explain("s", prompt)["stored_pages"], 13)
+        store.commit(slot)
+        self.assertEqual(store.match("s", prompt).num_pages, 13)
+        _check(self, store)
+
+    def test_a_join_pins_both_windows_until_the_last_reader_leaves(self):
+        store = self._store(pages=14, windows=2)
+        _land(store, "s", _tokens(*self.BRANCH), with_window=True, window_ends=[12])
+        one, two = (store.match("s", self._sibling(13)) for _ in range(2))
+        for hit in (one, two):
+            store.pin(hit)
+        before, after = one.window_sources
+        for left, hit in ((2, one), (1, two)):
+            self.assertEqual((before.window_pins, after.window_pins), (left, left))
+            self.assertIsNone(store.reserve("s", _tokens(99), with_window=True))
+            store._reclaim_spares(store._windows.count)
+            self.assertEqual((hit.num_pages, hit.window), (13, [5, 0, 1, 2]))
+            self.assertIsNotNone(before.window)
+            self.assertIsNotNone(after.window)
+            _check(self, store)
+            store.unpin(hit)
+        self.assertFalse(store.has_pins())
+        self.assertEqual((before.window_pins, after.window_pins), (0, 0))
+        self.assertIsNotNone(_land(store, "s", _tokens(99), with_window=True))
+        _check(self, store)
+
+    def test_a_fork_does_not_select_between_competing_later_windows(self):
+        store = self._store()
+        _land(store, "s", _tokens(*self.BRANCH), with_window=True, window_ends=[12])
+        _land(store, "s", _tokens(*self.BRANCH[:13], 55), with_window=True)
+        prompt = self._sibling(13)
+        hit = store.match("s", prompt)
+        self.assertEqual(hit.num_pages, 12)
+        self.assertIsNone(hit.window_sources)
+        self.assertEqual(store.explain("s", prompt)["resumable_pages"], 12)
         _check(self, store)
 
     def test_a_shared_window_page_stays_while_either_window_does(self):
@@ -862,7 +958,8 @@ class TestARequestThatLeavesABranchBeforeItsEnd(unittest.TestCase):
         _land(store, "s", _tokens(*self.BRANCH[:12]), with_window=True)
         _land(store, "s", _tokens(*self.BRANCH), with_window=True)
         match = store.match("s", self._sibling(13))
-        self.assertEqual((match.num_pages, match.window), (12, [0, 1, 2, 3]))
+        self.assertEqual((match.num_pages, match.window), (13, [1, 2, 3, 4]))
+        self.assertEqual(store.match("s", self._sibling(12)).window, [0, 1, 2, 3])
         self.assertEqual(store.stats["miss_no_window"], 0)
         _check(self, store)
 
