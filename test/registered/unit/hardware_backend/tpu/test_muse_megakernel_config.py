@@ -1309,6 +1309,58 @@ class _FakeQRef:
         return _FakeQRef((sl.size, *self.shape[1:]), dtype=self.dtype)
 
 
+@pytest.mark.parametrize("streams", [2, 4, 6, 8])
+@pytest.mark.parametrize("paired", [False, True])
+@pytest.mark.parametrize("inline", [False, True])
+def test_global_joint_chunks(streams, paired, inline):
+    from sglang_tpu.megakernels.muse_megakernel.decode.tp.attn import (
+        _global_joint_chunks,
+    )
+
+    # The minimum legal KV ring is two iterations. Check wrap and any
+    # final singleton when a refill half has an odd number of chunks.
+    ring = 2 * streams
+    for start in (0, ring - 3, ring - 1):
+        values = {(start + i) % ring: i for i in range(ring)}
+        banks = list(range(streams))
+        reads, scores, released, order = [], [], [], []
+
+        def refill(base, count):
+            assert count == streams // 2 and len(reads) == base + count
+            for t in range(base, base + count):
+                slot = (start + t) % ring
+                assert values[slot] == t
+                values[slot] += ring
+                released.append(t)
+
+        def pv(t, after_read):
+            assert values[(start + t) % ring] == banks[t] == t
+            reads.append(t)
+            order.append(("pv", t))
+            if after_read is not None:
+                after_read()
+
+        def qk(t):
+            assert t in reads and banks[t] == t
+            assert values[(start + streams + t) % ring] == streams + t
+            banks[t] += streams
+            scores.append(t)
+            order.append(("qk", t))
+
+        _global_joint_chunks(streams, paired, pv, qk, refill if inline else None)
+        assert reads == scores == list(range(streams))
+        assert banks == list(range(streams, ring))
+        assert released == (reads if inline else [])
+        if not paired:
+            assert order == [(op, t) for t in reads for op in ("pv", "qk")]
+        elif streams == 8:
+            assert order == [
+                op
+                for t in range(0, streams, 2)
+                for op in (("pv", t), ("pv", t + 1), ("qk", t), ("qk", t + 1))
+            ]
+
+
 class TestMuseMegakernelWaves2To4Bs8To16:
     """Parameterized guards for Waves 2-4 across even and odd bs=8..16 (q=4) and neighbors."""
 
