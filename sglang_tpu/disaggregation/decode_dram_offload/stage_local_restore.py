@@ -101,7 +101,7 @@ class HeadExchange:
 
 
 def _shared_strips(rank, group, vote, shape):
-    """Map one anonymous, preallocated strip per sender. Only rank 0 creates
+    """Map anonymous, preallocated strips for the senders. Only rank 0 creates
     the memfd, and it keeps the descriptor open through the mapping vote.
     A PID namespace or quota preventing this leaves the native path intact.
     """
@@ -200,6 +200,10 @@ class StageLocalRestore:
         self.pools, self.host, self.pipeline = pools, host, pipeline
         self.lockstep, self.page_size = lockstep, page_size
         self.buffer_pages, self.min_pages = buffer_pages, min_pages
+        # Split the configured shared memory between the strip being read
+        # and the one being filled. A one-page budget keeps both fences.
+        self.banks = min(2, buffer_pages)
+        self.strip_pages = buffer_pages // self.banks
         self.verify, self.tracer = verify, tracer
         self.slot = None
         self.initialized = False
@@ -227,7 +231,7 @@ class StageLocalRestore:
             and pipe.stripe is None
             and self.pools.has(rank)
             and not self.pools.has(rank, draft=True)
-            and self.buffer_pages <= self.host.transfer.num_host_pages
+            and self.strip_pages <= self.host.transfer.num_host_pages
         ):
             return
         self.source = self.pools.transfer(rank)
@@ -263,10 +267,11 @@ class StageLocalRestore:
         self.exchange = HeadExchange.plan([src for _, src in items], target)
         if self.exchange is not None:
             shape = (
+                self.banks,
                 ranks,
                 ranks,
                 len(self.exchange.layers[0]),
-                self.buffer_pages,
+                self.strip_pages,
                 self.exchange.run_bytes,
             )
             self.strips = _shared_strips(rank, self.group, self.vote, shape)
@@ -275,8 +280,9 @@ class StageLocalRestore:
                 return
             self.capacity = min(t.shape[0] for t in pipe.tensors)
             logger.info(
-                "[dram-offload] local FULL restore ready, %d pages per strip",
-                self.buffer_pages,
+                "[dram-offload] local FULL restore ready, %d pages per strip, %d strips",
+                self.strip_pages,
+                self.banks,
             )
 
     def reserve(self, room, offer, held_tokens=0):
@@ -301,7 +307,7 @@ class StageLocalRestore:
                 return
         indices = alloc_host_pages_agreed(
             lockstep=self.lockstep,
-            pools=[(self.host, self.buffer_pages * self.page_size)],
+            pools=[(self.host, self.strip_pages * self.page_size)],
         )
         if indices is not None:
             self.slot = Restore(room, tuple(offer), indices[0])
@@ -384,23 +390,31 @@ class StageLocalRestore:
         host = (slot.indices[:: self.page_size] // self.page_size).tolist()
         rank = self.pools.rank
         read = write = upload = check = 0.0
-        for pos in range(0, len(pages), self.buffer_pages):
-            src = pages[pos : pos + self.buffer_pages]
-            dst = list(device[pos : pos + len(src)])
-            scratch = host[: len(src)]
-            # Each writer owns its row. The first vote publishes every row,
-            # the second protects slow readers against reuse by faster ranks.
-            outgoing = self.strips[rank, :, :, : len(src), :]
-            incoming = self.strips[:, rank, :, : len(src), :]
-            ready = False
-            try:
-                start = time.monotonic()
-                layout.pack(self.source._mgr, src, outgoing)
-                read += time.monotonic() - start
-                ready = True
-            finally:
-                if not self.vote.all(ready) and ready:
-                    raise RuntimeError("peer failed to read a FULL strip")
+        stride = self.strip_pages
+
+        def publish(pos, bank):
+            nonlocal read
+            src = pages[pos : pos + stride]
+            outgoing = self.strips[bank, rank, :, :, : len(src), :]
+            start = time.monotonic()
+            layout.pack(self.source._mgr, src, outgoing)
+            read += time.monotonic() - start
+
+        for tile, pos in enumerate(range(0, len(pages), stride)):
+            bank = tile % self.banks
+            dst = list(device[pos : pos + stride])
+            scratch = host[: len(dst)]
+            # The first strip has no preceding completion vote. With only
+            # one strip, wait for readers before reusing the same bytes.
+            if tile == 0 or self.banks == 1:
+                ready = False
+                try:
+                    publish(pos, bank)
+                    ready = True
+                finally:
+                    if not self.vote.all(ready) and ready:
+                        raise RuntimeError("peer failed to read a FULL strip")
+            incoming = self.strips[bank, :, rank, :, : len(dst), :]
             done = False
             try:
                 start = time.monotonic()
@@ -417,6 +431,11 @@ class StageLocalRestore:
                     self._wait(slot, transfer.backup(dst, scratch))
                     layout.unpack(transfer._mgr, scratch, incoming, check=True)
                     check += time.monotonic() - landed
+                # Publish the next strip in the same vote that releases the
+                # current one. Every rank owns its row and no peer can wrap
+                # to this bank until every reader has finished with it.
+                if self.banks == 2 and pos + stride < len(pages):
+                    publish(pos + stride, 1 - bank)
                 done = True
             finally:
                 if not self.vote.all(done) and done:
