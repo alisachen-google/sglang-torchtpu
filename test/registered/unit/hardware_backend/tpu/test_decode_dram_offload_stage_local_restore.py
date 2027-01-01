@@ -344,7 +344,10 @@ def test_strip_budget_and_one_page_tail(budget):
         n = 3 * local.strip_pages + 1
         pages = list(range(n, 0, -1))
         dst = list(range(1, n + 1))
-        local._copy(slot, pages, dst)
+        costs = local._copy(slot, pages, dst)
+        assert 0 <= costs["inflight_pack_s"] <= costs["read_s"]
+        if budget == 1:
+            assert costs["inflight_pack_s"] == 0
         assert slot.pending is None
         assert mem.device == {
             (i, out): body(i, src, 0)
@@ -371,5 +374,84 @@ def test_failure_publishing_next_strip_votes_against_the_room():
             local._copy(slot, [2, 3, 7], [4, 5, 6])
         assert mem.loads == 1 and slot.pending is None
         assert [c.args for c in local.vote.all.call_args_list] == [(True,), (False,)]
+    finally:
+        local.worker.shutdown(wait=True)
+
+
+def test_reads_next_bank_after_dispatch_before_wait():
+    local, mem, slot = single_rank_restore(4)
+    log = []
+    read = local.source._mgr.read_block_bytes
+    load = mem.load
+
+    def observe(layer, page):
+        if layer == 0:
+            log.append(("read", page))
+        return read(layer, page)
+
+    def issue(host, device):
+        log.append(("dispatch", tuple(device)))
+        event = load(host, device)
+
+        def wait():
+            log.append(("wait", tuple(device)))
+            event.synchronize()
+
+        return SimpleNamespace(synchronize=wait)
+
+    local.source._mgr.read_block_bytes = observe
+    local.host.transfer.load = issue
+    try:
+        costs = local._copy(slot, [2, 3, 7], [4, 5, 6])
+        assert log == [
+            ("read", 2),
+            ("read", 3),
+            ("dispatch", (4, 5)),
+            ("read", 7),
+            ("wait", (4, 5)),
+            ("dispatch", (6,)),
+            ("wait", (6,)),
+        ]
+        assert mem.loads == 2 and slot.pending is None
+        assert costs["read_s"] >= 0 and costs["inflight_pack_s"] >= 0
+        assert len(mem.device) == len(TAGS) * 3
+    finally:
+        local.worker.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("fail_read", [False, True])
+def test_timed_out_upload_keeps_scratch_when_filling_the_other_bank(fail_read):
+    local, mem, slot = single_rank_restore(4)
+    upload = Mock()
+    upload.synchronize.side_effect = TimeoutError("first upload")
+    local.host.transfer.load = Mock(return_value=upload)
+    read = local.source._mgr.read_block_bytes
+    seen = []
+
+    def trigger(layer, page):
+        seen.append(page)
+        if fail_read and page == 7:
+            raise ValueError("next source unavailable")
+        return read(layer, page)
+
+    local.source._mgr.read_block_bytes = trigger
+    local.host.free = Mock()
+    local.slot = slot
+    slot.future = Mock()
+    slot.future.done.return_value = True
+    try:
+        with pytest.raises(TimeoutError, match="first upload"):
+            local._copy(slot, [2, 3, 7], [4, 5, 6])
+        assert 7 in seen and slot.pending is upload and slot.active()
+        upload.synchronize.assert_called_once_with()
+        assert [c.args for c in local.vote.all.call_args_list] == [(True,), (False,)]
+        assert local.host.transfer.load.call_count == 1
+        upload.query.side_effect = [False, True]
+        local.drain()
+        local.host.free.assert_not_called()
+        local.drain()
+        local.drain()
+        local.host.free.assert_called_once_with(slot.indices)
+        assert slot.pending is None and not slot.active()
     finally:
         local.worker.shutdown(wait=True)
