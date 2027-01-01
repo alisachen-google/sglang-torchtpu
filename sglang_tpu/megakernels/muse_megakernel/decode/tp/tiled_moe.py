@@ -543,6 +543,41 @@ def fill_fold_v_pool_router(k: KernelCtx, smr, *, prep_lhs: bool = False):
     vpads_tiles(_fold_lhs_o)
 
 
+def _remote_owner_pairs(c, kind, *, y_block, use_pair_y):
+    """Share expert startup across small remote blocks with per-owner sends."""
+    if (
+        kind == "fp4"
+        and c.tp == 8
+        and c.coll_order == "xor"
+        and c.vec_route
+        and c.tiled_vmem_pads
+        and c.tiled_vmem_y >= 1
+        and c.y_send_group_end
+        and y_block
+        and not use_pair_y
+        and c.qblock
+        and c.rows_per_dev <= c.compact_rows
+        and tail_p8_enabled(c)
+    ):
+        # TP8 XOR ends with the on-chip partner and local rows. Keep them
+        # separate to avoid delaying the partner until local work completes.
+        return (c.tp - 2) // 2
+    return 0
+
+
+def _send_owner_group(group, remote_pairs: int, tp: int, send):
+    """Issue each remote key in order, excluding self. Return the send cursor."""
+    if not remote_pairs:
+        send(group, group < tp - 1)
+        return jnp.minimum(group + 1, tp - 1)
+
+    first = group + jnp.minimum(group, remote_pairs)
+    send(first, first < tp - 1)
+    send(jnp.minimum(first + 1, tp - 1), group < remote_pairs)
+    end = first + 1 + (group < remote_pairs).astype(jnp.int32)
+    return jnp.minimum(end, tp - 1)
+
+
 def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
     """Leaves the ffn branch all-gathered in pad_f (or in flight)."""
     H = k.H
@@ -939,6 +974,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             topk_rows(pl.ds(0, R))
         else:
             for_tiles(lambda rows, t: topk_rows(rows))
+    remote_pairs = _remote_owner_pairs(c, kind, y_block=y_block, use_pair_y=use_pair_y)
     early_prol = bool(c.vec_route and vpads)
     cp_route_async = None
     ex_before_slot4 = (
@@ -965,6 +1001,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         with _scope("unique_experts"):
             cp_route_async = k.route_tiled(
                 on_uniq_ready=_on_uniq_ready,
+                remote_pairs=remote_pairs,
                 async_dma=True,
             )
         if io_box[0] is not None:
@@ -1173,7 +1210,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         return rget("perm", i)
 
     pad_y = S["pad_y"]
-    # only the split expert loop has one group per owner / chip block
+    # Only the split expert loop can send completed owner groups here.
     group_end_send = bool(
         c.y_send_group_end
         and vy >= 1
@@ -3262,7 +3299,9 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
     with _scope("experts"):
         if c.split_rows and kind == "fp4":
             n_groups = (
-                4 if stream_pair_y else (c.tp if (y_block and not use_pair_y) else 1)
+                4
+                if stream_pair_y
+                else (c.tp - remote_pairs if (y_block and not use_pair_y) else 1)
             )
 
             def group(g_, carry):
@@ -3322,17 +3361,19 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     return jnp.minimum(g_ + 1, 3)
                 if not group_end_send:
                     return carry
-                # group g_ closes owner block g_ (the last group is this device's own rows)
-                owner = blk_owner(g_)
-                if y_stripe_pipe:
-                    pl.when((g_ < c.tp - 1) & owner_live(owner))(
-                        lambda: y_send_all_stripes(owner)
-                    )
-                else:
-                    pl.when((g_ < c.tp - 1) & owner_live(owner))(
-                        y_block_cp(owner).start
-                    )
-                return jnp.minimum(g_ + 1, c.tp - 1)
+
+                # Every expert is routed to the first group that needs it.
+                # At group close, each live peer in its range can read all
+                # its slots. Keep one copy per peer and the original order.
+                def send(key, remote):
+                    owner = blk_owner(key)
+                    ready = remote & owner_live(owner)
+                    if y_stripe_pipe:
+                        pl.when(ready)(lambda: y_send_all_stripes(owner))
+                    else:
+                        pl.when(ready)(y_block_cp(owner).start)
+
+                return _send_owner_group(g_, remote_pairs, c.tp, send)
 
             nb_sent = jax.lax.fori_loop(0, n_groups, group, jnp.int32(0))
         else:
