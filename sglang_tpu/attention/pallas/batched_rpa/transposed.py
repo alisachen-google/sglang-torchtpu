@@ -131,8 +131,32 @@ def skips_pad_q(cfgs: configs.RpaConfigs) -> bool:
     return cfgs.serve.skip_pad_q and groups >= SKIP_PAD_Q_MIN_GROUPS
 
 
-def skip_pad_q_max_rows(cfgs: configs.RpaConfigs) -> int:
+def _unrolled_group_tokens(cfgs: configs.RpaConfigs) -> int:
+    """Static query ranges for a partial, unmasked global tile, or 0 to roll.
+
+    Split each of four groups in two. Bound the unrolled dot count and
+    operand shapes to keep the partial path inside the instruction budget.
+    Wider tiles and sliding windows retain the existing loop.
+    """
+    group = skip_group_tokens(cfgs)
+    if (
+        cfgs.model.sliding_window is not None
+        or cfgs.bq_sz != 4 * group
+        or group % (2 * cfgs.bq_c_sz)
+        or cfgs.bq_sz // cfgs.bq_c_sz * cfgs.model.num_kv_heads > 64
+        or cfgs.bq_c_sz * cfgs.aligned_num_q_heads_per_kv_head > 256
+        or cfgs.bkv_sz > 1024
+        or cfgs.aligned_kv_head_dim > 64
+    ):
+        return 0
+    return group // 2
+
+
+def skip_pad_q_max_rows(cfgs: configs.RpaConfigs, *, apply_mask: bool = True) -> int:
     """The most real queries a partial q block may hold to take the grouped tile."""
+    if not apply_mask and (width := _unrolled_group_tokens(cfgs)):
+        # Omit at least one complete group. Full blocks stay unbranched.
+        return cfgs.bq_sz - width
     group_tokens = skip_group_tokens(cfgs)
     groups = cfgs.bq_sz // group_tokens
     return int(groups * SKIP_PAD_Q_MAX_LIVE_FRACTION) * group_tokens
@@ -251,7 +275,19 @@ def tile(
                 o_t = part if o_t is None else o_t + part
             acc_ref[kv_head, :, cs] = acc_ref[kv_head, :, cs] + o_t
 
-        if grouped:
+        if grouped and not apply_mask and (width := _unrolled_group_tokens(cfgs)):
+            # The caller checks skip_pad_q_max_rows before passing q_rows.
+            # The first group is live, the last is padding. Use fixed slices
+            # so each remaining group only needs one branch for all its dots.
+            def run_range(start, q_chunk=q_chunk):
+                for pos in range(start, start + width, cfgs.bq_c_sz):
+                    lane = pos * heads
+                    q_chunk(pos, slice(lane, lane + lanes))
+
+            run_range(0)
+            for start in range(width, cfgs.bq_sz - width, width):
+                pl.when(q_rows > start)(lambda start=start: run_range(start))
+        elif grouped:
             live_groups = jnp.clip(
                 (q_rows + group_tokens - 1) // group_tokens, 1, n_groups
             )
