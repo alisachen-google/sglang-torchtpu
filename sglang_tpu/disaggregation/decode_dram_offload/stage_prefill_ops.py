@@ -25,7 +25,6 @@ import msgspec
 
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.unified_cache.cache_action import BackupKV
-from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang_tpu.disaggregation.decode_dram_offload import (
     offload_trace,
@@ -35,6 +34,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.prefill_dram_victim_pusher im
     victim_transfer_id,
 )
 from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
+    aligned_prompt_key,
     covered_pages,
     host_page_ids,
     host_pages,
@@ -423,11 +423,7 @@ class StagePushOps:
         match = None
         if node_id is None:
             # Matching can split a node, so every stage matches, peers or not.
-            key = RadixKey(
-                array("q", req.origin_input_ids),
-                extra_key=req.extra_key,
-                cache_salt=req.cache_salt,
-            ).page_aligned(self._ctx.page_size)
+            key = aligned_prompt_key(req, self._ctx.page_size)
             match = self._ctx.cache.match_prefix(MatchPrefixParams(key=key))
             node_id = match.best_match_node
         if bootstrap and self._tracer is not None:

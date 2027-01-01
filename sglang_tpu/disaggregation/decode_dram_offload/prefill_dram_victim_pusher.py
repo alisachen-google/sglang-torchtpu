@@ -26,16 +26,15 @@ import logging
 import secrets
 import time
 import weakref
-from array import array
 from typing import Any, Dict, List, Optional, Tuple
 
 import msgspec
 import torch.distributed as dist
 
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
-from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang_tpu.disaggregation.decode_dram_offload import offload_trace
 from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
+    aligned_prompt_key,
     host_pages,
     is_live_host_backed_leaf,
     leaf_of,
@@ -209,11 +208,7 @@ class PrefillDramVictimPusher:
         if node_id is None:
             # Matching can split a node, so every rank matches, with a peer or
             # not: the listener thread can drop a room's peer on one rank.
-            key = RadixKey(
-                array("q", req.origin_input_ids),
-                extra_key=req.extra_key,
-                cache_salt=req.cache_salt,
-            ).page_aligned(self._page_size)
+            key = aligned_prompt_key(req, self._page_size)
             match = self._cache.match_prefix(MatchPrefixParams(key=key))
             node_id = match.best_match_node
         if bootstrap and self._tracer is not None:

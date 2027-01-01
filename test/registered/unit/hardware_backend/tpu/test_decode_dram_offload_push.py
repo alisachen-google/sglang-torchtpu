@@ -55,6 +55,89 @@ from sglang_tpu.testing.decode_dram_offload import (
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
+class TestHostRadixKeys(unittest.TestCase):
+    def test_snapshots_own_only_whole_pages(self):
+        for orig in (list(range(8)), array("i", range(8)), array("q", range(8))):
+            with self.subTest(
+                tokens=type(orig), typecode=getattr(orig, "typecode", None)
+            ):
+                req = SimpleNamespace(
+                    origin_input_ids=orig, extra_key="model", cache_salt="tenant"
+                )
+                whole = radix_host_ops.aligned_prompt_key(req, 4)
+                self.assertEqual(len(whole), 8)
+                self.assertEqual(radix_host_ops.offer_limit(req=req, page_size=4), 4)
+                partial = radix_host_ops.prefix_radix_key(req=req, num_tokens=5)
+                orig[0] = -1
+                for k, n in ((whole, 8), (partial, 5)):
+                    self.assertEqual(k.token_ids.typecode, "q")
+                    self.assertEqual(k.token_ids, array("q", range(n)))
+                    self.assertEqual((k.extra_key, k.cache_salt), ("model", "tenant"))
+                req.origin_input_ids = orig[1:]
+                self.assertEqual(len(radix_host_ops.aligned_prompt_key(req, 4)), 4)
+                self.assertEqual(len(radix_host_ops.aligned_prompt_key(req, 8)), 0)
+
+    def test_disabled_hashing_never_reads_ids(self):
+        class LengthOnly:
+            def __len__(self):
+                return 13
+
+            def __getitem__(self, i):
+                raise AssertionError("unexpected token materialization")
+
+        core = SimpleNamespace(enable_storage=False, enable_external_cache_linker=False)
+        key = RadixKey(LengthOnly(), limit=12)
+        with patch.object(radix_host_ops, "get_hash_str", side_effect=AssertionError):
+            self.assertEqual(radix_host_ops._page_hashes(core, key, 4), ["", "", ""])
+
+    def test_storage_and_linker_receive_only_logical_tokens(self):
+        for storage, linker in ((True, False), (False, True), (True, True)):
+            core = SimpleNamespace(
+                enable_storage=storage, enable_external_cache_linker=linker
+            )
+            for limit, bigram in ((8, False), (9, True)):
+                k = RadixKey(array("q", range(13)), limit=limit, is_bigram=bigram)
+                with patch.object(
+                    radix_host_ops, "get_hash_str", return_value=["a", "b"]
+                ) as hashes:
+                    self.assertEqual(
+                        radix_host_ops._page_hashes(core, k, 4), ["a", "b"]
+                    )
+                    hashes.assert_called_once_with(list(range(8)), None, 4)
+
+    def test_host_walk_uses_offsets_and_stops_at_pending_copy(self):
+        cache = SimpleNamespace(
+            tree_core=SimpleNamespace(root_node=SimpleNamespace(children={}))
+        )
+        parent = cache.tree_core.root_node
+        nodes = []
+        for lo in (10, 12, 14):
+            part = RadixKey(array("q", range(lo, lo + 2)))
+            node = SimpleNamespace(
+                parent=parent,
+                key=part,
+                children={},
+                write_through_pending_id=None,
+                component_data={ComponentType.FULL: SimpleNamespace(host_value=lo)},
+            )
+            parent.children[part.child_key(2)] = node
+            parent = node
+            nodes.append(node)
+        k = RadixKey(array("q", range(10, 18)), limit=6)
+
+        def walk():
+            return radix_host_ops.host_backed_prefix(cache, k, 6, 2)
+
+        with patch.object(RadixKey, "__getitem__", side_effect=AssertionError):
+            node, n, pages = walk()
+            self.assertIs(node, nodes[-1])
+            self.assertEqual((n, pages), (6, [10, 12, 14]))
+            nodes[1].write_through_pending_id = 3
+            node, n, pages = walk()
+            self.assertIs(node, nodes[0])
+            self.assertEqual((n, pages), (2, [10]))
+
+
 class TestPrefillPusher(PrefillPusherFixture, CustomTestCase):
     def test_metadata_export_failure_declines_before_native_registration(self):
         self.mgr.export_host_metadata.side_effect = RuntimeError("unsealed source")
@@ -952,7 +1035,7 @@ class TestEvictionWalkSkipsDeletedLeaves(CustomTestCase):
             cache.tree_core.root_node.id,
             key,
             host.alloc(16),
-            radix_host_ops._page_hashes(cache.tree_core, list(key.token_ids), 1),
+            radix_host_ops._page_hashes(cache.tree_core, key, 1),
         )
         self.assertFalse(node.backuped)
         return cache, node

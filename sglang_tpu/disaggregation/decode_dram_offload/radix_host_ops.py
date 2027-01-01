@@ -33,10 +33,22 @@ _SWA = ComponentType.SWA
 
 def prefix_radix_key(*, req: Any, num_tokens: int) -> RadixKey:
     """The tree key of the request's first ``num_tokens`` prompt tokens of KV."""
+    # Slicing an int64 array already produces an owned snapshot. This key
+    # can become a tree node, so never retain a view into a mutable request.
+    prefix = req.origin_input_ids[:num_tokens]
+    if type(prefix) is not array or prefix.typecode != "q":
+        prefix = array("q", prefix)
     return RadixKey(
-        token_ids=array("q", req.origin_input_ids[:num_tokens]),
+        token_ids=prefix,
         extra_key=req.extra_key,
         cache_salt=req.cache_salt,
+    )
+
+
+def aligned_prompt_key(req: Any, page_size: int) -> RadixKey:
+    """Full prompt pages for leaf tracking, including a complete final page."""
+    return prefix_radix_key(
+        req=req, num_tokens=page_align_floor(len(req.origin_input_ids), page_size)
     )
 
 
@@ -213,15 +225,16 @@ def window_tokens(cache: Any, page_size: int) -> int:
     return -(-window // page_size) * page_size
 
 
-def _page_hashes(core: Any, tokens: List[int], page_size: int) -> List[str]:
+def _page_hashes(core: Any, key: RadixKey, page_size: int) -> List[str]:
     """Page hashes for a host insert, computed only when the tree keeps them
     (an L3 storage backend or an external cache linker), as core does for its
     own inserts. Otherwise the native hash extension is never loaded: loading
     it on every recall rebuilt it each time on a host whose ranks share the
     extension's build directory."""
     if not (core.enable_storage or core.enable_external_cache_linker):
-        return [""] * (len(tokens) // page_size)
-    hashes = get_hash_str(tokens, None, page_size)
+        return [""] * (len(key) // page_size)
+    # Only storage and external linkers need the per-token Python list.
+    hashes = get_hash_str(list(key.token_ids[: len(key)]), None, page_size)
     return [hashes] if isinstance(hashes, str) else list(hashes)
 
 
@@ -279,7 +292,7 @@ def insert_host_prefix(
     backup (``adopt_received_backups``), counted in ``stats``."""
     core = cache.tree_core
     full_pool = anchor_host_pool(cache)
-    hashes = _page_hashes(core, list(key.token_ids[: len(key)]), page_size)
+    hashes = _page_hashes(core, key, page_size)
     result = core.insert_host(core.root_node.id, key, indices, hashes)
     cache._apply_cache_actions(result.cache_actions)
     node_id = None if result.host_insert_dropped else result.inserted_host_node
@@ -504,7 +517,7 @@ def host_backed_prefix(cache: Any, key: RadixKey, num_tokens: int, page_size: in
     node, have = core.root_node, 0
     while have < num_tokens:
         child = node.children.get(key.child_key_at(have, page_size))
-        if child is None or child.key.match(key[have:], page_size=page_size) != len(
+        if child is None or child.key.match_at(key, have, page_size=page_size) != len(
             child.key
         ):
             break
