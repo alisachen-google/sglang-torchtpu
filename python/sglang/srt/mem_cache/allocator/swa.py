@@ -232,6 +232,41 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             (swa_capacity, self.swa_available_size()),
         )
 
+    def get_extend_allocation_demand(
+        self,
+        prefix_lens_cpu: torch.Tensor,
+        seq_lens_cpu: torch.Tensor,
+        *,
+        conservative_num_tokens: int,
+        shard_size: int,
+    ) -> int:
+        """Bound the Full and window pages an unsharded extend may need.
+
+        An extend by n tokens needs at most ceil(n / page_size) new pages
+        per row, including a separate window tail. A partial prefix page
+        can only reduce the Full demand. Preserve the per-class reserve on
+        sharded pools, where a spare page may belong to the wrong owner.
+        """
+        size = self.page_size
+        if shard_size != 1 or size == 1 or self._swa_req_ring:
+            return conservative_num_tokens
+
+        # Both storage paths pass added tokens plus one page per row.
+        # Don't shrink a different reserve (e.g. extra speculative slots).
+        expected = 0
+        pages = 0
+        for start, end in zip(
+            prefix_lens_cpu.tolist(), seq_lens_cpu.tolist(), strict=True
+        ):
+            added = end - start
+            if added < 0:
+                return conservative_num_tokens
+            expected += added + size
+            pages += (added + size - 1) // size
+        if expected != conservative_num_tokens:
+            return conservative_num_tokens
+        return pages * size
+
     def evict_to_free_tokens(self, tree_cache, num_tokens: int) -> None:
         from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 

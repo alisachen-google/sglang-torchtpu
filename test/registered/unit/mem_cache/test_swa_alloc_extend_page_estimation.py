@@ -67,6 +67,68 @@ def _call(stub, *, prefix_lens_cpu, seq_lens_cpu, extend_num_tokens):
     )
 
 
+class TestSWAExtendDemand(CustomTestCase):
+    @staticmethod
+    def _demand(prefix, seq, *, size=8, shard_size=1, ring=False, extra=0):
+        stub = SimpleNamespace(page_size=size, _swa_req_ring=ring)
+        reserve = sum(seq) - sum(prefix) + len(seq) * size * shard_size + extra
+        return SWATokenToKVPoolAllocator.get_extend_allocation_demand(
+            stub,
+            torch.tensor(prefix, dtype=torch.int32),
+            torch.tensor(seq, dtype=torch.int32),
+            conservative_num_tokens=reserve,
+            shard_size=shard_size,
+        )
+
+    def test_exact_fit_does_not_evict_a_prefix(self):
+        # Two rows need three pages. An additional page per request would
+        # evict a live cache entry even though both pools have room.
+        demand = self._demand([8, 0], [16, 9])
+        self.assertEqual(demand, 24)
+        allocator = object.__new__(SWATokenToKVPoolAllocator)
+        allocator.full_attn_allocator = SimpleNamespace(available_size=lambda: 24)
+        allocator.swa_attn_allocator = SimpleNamespace(available_size=lambda: 24)
+        tree = MagicMock()
+        allocator.evict_to_free_tokens(tree, demand)
+        tree.evict_for_alloc.assert_not_called()
+        allocator.swa_attn_allocator.available_size = lambda: 16
+        allocator.evict_to_free_tokens(tree, demand)
+        tree.evict_for_alloc.assert_called_once()
+        eviction = tree.evict_for_alloc.call_args.args[0]
+        self.assertEqual(eviction.full_tokens, 24)
+        self.assertEqual(list(eviction.window_tokens.values()), [24])
+
+    def test_round_each_row_independently(self):
+        self.assertEqual(self._demand([0, 8, 16], [1, 9, 16]), 16)
+        self.assertEqual(self._demand([0, 0], [8, 8]), 16)
+        self.assertEqual(self._demand([], []), 0)
+
+    def test_separate_tail_may_need_more_than_full(self):
+        # Full can reuse its last page. A separately allocated window
+        # starts from zero and needs one page even for a one-token tail.
+        self.assertEqual(self._demand([7], [8]), 8)
+        self.assertEqual(self._demand([7], [16]), 16)
+
+    def test_preserve_other_reservations(self):
+        self.assertEqual(self._demand([0, 8], [8, 9], shard_size=3), 57)
+        self.assertEqual(self._demand([0], [1], size=1), 2)
+        self.assertEqual(self._demand([0], [8], ring=True), 16)
+        self.assertEqual(self._demand([0], [8], extra=3), 19)
+        self.assertEqual(self._demand([8, 0], [7, 2]), 17)
+
+    def test_bound_covers_full_and_window_for_every_page_offset(self):
+        for size in (2, 3, 8, 16):
+            for start in range(size):
+                for added in range(2 * size + 1):
+                    end = start + added
+                    bound = self._demand([start], [end], size=size)
+                    full = (end + size - 1) // size - (start + size - 1) // size
+                    tail = (added + size - 1) // size
+                    self.assertGreaterEqual(bound, full * size)
+                    self.assertEqual(bound, tail * size)
+                    self.assertLessEqual(bound, added + size)
+
+
 class TestSWAAllocExtendPageEstimation(CustomTestCase):
     def test_tpu_host_output_buffer_maps_from_host_copies(self):
         """With a caller host buffer, the mapping must be written from host
