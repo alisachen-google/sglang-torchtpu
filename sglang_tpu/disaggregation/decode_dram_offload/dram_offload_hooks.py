@@ -133,6 +133,7 @@ class DecodeDramOffloadExtension(msgspec.Struct, frozen=True):
     # that cache: there what the decode keeps and what the prefill stored in
     # its DRAM share no node, no page and no pool.
     serves_from_chips: bool = False
+    tracer: Optional[offload_trace.Tracer] = None
 
 
 class PipelinePrefillOffloadExtension(msgspec.Struct, frozen=True):
@@ -210,6 +211,7 @@ def attach_dram_offload_extension(
         else DecodeDramOffloadExtension(
             landing=DecodeDramVictimReceiver(ctx),
             source=DecodeDramPrefixOfferer(ctx, decode_queue),
+            tracer=tracer,
         )
     )
     cache.cache_controller.decode_dram_extension = extension
@@ -407,6 +409,7 @@ def _stage_decode_extension(
             owned_rooms=functools.partial(_owned_rooms, decode_queue),
         ),
         serves_from_chips=True,
+        tracer=landing.tracer,
     )
 
 
@@ -874,11 +877,59 @@ def _trace_drop_subtree_no_host(
     return dropped
 
 
+def _trace_prebuilt_batch(upstream, scheduler, running_batch, *args, **kwargs):
+    """Report the transfer and wait boundaries once an ordinary decode joins.
+
+    These timestamps belong to the scheduler, before the first token and
+    independent of the time the log reaches a collector. Entry to the wait
+    queue ends transfer processing. A staged receiver can still need a host
+    restore after that point. A retracted request has a different last
+    forward and is not a new arrival.
+    """
+    batch = upstream(scheduler, running_batch, *args, **kwargs)
+    if batch is None or kwargs.get("health_check_only"):
+        return batch
+    extension = _extension(scheduler.tree_cache)
+    if not isinstance(extension, DecodeDramOffloadExtension) or extension.tracer is None:
+        return batch
+
+    from sglang.srt.constants import is_health_check_request
+    from sglang.srt.observability.req_time_stats import convert_time_to_realtime_ns
+
+    for req in batch.reqs:
+        if is_health_check_request(req.rid):
+            continue
+        times = req.time_stats
+        transfer = times.decode_transfer_queue_entry_time
+        ready = times.wait_queue_entry_time
+        joined = times.forward_entry_time
+        if not (
+            req.bootstrap_room is not None
+            and 0 < transfer <= ready <= joined == times.last_forward_entry_time
+        ):
+            continue
+        extension.tracer.emit(
+            "decode_join",
+            room=req.bootstrap_room,
+            arrival=req.arrival_seq,
+            prompt=len(req.origin_input_ids),
+            join_ns=convert_time_to_realtime_ns(joined),
+            transfer_us=round((ready - transfer) * 1e6),
+            wait_us=round((joined - ready) * 1e6),
+            running=len(running_batch.reqs),
+            admitted=len(batch.reqs),
+            waiting=len(scheduler.waiting_queue),
+        )
+    return batch
+
+
 def trace_patch_targets() -> tuple[tuple[Any, str, Callable], ...]:
-    """The wrappers of core the trace adds; installed with the trace only."""
+    """Install these wrappers only when offload tracing is enabled."""
+    from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
 
     return (
+        (Scheduler, "_get_new_prebuilt_batch", _trace_prebuilt_batch),
         (UnifiedTreeCore, "_evict_host_leaf", _trace_evict_host_leaf),
         (UnifiedRadixCache, "_drop_subtree_no_host", _trace_drop_subtree_no_host),
     )
