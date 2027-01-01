@@ -279,7 +279,10 @@ class TestHicacheBackupFence(CustomTestCase):
                     scheduler.maybe_init_kv_free_fence()
                 self.assertIsNotNone(scheduler.kv_free_fence)
                 fence_backups.assert_called_once_with(
-                    controller, scheduler.kv_free_fence
+                    controller, scheduler.kv_free_fence, tree_cache=scheduler.tree_cache
+                )
+                self.assertIs(
+                    fence_backups.call_args.kwargs["tree_cache"], scheduler.tree_cache
                 )
 
 
