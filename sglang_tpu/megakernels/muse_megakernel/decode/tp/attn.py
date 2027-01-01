@@ -814,6 +814,24 @@ def _global_refill_totals(
     return n_early, n_ref_total
 
 
+def _global_pair_chunks(count: int, qk, pv, acc):
+    """Schedule the four probability banks at trace time.
+
+    Chunks 0 and 1 are ready on entry. Form two new probabilities in
+    the other banks, then consume both older chunks before reusing
+    their banks. Each reduction still visits chunks in ascending order.
+    Whole turns of the ring leave the next two chunks in banks 0 and 1.
+    """
+    assert _GLOBAL_SHALLOW_P_SLOTS == 4 and count % _GLOBAL_SHALLOW_P_SLOTS == 0
+    left = right = None
+    for t in range(0, count, 2):
+        left, right = qk(t, left, right)
+        left, right = qk(t + 1, left, right)
+        acc = pv(t, acc)
+        acc = pv(t + 1, acc)
+    return acc, left, right
+
+
 def _global_u6_chunk_plan(n_ch, p_lo, cpt_shift: int, u_main: int = _GLOBAL_U6_UNROLL):
     """Compute full-chunk count and unmasked ``u6`` trip count for dispatched G15 layers.
 
@@ -6916,44 +6934,33 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
                 _issue_u6_refill_predicated(inline_ref, n_pv0, pv_slots, refill_rem)
             return acc_pk
 
-        n_pre = u_eff - 2
-        for t in range(n_pre):
-            ls0_acc, ls1_acc = _qk_chunk_reg(
+        def _next_qk(t, left, right):
+            return _qk_chunk_reg(
                 wait_slots[t],
                 n_pv0 + 2 + t,
                 _pcol(2 + t),
                 neg0,
                 neg1,
-                ls0_acc,
-                ls1_acc,
+                left,
+                right,
                 masked=False,
             )
-            acc_pk = _pv_chunk(pv_slots[t], _pcol(t), acc_pk)
+
+        def _consume_pv(t, acc):
+            acc = _pv_chunk(pv_slots[t], _pcol(t), acc)
             if inline_ref is not None:
                 _issue_inline_maybe_pred(inline_ref, n_pv0, pv_slots[t], t, refill_rem)
+            return acc
 
-        for t in (n_pre, n_pre + 1):
-            ls0_acc, ls1_acc = _qk_chunk_reg(
-                wait_slots[t],
-                n_pv0 + 2 + t,
-                _pcol(2 + t),
-                neg0,
-                neg1,
-                ls0_acc,
-                ls1_acc,
-                masked=False,
-            )
+        acc_pk, ls0_acc, ls1_acc = _global_pair_chunks(
+            u_eff, _next_qk, _consume_pv, acc_pk
+        )
         w2_ls[pl.ds(0, qg), pl.ds(0, LANE)] = (
             w2_ls[pl.ds(0, qg), pl.ds(0, LANE)] + ls0_acc
         )
         w2_ls[pl.ds(0, qg), pl.ds(LANE, LANE)] = (
             w2_ls[pl.ds(0, qg), pl.ds(LANE, LANE)] + ls1_acc
         )
-        for t in (n_pre, n_pre + 1):
-            acc_pk = _pv_chunk(pv_slots[t], _pcol(t), acc_pk)
-            if inline_ref is not None:
-                _issue_inline_maybe_pred(inline_ref, n_pv0, pv_slots[t], t, refill_rem)
-
         return acc_pk
 
     def _call_global_leaf(fn):
