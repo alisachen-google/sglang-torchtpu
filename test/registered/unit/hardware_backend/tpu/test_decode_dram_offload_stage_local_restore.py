@@ -6,6 +6,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
@@ -241,7 +242,7 @@ def two_ranks(rank, path):
         pipeline=pipe,
         lockstep=RankLockstep(dist.group.WORLD),
         page_size=PAGE,
-        buffer_pages=2,
+        buffer_pages=4,
         min_pages=2,
         verify=True,
     )
@@ -277,6 +278,8 @@ def two_ranks(rank, path):
             for layer in range(len(TAGS))
             for dst, src in zip(FULL[:count], OFFER[1:])
         }
+        assert local.strips.shape == (2, 2, 2, 2, 2, RUN)
+        host.alloc.assert_called_with(2 * PAGE)
         assert mem.loads == 3 and host.free.call_count == 2
         assert not job.active() and not job.failed()
         # Lose the verification copy on one rank only. Both must fail.
@@ -302,3 +305,71 @@ def two_ranks(rank, path):
 def test_live_collectives_and_cancellation(tmp_path, monkeypatch):
     monkeypatch.setenv("GLOO_SOCKET_IFNAME", "lo")
     mp.spawn(two_ranks, args=((tmp_path / "control").as_uri(),), nprocs=2, join=True)
+
+
+def single_rank_restore(budget, *, verify=True):
+    mem = Memory(0)
+    mem.proceed.set()
+    host = SimpleNamespace(
+        transfer=SimpleNamespace(_mgr=mem, load=mem.load, backup=mem.backup)
+    )
+    local = StageLocalRestore(
+        pools=SimpleNamespace(rank=0),
+        host=host,
+        pipeline=None,
+        lockstep=None,
+        page_size=PAGE,
+        buffer_pages=budget,
+        min_pages=1,
+        verify=verify,
+    )
+    local.exchange = HeadExchange((tuple(range(len(TAGS))),), RUN)
+    local.vote = Mock()
+    local.vote.all.side_effect = lambda ok: ok
+    local.source = SimpleNamespace(
+        _mgr=SimpleNamespace(read_block_bytes=lambda layer, page: body(layer, page, 0))
+    )
+    local.strips = np.zeros(
+        (local.banks, 1, 1, len(TAGS), local.strip_pages, RUN), dtype=np.uint8
+    )
+    slot = Restore(1, (), torch.arange(PAGE, (local.strip_pages + 1) * PAGE))
+    return local, mem, slot
+
+
+@pytest.mark.parametrize("budget", [1, 2, 3, 4, 5, 8, 16, 17])
+def test_strip_budget_and_one_page_tail(budget):
+    local, mem, slot = single_rank_restore(budget)
+    try:
+        assert local.strips.nbytes <= budget * len(TAGS) * RUN
+        n = 3 * local.strip_pages + 1
+        pages = list(range(n, 0, -1))
+        dst = list(range(1, n + 1))
+        local._copy(slot, pages, dst)
+        assert slot.pending is None
+        assert mem.device == {
+            (i, out): body(i, src, 0)
+            for i in range(len(TAGS))
+            for src, out in zip(pages, dst)
+        }
+        assert mem.loads == 4
+        assert local.vote.all.call_count == (8 if budget == 1 else 5)
+    finally:
+        local.worker.shutdown(wait=True)
+
+
+def test_failure_publishing_next_strip_votes_against_the_room():
+    local, mem, slot = single_rank_restore(4)
+    try:
+
+        def read(layer, page):
+            if page == 7:
+                raise ValueError("could not read the next strip")
+            return body(layer, page, 0)
+
+        local.source._mgr.read_block_bytes = read
+        with pytest.raises(ValueError, match="could not read"):
+            local._copy(slot, [2, 3, 7], [4, 5, 6])
+        assert mem.loads == 1 and slot.pending is None
+        assert [c.args for c in local.vote.all.call_args_list] == [(True,), (False,)]
+    finally:
+        local.worker.shutdown(wait=True)
