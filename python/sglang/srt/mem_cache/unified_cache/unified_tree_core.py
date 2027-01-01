@@ -2314,6 +2314,47 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         finally:
             result.unbacked_tokens = self._finish_tracking_unbacked_tokens()
 
+    def split_write_back_tail(
+        self, node_id: NodeId, tokens: int
+    ) -> Optional[BackupKV]:
+        """Isolate a device suffix above locked host descendants.
+
+        The host copy of a descendant can be pinned while the device leaf
+        itself is idle. Keep the entire path and all locks. Only a subsequent
+        successful write, acknowledgement and demotion can release its slots.
+        """
+        node = self.node_by_id(node_id)
+        if (
+            not self.is_write_back
+            or self.is_host_memory_buffer_only
+            or self.enable_storage
+            or self.enable_external_cache_linker
+            or node.rotation_base is not None
+            or not node.children
+            or not self._is_device_leaf(node)
+            or node.backuped
+            or node.write_back_queued
+            or node.write_through_pending_id is not None
+            or node.load_back_pending_id is not None
+            or not 0 < tokens < len(node.key)
+            or tokens % self.page_size
+            or len(node.key) % self.page_size
+        ):
+            return None
+        # The spare Full pages must suffice by themselves. A live window
+        # or state component can require another pool and its own boundary.
+        for ct in self.component_types:
+            cd = node.component_data[ct]
+            if cd.host_lock_ref or cd.host_value is not None:
+                return None
+            if ct != BASE_COMPONENT_TYPE and (
+                ct != ComponentType.SWA or cd.value is not None
+            ):
+                return None
+        _, action = self._split_node(node.key, node, len(node.key) - tokens)
+        assert action is None
+        return self._build_backup_kv_action(node, write_back=True)
+
     def drop_subtree_no_host(self, node_id: NodeId) -> DropSubtreeNoHostResult:
         """Write-back fallback when a D-leaf's D->H backup fails under host
         memory pressure: drop the subtree rooted at the unbacked leaf so

@@ -472,6 +472,15 @@ class UnifiedTreeCoreInterface(ABC):
         """
         ...
 
+    def split_write_back_tail(
+        self, node_id: NodeId, tokens: int
+    ) -> Optional[BackupKV]:
+        """Opt in to retrying a blocked Full write-back with a shorter leaf.
+
+        The suffix keeps the original id. A split does not free any pages.
+        """
+        return None
+
     @abstractmethod
     def drop_subtree_no_host(self, node_id: NodeId) -> DropSubtreeNoHostResult:
         """Drop an unbacked D-leaf's subtree when its write-back backup failed

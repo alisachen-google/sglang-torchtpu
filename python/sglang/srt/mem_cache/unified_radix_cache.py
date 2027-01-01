@@ -1276,6 +1276,34 @@ class UnifiedRadixCache(BasePrefixCache):
             need = min(need, demand[ct] - self._pool_available(ct))
         return max(need, 0)
 
+    def _write_back_blocked_tail(
+        self, node_id: NodeId, need: int, tracker: dict[ComponentType, int]
+    ) -> bool:
+        """Last resort after both a whole-leaf backup and subtree drop failed."""
+        if need <= 0 or self.buffer_pipeline is not None:
+            return False
+        host = self.cache_controller.mem_pool_host
+        if host.anchor_entry.host_pool.shared_allocation_domain is not None:
+            return False
+        pages = (need + self.page_size - 1) // self.page_size
+        tokens = pages * self.page_size
+        if host.available_size() < tokens:
+            return False
+        action = self.tree_core.split_write_back_tail(node_id, tokens)
+        if action is None:
+            return False
+        written = self._execute_and_commit_kv_backup(action, write_back=True)
+        if written is None:
+            # The split preserves the path even if the controller declines.
+            return False
+        self.writing_check(write_back=True)
+        self._demote(node_id, tracker)
+        logger.info(
+            "write_back: demoted %d Full tokens above pinned host descendants",
+            written,
+        )
+        return True
+
     def _evict_device_walk(
         self,
         ct: ComponentType,
@@ -1293,6 +1321,7 @@ class UnifiedRadixCache(BasePrefixCache):
         host-evictable until its demote, so a later victim's host eviction
         takes another entry."""
         pending: list[NodeId] = []
+        blocked: list[NodeId] = []
         pending_tokens = 0
         # Nodes whose device slots the queued copies read.
         copied: set[NodeId] = set()
@@ -1370,11 +1399,12 @@ class UnifiedRadixCache(BasePrefixCache):
                                 node_id,
                             )
                         else:
+                            if ct == BASE_COMPONENT_TYPE and satisfied is None:
+                                blocked.append(node_id)
                             logger.warning(
                                 "write_back: backup failed under host memory "
                                 "pressure but subtree drop declined (node "
-                                "locked); root node %d stays device-resident "
-                                "until host space frees",
+                                "locked); root node %d deferred",
                                 node_id,
                             )
                 if pending and pending_tokens >= batch_need():
@@ -1386,6 +1416,14 @@ class UnifiedRadixCache(BasePrefixCache):
                 self._demote_backed_up(pending, tracker)
             finally:
                 self.tree_core.evict_device_end(ct)
+
+        # Finish the ordinary walk first. Another victim can satisfy the
+        # request without splitting anything or queuing an extra copy.
+        for node_id in blocked:
+            if target_reached(ct) or self._write_back_blocked_tail(
+                node_id, batch_need(), tracker
+            ):
+                break
 
     def _demote_backed_up(
         self, node_ids: list[NodeId], tracker: dict[ComponentType, int]
