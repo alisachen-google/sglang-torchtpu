@@ -433,9 +433,46 @@ def store_tile(
 TRI_CHUNK = 128  # keys per chunk of tile_tri: K and V^T hold keys along lanes
 
 
+def _page_tri_offsets(cfgs: configs.RpaConfigs) -> tuple[int, ...]:
+    """Extra sparse edge tiles for four-page KV blocks in grouped cache calls.
+
+    The first query can be page-aligned without being block-aligned. Starting
+    at an empty causal tile, advance the diagonal by one page at a time.
+    A window has a mirrored edge at the other end. Keep the existing block
+    cases and leave nearly dense tiles to the dynamic mask. Limit the unrolled
+    work per variant and the number of variants to bound instruction size.
+    """
+    bq, bkv = cfgs.bq_sz, cfgs.bkv_sz
+    page = cfgs.serve.page_size
+    w = cfgs.model.sliding_window
+    if (
+        cfgs.serve.kv_cache_row0 is None
+        or bkv != 4 * page
+        or page % TRI_CHUNK
+        or bkv > 1024
+        or cfgs.model.num_kv_heads > 2
+        or cfgs.aligned_kv_head_dim > 64
+        or cfgs.bq_c_sz * cfgs.aligned_num_q_heads_per_kv_head > 256
+        or bq // cfgs.bq_c_sz > 32
+    ):
+        return ()
+    if bq == bkv and w is None:
+        # The last query reaches just the first one or two pages.
+        return (-bq + page, -bq + 2 * page)
+    if 2 * bq == bkv and bq // cfgs.bq_c_sz <= 16:
+        # Even page offsets already take a block-aligned triangle.
+        if w is None:
+            return (-page, page)
+        if w >= bkv and w % bkv == 0:
+            return (-page, w + bkv - page, page, w + page)
+    return ()
+
+
 def tri_offsets(cfgs: configs.RpaConfigs) -> tuple[int, ...]:
-    """First query minus first key of the masked tiles tile_tri covers: every multiple of
-    gcd(bq, bkv) whose tile is neither full nor empty (contexts aligned to that gcd)."""
+    """Query minus key offsets for static, non-empty masked tiles.
+
+    Include block-aligned offsets followed by selected page-aligned edges.
+    """
     w = cfgs.model.sliding_window
     bq, bkv = cfgs.bq_sz, cfgs.bkv_sz
     g = math.gcd(bq, bkv)
@@ -446,7 +483,7 @@ def tri_offsets(cfgs: configs.RpaConfigs) -> tuple[int, ...]:
         if not empty and not full:
             out.append(r)
     assert len(out) <= 4, (bq, bkv, w, out)
-    return tuple(out)
+    return tuple(out) + _page_tri_offsets(cfgs)
 
 
 def _tri_range(rel: int, q_lo: int, q_hi: int, cfgs: configs.RpaConfigs):
