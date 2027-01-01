@@ -378,6 +378,204 @@ class TestWriteBackCopyAhead(CustomTestCase):
         self.addCleanup(restore)
         copy_ahead_module.install(cache_cls=UnifiedRadixCache)
 
+    def _blocked_parent(self, *, spare=5, copy_ahead=0, window=False, pin=True):
+        cache, allocator = _build_swa_cache() if window else _build_cache()
+        controller = _attach_write_back(
+            cache,
+            host_capacity=4 + spare,
+            swa_host_capacity=64 if window else 0,
+            copy_ahead_tokens=copy_ahead,
+        )
+        parent = _insert(cache, allocator, [1] * 20)
+        child = _insert(cache, allocator, [1] * 20 + [2] * 4)
+        self.assertEqual(cache.evict(EvictParams(num_tokens=4)).num_tokens_evicted, 4)
+        self.assertTrue(_node(cache, child).evicted)
+        if pin:
+            receipt = cache.inc_host_lock_ref(child).to_dec_params()
+            self.addCleanup(cache.dec_host_lock_ref, child, receipt)
+        return cache, allocator, controller, parent, child
+
+    def test_blocked_full_write_back_demotes_only_requested_tail_after_ack(self):
+        for ahead in (0, 8):
+            with self.subTest(ahead=ahead):
+                cache, allocator, controller, parent, child = self._blocked_parent(
+                    copy_ahead=ahead
+                )
+                leaf = _node(cache, parent)
+                values = leaf.component_data[FULL].value.clone()
+                descendant = _node(cache, child)
+                host = descendant.component_data[FULL].host_value.clone()
+                free = allocator.available_size()
+                before = cache.full_evictable_size()
+                self.assertEqual(before, 20)
+                self.assertEqual(controller.host.available_size(), 5)
+                wait = cache.writing_check
+
+                checked = []
+
+                def ack(*args, **kwargs):
+                    if parent not in cache.ongoing_write_through:
+                        return wait(*args, **kwargs)
+                    checked.append(parent)
+                    self.assertEqual(allocator.available_size(), free)
+                    self.assertFalse(leaf.evicted)
+                    self.assertTrue(
+                        torch.equal(leaf.component_data[FULL].value, values[-3:])
+                    )
+                    return wait(*args, **kwargs)
+
+                with patch.object(cache, "writing_check", side_effect=ack):
+                    result = cache.evict(EvictParams(num_tokens=3))
+                self.assertEqual(checked, [parent])
+                self.assertEqual(result.num_tokens_evicted, 3)
+                self.assertEqual(allocator.available_size(), free + 3)
+                self.assertEqual(cache.full_evictable_size(), before - 3)
+                self.assertEqual(controller.host.available_size(), 2)
+                self.assertTrue(leaf.evicted and leaf.backuped)
+                self.assertEqual(len(leaf.key), 3)
+                self.assertTrue(
+                    torch.equal(leaf.parent.component_data[FULL].value, values[:-3])
+                )
+                self.assertIs(descendant.parent, leaf)
+                self.assertTrue(
+                    torch.equal(descendant.component_data[FULL].host_value, host)
+                )
+                self.assertGreater(descendant.component_data[FULL].host_lock_ref, 0)
+                self.assertEqual(cache.evict_host(4), 0)
+                self.assertEqual(len(controller.waits), 2)
+
+    def test_blocked_full_write_back_preserves_path_when_controller_declines(self):
+        cache, allocator, controller, parent, child = self._blocked_parent()
+        values = _node(cache, parent).component_data[FULL].value.clone()
+        free = allocator.available_size()
+        with patch.object(controller, "write", return_value=None) as write:
+            result = cache.evict(EvictParams(num_tokens=4))
+        self.assertEqual(result.num_tokens_evicted, 0)
+        self.assertEqual(allocator.available_size(), free)
+        self.assertEqual(controller.host.available_size(), 5)
+        self.assertFalse(cache.ongoing_write_through)
+        self.assertEqual(cache.full_evictable_size(), 20)
+        self.assertEqual(write.call_count, 1)
+        tail = _node(cache, parent)
+        self.assertTrue(
+            torch.equal(
+                torch.cat(
+                    (
+                        tail.parent.component_data[FULL].value,
+                        tail.component_data[FULL].value,
+                    )
+                ),
+                values,
+            )
+        )
+        self.assertIs(_node(cache, child).parent, tail)
+        self.assertEqual(cache.evict(EvictParams(num_tokens=4)).num_tokens_evicted, 4)
+
+    def test_blocked_full_write_back_requires_enough_free_host_space(self):
+        for free in (0, 2):
+            with self.subTest(free=free):
+                cache, allocator, controller, parent, _ = self._blocked_parent(
+                    spare=free
+                )
+                result = cache.evict(EvictParams(num_tokens=3))
+                self.assertEqual(result.num_tokens_evicted, 0)
+                self.assertEqual(controller.host.available_size(), free)
+                self.assertEqual(len(_node(cache, parent).key), 20)
+
+    def test_blocked_full_write_back_does_not_touch_busy_or_sharded_leaf(self):
+        cache, allocator, controller, parent, child = self._blocked_parent()
+        leaf = _node(cache, parent)
+        core = cache.tree_core
+        attrs = (
+            (leaf, "load_back_pending_id", child),
+            (leaf, "write_through_pending_id", parent),
+            (leaf, "write_back_queued", True),
+            (leaf, "rotation_base", 1),
+            (leaf.component_data[FULL], "host_lock_ref", 1),
+            (leaf.component_data[FULL], "lock_ref", 1),
+            (core, "is_host_memory_buffer_only", True),
+            (core, "enable_storage", True),
+            (core, "enable_external_cache_linker", True),
+        )
+        for obj, attr, value in attrs:
+            with self.subTest(attr=attr), patch.object(obj, attr, value):
+                self.assertIsNone(core.split_write_back_tail(parent, 1))
+        for tokens in (0, 20, 21):
+            self.assertIsNone(core.split_write_back_tail(parent, tokens))
+        self.assertEqual(len(leaf.key), 20)
+
+    def test_blocked_full_write_back_excludes_live_window(self):
+        cache, allocator, controller, parent, child = self._blocked_parent(window=True)
+        leaf = _node(cache, parent)
+        self.assertIsNotNone(leaf.component_data[SWA].value)
+        size = len(leaf.key)
+        self.assertIsNone(cache.tree_core.split_write_back_tail(parent, 3))
+        self.assertEqual(len(leaf.key), size)
+
+    def test_blocked_full_write_back_preserves_pinned_window_and_mapping(self):
+        cache, allocator = _build_swa_cache(kv_size=64, sliding_window_size=4)
+        controller = _attach_write_back(
+            cache, host_capacity=9, swa_host_capacity=8, copy_ahead_tokens=8
+        )
+        key = RadixKey(array("q", [1] * 20 + [2] * 4))
+        value = allocator.alloc(len(key))
+        allocator.free_swa(value[:20])
+        cache.insert(
+            InsertParams(key=key, value=value, component_evicted_seqlens={SWA: 20})
+        )
+        child = cache.match_prefix(MatchPrefixParams(key=key)).last_device_node
+        self.assertEqual(cache.evict(EvictParams(num_tokens=4)).num_tokens_evicted, 4)
+        descendant = _node(cache, child)
+        leaf = descendant.parent
+        self.assertIsNone(leaf.component_data[SWA].value)
+        receipt = cache.inc_host_lock_ref(child).to_dec_params()
+        self.addCleanup(cache.dec_host_lock_ref, child, receipt)
+        window = descendant.component_data[SWA].host_value.clone()
+        swa_free = allocator.swa_available_size()
+        swa_host_free = controller.swa_host.available_size()
+
+        result = cache.evict(EvictParams(num_tokens=3))
+
+        self.assertEqual(result.num_tokens_evicted, 3)
+        self.assertEqual(cache.full_evictable_size(), 17)
+        self.assertEqual(controller.host.available_size(), 2)
+        self.assertTrue(leaf.evicted and leaf.backuped)
+        self.assertIs(descendant.parent, leaf)
+        self.assertEqual(allocator.swa_available_size(), swa_free)
+        self.assertEqual(controller.swa_host.available_size(), swa_host_free)
+        self.assertTrue(torch.equal(descendant.component_data[SWA].host_value, window))
+        self.assertTrue(torch.equal(leaf.parent.component_data[FULL].value, value[:17]))
+        match = cache.match_prefix(MatchPrefixParams(key=key))
+        self.assertEqual(match.best_match_node, child)
+        # The retained Full prefix has no live window. The deeper match
+        # restores only the two host fragments and exposes the retained slots.
+        self.assertEqual(cache.full_load_back_tokens(child), 7)
+        self.assertEqual(len(cache.path_device_indices(leaf.parent.id)) + 7, len(key))
+
+    def test_blocked_full_write_back_waits_for_other_victims(self):
+        cache, allocator, controller, parent, child = self._blocked_parent()
+        other = _insert(cache, allocator, [3] * 3)
+        _node(cache, parent).last_access_time = 0
+        with (
+            patch.object(
+                cache, "_drop_subtree_no_host", wraps=cache._drop_subtree_no_host
+            ) as drop,
+            patch.object(cache.tree_core, "split_write_back_tail") as split,
+        ):
+            result = cache.evict(EvictParams(num_tokens=3))
+        self.assertEqual(result.num_tokens_evicted, 3)
+        self.assertEqual(drop.call_args.args[0], parent)
+        split.assert_not_called()
+        self.assertEqual(len(_node(cache, parent).key), 20)
+        self.assertTrue(_node(cache, other).evicted)
+
+    def test_unlocked_subtree_keeps_existing_reclaim_path(self):
+        cache, allocator, controller, parent, child = self._blocked_parent(pin=False)
+        with patch.object(cache.tree_core, "split_write_back_tail") as split:
+            result = cache.evict(EvictParams(num_tokens=2))
+        self.assertEqual(result.num_tokens_evicted, 20)
+        split.assert_not_called()
+
     def test_window_copies_the_eviction_order_and_bounds_what_is_in_flight(self):
         cache, allocator = _build_cache()
         controller = _attach_write_back(cache, host_capacity=64, copy_ahead_tokens=16)
