@@ -814,6 +814,32 @@ def _global_refill_totals(
     return n_early, n_ref_total
 
 
+def _global_joint_chunks(count: int, pair: bool, pv, qk, refill=None):
+    """Emit the joint-head attention schedule at trace time.
+
+    PV consumes the previous probability in bank t before QK overwrites
+    that bank. Adjacent chunks use opposite accumulators. With inline
+    refill, the final value read of each half releases exactly that half,
+    even when a half has an odd number of chunks.
+    """
+    assert count > 0 and count % 2 == 0
+    span = count if refill is None else count // 2
+    width = 2 if pair else 1
+    for base in range(0, count, span):
+        end = base + span
+        for first in range(base, end, width):
+            stop = min(first + width, end)
+            for t in range(first, stop):
+                after_read = (
+                    functools.partial(refill, base, span)
+                    if refill is not None and t + 1 == end
+                    else None
+                )
+                pv(t, after_read)
+            for t in range(first, stop):
+                qk(t)
+
+
 def _global_u6_chunk_plan(n_ch, p_lo, cpt_shift: int, u_main: int = _GLOBAL_U6_UNROLL):
     """Compute full-chunk count and unmasked ``u6`` trip count for dispatched G15 layers.
 
@@ -2425,54 +2451,41 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                     s_cur = jnp.bitwise_and(i0, kr_mask_g) if use_cur else None
                     s_nxt = jnp.bitwise_and(i0 + NS, kr_mask_g) if use_cur else None
                     wait_range(i0 + NS, NS, masked=masked, s_base=s_nxt)
-                    if ref is not None:
-                        hns = NS // 2
-                        for h in range(2):
-                            t0 = h * hns
-                            for t in range(t0, t0 + hns):
 
-                                def _refill_half(t0_=t0):
-                                    with _scope("kv_refill_inline"):
-                                        for s_t in range(hns):
-                                            refill_slot(
-                                                ref,
-                                                i0 + KR_g + t0_ + s_t,
-                                                slot_override=(
-                                                    (s_cur + t0_ + s_t)
-                                                    if use_cur
-                                                    else None
-                                                ),
-                                            )
+                    def _refill_half(base, count):
+                        with _scope("kv_refill_inline"):
+                            for u in range(base, base + count):
+                                refill_slot(
+                                    ref,
+                                    i0 + KR_g + u,
+                                    slot_override=(s_cur + u) if use_cur else None,
+                                )
 
-                                pv_joint(
-                                    i0 + t,
-                                    t,
-                                    refill=_refill_half if t == t0 + hns - 1 else None,
-                                    slot_override=(s_cur + t) if use_cur else None,
-                                )
-                                qk_joint(
-                                    i0 + NS + t,
-                                    t,
-                                    masked=masked,
-                                    slot_override=(s_nxt + t) if use_cur else None,
-                                )
-                        return dummy
-                    # Non-hoisted: single uninterrupted 8-chunk interleaved PV -> QK
-                    # loop (avoids 16x IMEM overlay bloat on 32k) followed by one
-                    # refill_global (KR_g = 32 hides 3 full iterations of HBM latency).
-                    for t in range(NS):
+                    def _read_value(t, after_read):
                         pv_joint(
                             i0 + t,
                             t,
+                            refill=after_read,
                             slot_override=(s_cur + t) if use_cur else None,
                         )
+
+                    def _write_probability(t):
                         qk_joint(
                             i0 + NS + t,
                             t,
                             masked=masked,
                             slot_override=(s_nxt + t) if use_cur else None,
                         )
-                    refill_global(i0 + KR_g, aligned_ns=ring_cursor_ok)
+
+                    _global_joint_chunks(
+                        NS,
+                        use_shift_bf16 and not masked,
+                        _read_value,
+                        _write_probability,
+                        _refill_half if ref is not None else None,
+                    )
+                    if ref is None:
+                        refill_global(i0 + KR_g, aligned_ns=ring_cursor_ok)
                     return dummy
 
                 def n_steps_j():
