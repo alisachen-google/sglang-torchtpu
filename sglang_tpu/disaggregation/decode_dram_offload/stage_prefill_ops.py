@@ -48,6 +48,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
     path_nodes,
     path_token_array,
     prefix_radix_key,
+    resumable_prefix_len,
     unlock_host_path,
     window_host_pages,
 )
@@ -1374,7 +1375,12 @@ class StageRecallOps:
         if covered is None:
             req = self._req(room)
             covered = (
-                covered_pages(self._ctx.cache, req=req, page_size=self._ctx.page_size)
+                covered_pages(
+                    self._ctx.cache,
+                    req=req,
+                    page_size=self._ctx.page_size,
+                    tracer=self._tracer,
+                )
                 if req is not None
                 else 0
             )
@@ -1457,6 +1463,7 @@ class StageRecallOps:
         tokens = pages * self._ctx.page_size
         key = prefix_radix_key(req=req, num_tokens=tokens)
         match = self._ctx.cache.match_prefix(MatchPrefixParams(key=key))
+        own = resumable_prefix_len(self._ctx.cache, match)
         if self._tracer is not None:
             self._tracer.emit(
                 "recall_eval",
@@ -1465,8 +1472,8 @@ class StageRecallOps:
                 offered=tokens,
                 device=match.device_prefix_len,
                 host=match.host_hit_length,
+                resumable=own,
             )
-        own = match.device_prefix_len + match.host_hit_length
         self._limit_s[room] = (
             self._recompute_s(own, tokens - own) if own < tokens else None
         )
