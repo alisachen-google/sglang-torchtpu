@@ -874,11 +874,85 @@ def _trace_drop_subtree_no_host(
     return dropped
 
 
+def _trace_extend_room(
+    upstream: Callable, storage: Any, *, make_room: Callable, **kwargs
+):
+    """Measure the prefill room check separately from page allocation and upload."""
+    cache = kwargs.get("tree_cache")
+    for owner, _, tracer in _traced_prefills:
+        if owner is cache:
+            break
+    else:
+        return upstream(storage, make_room=make_room, **kwargs)
+
+    from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+
+    pool = storage._allocator
+    if not isinstance(pool, SWATokenToKVPoolAllocator) or pool._swa_req_ring:
+        return upstream(storage, make_room=make_room, **kwargs)
+
+    snapshot = None
+
+    def measure(demand: int):
+        nonlocal snapshot
+        # A shared page pool can have less extend room than either count
+        # suggests. Keep its joint limit as well as the two pool counts.
+        free = pool.available_size()
+        full = pool.full_available_size()
+        window = pool.swa_available_size()
+        start = time.perf_counter_ns()
+        result = make_room(demand)
+        elapsed = time.perf_counter_ns() - start
+        snapshot = dict(
+            rows=len(kwargs["seq_lens_cpu"]),
+            added=kwargs["num_tokens"],
+            page=pool.page_size,
+            demand=demand,
+            free=free,
+            full=full,
+            window=window,
+            free_after=pool.available_size(),
+            full_after=pool.full_available_size(),
+            window_after=pool.swa_available_size(),
+            room_ns=elapsed,
+        )
+        return result
+
+    allocation = upstream(storage, make_room=measure, **kwargs)
+    if snapshot is not None:
+        tracer.extend_checks += 1
+        index = tracer.extend_checks
+        # Keep every shortfall under either the requested budget or the
+        # old one-spare-page-per-row budget, even on the tighter allocator.
+        # Sample ample successes at powers of two to bound the log volume.
+        reserve = snapshot["added"] + snapshot["rows"] * snapshot["page"]
+        available = min(snapshot["free"], snapshot["full"], snapshot["window"])
+        if (
+            allocation is not None
+            and index & (index - 1)
+            and available >= max(reserve, snapshot["demand"])
+        ):
+            return allocation
+        # A conservative demand may remain unmet even when the allocation
+        # fits. Report the actual result and the final pool counts separately.
+        tracer.emit(
+            "extend_room",
+            **snapshot,
+            check=index,
+            allocated=int(allocation is not None),
+            full_final=pool.full_available_size(),
+            window_final=pool.swa_available_size(),
+        )
+    return allocation
+
+
 def trace_patch_targets() -> tuple[tuple[Any, str, Callable], ...]:
     """The wrappers of core the trace adds; installed with the trace only."""
+    from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
     from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
 
     return (
+        (StaticKVStorage, "take_extend", _trace_extend_room),
         (UnifiedTreeCore, "_evict_host_leaf", _trace_evict_host_leaf),
         (UnifiedRadixCache, "_drop_subtree_no_host", _trace_drop_subtree_no_host),
     )

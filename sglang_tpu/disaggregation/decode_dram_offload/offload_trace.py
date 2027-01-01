@@ -48,6 +48,7 @@ class Tracer:
     def __init__(self) -> None:
         # Last state emitted per slot (emit_on_change).
         self._states: Dict[str, Any] = {}
+        self.extend_checks = 0
         # sid -> the longest length the decode stored of it, as far as this
         # rank's pushes know.
         self.stored: Dict[str, int] = {}
@@ -97,6 +98,7 @@ class Tracer:
         """The cache was reset: nothing is stored anywhere."""
         self.flush()
         self._states.clear()
+        self.extend_checks = 0
         self.stored.clear()
         self._write("reset", {})
 
