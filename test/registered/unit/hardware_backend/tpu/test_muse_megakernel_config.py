@@ -4552,3 +4552,34 @@ def test_use_global_shallow_r80_to_r128_gates(q: int, n_req: int, want_shallow: 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_p8_pair_guard_matches_sorted_owner_buckets():
+    import itertools
+
+    import jax.numpy as jnp
+
+    from sglang_tpu.megakernels.muse_megakernel.decode.tp.tiled_moe import (
+        _can_pair_p8,
+    )
+
+    # Optional odd p4 expert followed by 5..8 and >8 buckets. Descending
+    # counts within a bucket are legal. Sentinel neighbors represent other
+    # owners and must never be queried, including after a final full pair.
+    for odd, small, large in itertools.product(([], [3]), range(5), range(4)):
+        tail = odd + [8, 5, 7, 6][:small] + [16, 9, 32][:large]
+        if not tail:
+            continue
+        counts = [31, *tail, 1]
+        lo, hi = 1, len(counts) - 1
+        for pos in range(lo, hi + 1):
+            reads = []
+
+            def read(field, idx):
+                assert field == "ex_cnt"
+                reads.append(int(idx))
+                return jnp.int32(counts[int(idx)])
+
+            expected = pos + 1 < hi and max(counts[pos : pos + 2]) <= 8
+            assert bool(_can_pair_p8(read, jnp.int32(pos), jnp.int32(hi))) == expected
+            assert reads == [min(pos + 1, hi - 1)]
