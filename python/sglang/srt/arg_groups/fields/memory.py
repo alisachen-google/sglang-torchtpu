@@ -30,7 +30,8 @@ class Memory(msgspec.Struct):
         Arg(
             help=(
                 "The eviction policy of radix trees. 'lru' stands for Least "
-                "Recently Used, 'lfu' stands for Least Frequently Used, 'slru' "
+                "Recently Used, 'fifo' evicts the earliest created eligible "
+                "node first, 'lfu' stands for Least Frequently Used, 'slru' "
                 "stands for Segmented Least Recently Used, 'priority' evicts "
                 "lower-priority requests first, and 'tlru' stands for "
                 "Tail-Optimized LRU (arXiv:2510.15152), which evicts the part of "

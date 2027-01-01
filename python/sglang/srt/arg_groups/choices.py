@@ -241,6 +241,7 @@ FP4_GEMM_RUNNER_BACKEND_CHOICES = [
 
 RADIX_EVICTION_POLICY_CHOICES = [
     "lru",
+    "fifo",
     "lfu",
     "slru",
     "priority",

@@ -12,6 +12,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
+import argparse
 import random
 import unittest
 from collections import defaultdict
@@ -202,6 +203,7 @@ def _build_cache(
     kv_size: int = 64,
     enable_session_radix_cache: bool = False,
     session_coverage_host_only: bool = False,
+    eviction_policy: str = "lru",
 ) -> tuple[UnifiedRadixCache, TokenToKVPoolAllocator]:
     set_global_server_args_for_scheduler(ServerArgs(model_path="dummy", page_size=1))
     req_to_token_pool = ReqToTokenPool(
@@ -231,6 +233,7 @@ def _build_cache(
         page_size=1,
         tree_slots=tree_slots_of((FULL,)),
         tree_core_backend="python",
+        eviction_policy=eviction_policy,
         enable_session_radix_cache=enable_session_radix_cache,
         session_coverage_host_only=session_coverage_host_only,
     )
@@ -377,6 +380,43 @@ class TestWriteBackCopyAhead(CustomTestCase):
 
         self.addCleanup(restore)
         copy_ahead_module.install(cache_cls=UnifiedRadixCache)
+
+    def test_cli_fifo_and_default_lru_copy_their_actual_victim_after_a_hit(self):
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        for flags, expected in (
+            ([], "lru"),
+            (["--radix-eviction-policy", "fifo"], "fifo"),
+        ):
+            with self.subTest(policy=expected):
+                args = parser.parse_args(["--model-path", "dummy", *flags])
+                self.assertEqual(args.radix_eviction_policy, expected)
+                cache, allocator = _build_cache(
+                    eviction_policy=args.radix_eviction_policy
+                )
+                controller = _attach_write_back(
+                    cache, host_capacity=64, copy_ahead_tokens=8
+                )
+                old = _insert(cache, allocator, [1] * 8)
+                new = _insert(cache, allocator, [2] * 8)
+                hit = cache.match_prefix(
+                    MatchPrefixParams(key=RadixKey(array("q", [1] * 8)))
+                )
+                self.assertEqual(hit.last_device_node, old)
+                # The first leaf is now most recently used, but still oldest.
+                victim, keep = (old, new) if expected == "fifo" else (new, old)
+                cache.check_hicache_events()
+                self.assertEqual(
+                    cache._write_back_copy_ahead.pending_node_ids, {victim}
+                )
+                controller.land_all()
+                cache.check_hicache_events()
+                result = cache.evict(EvictParams(num_tokens=8))
+                self.assertEqual(result.num_tokens_evicted, 8)
+                self.assertTrue(_node(cache, victim).evicted)
+                self.assertTrue(cache.tree_core.is_backuped(victim))
+                self.assertFalse(_node(cache, keep).evicted)
+                self.assertEqual(controller.waits, [])
 
     def test_window_copies_the_eviction_order_and_bounds_what_is_in_flight(self):
         cache, allocator = _build_cache()
