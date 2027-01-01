@@ -1025,15 +1025,16 @@ class TestHybridWindowTravelsStageByStage(CustomTestCase):
         self.assertIn((1, ["rid-7"]), pair.popped)
 
     def test_a_sibling_prompt_resumes_where_the_turn_before_ended(self):
-        """A conversation of two turns, the second two pages longer than the
-        first, in every stage's host RAM as the engine leaves it: a node
-        that ends where the first turn ended, with that turn's window, and
-        the second turn's two pages below it. The branch is pushed, the
-        prefill drops it, and a prompt comes that shares all but its last
-        page: the next turn of the conversation, or a sibling call from the
-        same context. It resumes where the first turn ended, from that
-        turn's window (seen live with the window at the end alone: nothing
-        offered, the whole prompt computed again)."""
+        self._check_sibling(12, [4, 5, 0, 1], "resumed_at_spare")
+
+    def test_a_sibling_uses_the_window_between_committed_turns(self):
+        self._check_sibling(13, [5, 0, 1, 2], "resumed_between_windows")
+
+    def _check_sibling(self, shared, ids, counter):
+        """Evict a two-turn conversation from every stage. An incoming
+        sibling ends its common prefix at the first turn or one page later.
+        Check the exact FULL and window ids from registration to recall.
+        """
         page, window = HYBRID_PAGE, 4 * HYBRID_PAGE
         # A store of more than the one window the fixture's decode pool buys.
         with tpu_envs.SGLANG_PD_OFFLOAD_STAGE_STORE_GB.override(1 / 1024):
@@ -1104,40 +1105,39 @@ class TestHybridWindowTravelsStageByStage(CustomTestCase):
             stage.cache.evict_host(len(session), FULL)
             self.assertEqual((stage.host.used, stage.swa_host.used), (0, 0))
 
-        # The sibling: thirteen pages of the conversation, then its own.
-        tokens = session[: 13 * page] + list(range(5000, 5000 + 2 * page))
+        # Only pages before the fork are safe for this sibling.
+        tokens = session[: shared * page] + list(range(5000, 5000 + 2 * page))
         self.assertEqual(
             store.explain((None, None), tokens),
-            dict(stored_pages=13, landing_pages=0, resumable_pages=12),
+            dict(stored_pages=shared, landing_pages=0, resumable_pages=shared),
         )
         pair.request(7, tokens)
         pair.decode.extension.source.offer_stage_prefix(
             room=7, tokens=tokens[:-1], scope=(None, None)
         )
-        self.assertEqual(store.stats["resumed_at_spare"], 1)
+        self.assertEqual(store.stats[counter], 1)
         pair.decode_asks_for(7)
         pair.ring_step(2 * LAG + 4, ready={"rid-7"})
         for index, stage in enumerate(pair.stages):
-            # The decode offers the first twelve pages and the window pages
-            # of pages 8 to 11, and the stage reads exactly those.
             registered = landing._pools.transfer(index, swa=True).registrations
-            self.assertEqual([r[1] for r in registered.values()], [[4, 5, 0, 1]])
+            self.assertEqual([r[1] for r in registered.values()], [ids])
             registered = landing._pools.transfer(index).registrations
-            self.assertEqual([r[1] for r in registered.values()], [list(range(12))])
+            self.assertEqual([r[1] for r in registered.values()], [list(range(shared))])
             reads = stage.swa_host.transfer.reads
-            self.assertEqual(reads["7#pxs"]["remote_block_ids"], [4, 5, 0, 1])
+            self.assertEqual(reads["7#pxs"]["remote_block_ids"], ids)
             self.assertEqual(
-                stage.host.transfer.reads["7#px"]["remote_block_ids"], list(range(12))
+                stage.host.transfer.reads["7#px"]["remote_block_ids"],
+                list(range(shared)),
             )
         pair.stage_transfers("received")
         pair.decode_transfers("sent")
         pair.ring_step(2 * LAG + 4, ready={"rid-7"})
         for stage in pair.stages:
             self.assertEqual(
-                (stage.host.used, stage.swa_host.used), (12 * page, window)
+                (stage.host.used, stage.swa_host.used), (shared * page, window)
             )
             self.assertEqual(stage.extension.workers.recall.stats["pulls"], 1)
-            self.assertEqual(host_hit(stage.cache, tokens), 12 * page)
+            self.assertEqual(host_hit(stage.cache, tokens), shared * page)
         self.assertIn((1, ["rid-7"]), pair.popped)
 
 
@@ -1214,6 +1214,63 @@ class TestHybridModelWithAWindowedDraftBehindEightRanks(CustomTestCase):
             [s.extension.workers.push.stats["started"] for s in pair.stages],
             [0] * self.STAGES,
         )
+
+    def test_joined_window_reaches_all_eight_stages_and_the_draft(self):
+        # The earlier checkpoint is inside the last window, so PP sends
+        # both even without a configured resume stride.
+        self.WINDOW = 3 * self.PAGE
+        self.SESSION = list(range(5 * self.PAGE))
+        with tpu_envs.SGLANG_PD_OFFLOAD_STAGE_STORE_GB.override(1 / 1024):
+            pair = self._pair()
+        for stage in pair.stages:
+            radix_host_ops.insert_host_prefix(
+                stage.cache,
+                RadixKey(array("q", self.SESSION[: self.WINDOW])),
+                stage.host.alloc(self.WINDOW),
+                self.PAGE,
+                swa_indices=stage.swa_host.alloc(self.WINDOW),
+            )
+        self._announce(pair)
+        self._push(pair)
+        self._store(pair)
+        for stage in pair.stages:
+            stage.cache.evict_host(len(self.SESSION), FULL)
+            self.assertEqual((stage.host.used, stage.swa_host.used), (0, 0))
+
+        common = 4 * self.PAGE
+        tokens = self.SESSION[:common] + list(range(5000, 5000 + self.PAGE))
+        reqs = pair.request(7, tokens)
+        pair.decode.queue.queue.append(SimpleNamespace(req=reqs[0]))
+        pair.decode_offers(7, tokens[:common])
+        pair.decode_asks_for(7)
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for rank, stage in enumerate(pair.stages):
+            store = pair.decodes[rank].extension.landing.store
+            self.assertEqual(store.stats["resumed_between_windows"], 1)
+            self.assertTrue(store.has_pins())
+            (full,) = stage.host.transfer.reads.values()
+            (swa,) = stage.swa_host.transfer.reads.values()
+            self.assertEqual(full["remote_block_ids"], [0, 1, 2, 3])
+            self.assertEqual(swa["remote_block_ids"], [4, 0, 1])
+        (draft,) = pair.stages[self.LAST].draft_swa.transfer.reads.values()
+        self.assertEqual(draft["remote_block_ids"], [4, 0, 1])
+        pair.stage_transfers("received")
+        pair.decode_transfers("sent")
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for stage in pair.stages:
+            self.assertEqual(host_hit(stage.cache, tokens), common)
+            self.assertEqual(
+                (stage.host.used, stage.swa_host.used), (common, self.WINDOW)
+            )
+        pair.decode.queue.queue.clear()
+        pair.decode_step()
+        for decode in pair.decodes:
+            self.assertFalse(decode.extension.source.offers)
+        # These small pools can push the recalled prefix back immediately.
+        # A landing has its own pin, independent of the finished read.
+        self._store(pair)
+        for decode in pair.decodes:
+            self.assertFalse(decode.extension.landing.store.has_pins())
 
     def test_a_branch_is_stored_and_recalled_with_the_draft_window(self):
         pair = self._pair()
