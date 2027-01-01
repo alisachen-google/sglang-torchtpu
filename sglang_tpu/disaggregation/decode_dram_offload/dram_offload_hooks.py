@@ -38,6 +38,9 @@ from sglang_tpu.disaggregation.decode_dram_offload.decode_dram_prefix_offerer im
 from sglang_tpu.disaggregation.decode_dram_offload.decode_dram_victim_receiver import (
     DecodeDramVictimReceiver,
 )
+from sglang_tpu.disaggregation.decode_dram_offload.decode_leaf_order import (
+    DecodeLeafOrder,
+)
 from sglang_tpu.disaggregation.decode_dram_offload.decode_stage_branches import (
     DecodeStageBranchOfferer,
     DecodeStageBranchReceiver,
@@ -133,6 +136,7 @@ class DecodeDramOffloadExtension(msgspec.Struct, frozen=True):
     # that cache: there what the decode keeps and what the prefill stored in
     # its DRAM share no node, no page and no pool.
     serves_from_chips: bool = False
+    leaf_order: DecodeLeafOrder = msgspec.field(default_factory=DecodeLeafOrder)
 
 
 class PipelinePrefillOffloadExtension(msgspec.Struct, frozen=True):
@@ -755,6 +759,43 @@ def _release_memory_occupation_weights(upstream: Callable, updater: Any, recv_re
     return upstream(updater, recv_req)
 
 
+def _decode_pool_shortfalls(upstream, cache, demand):
+    """The allocation walk may set its safety quota to the whole pool.
+    Preserve the requested availability separately, without capping that walk.
+    """
+    if not demand.full_tokens:
+        return upstream(cache, demand)
+    extension = _extension(cache)
+    if not (
+        isinstance(extension, DecodeDramOffloadExtension)
+        and extension.serves_from_chips
+    ):
+        return upstream(cache, demand)
+    order = extension.leaf_order
+    previous = order.target
+    order.target = demand.full_tokens
+    try:
+        return upstream(cache, demand)
+    finally:
+        order.target = previous
+
+
+def _decode_next_leaf(upstream, component, tracker, *args, **kwargs):
+    """Let the FULL walk advance first. Only reorder unbacked decode leaves."""
+    node_id = upstream(component, tracker, *args, **kwargs)
+    if node_id is None or not component.tree_core.is_write_back:
+        return node_id
+    extension = _extension(component.cache)
+    if not (
+        isinstance(extension, DecodeDramOffloadExtension)
+        and extension.serves_from_chips
+    ):
+        return node_id
+    return extension.leaf_order.select(
+        component, tracker, getattr(extension.landing, "tracer", None)
+    )
+
+
 def _evict_device_leaf(upstream: Callable, cache: Any, node_id: Any, tracker: Any):
     """Wraps ``UnifiedRadixCache._evict_device_leaf``: skip a node id the
     walk deleted earlier in the same walk, and keep an unbacked leaf on the
@@ -806,6 +847,8 @@ def _reset_cache(upstream, cache):
     extension = _extension(cache)
     if extension is not None:
         _release_all(extension)
+        if isinstance(extension, DecodeDramOffloadExtension):
+            extension.leaf_order.reset()
         for traced_cache, _, tracer in _traced_prefills:
             if traced_cache is cache:
                 tracer.reset()
@@ -887,6 +930,7 @@ def trace_patch_targets() -> tuple[tuple[Any, str, Callable], ...]:
 def _patch_targets() -> tuple[tuple[Any, str, Callable], ...]:
     # Imported here: these modules are heavy and installs run early.
     from sglang.srt.disaggregation.prefill import PrefillBootstrapQueue
+    from sglang.srt.mem_cache.unified_cache.components.full import FullComponent
     from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.managers.scheduler_components.weight_updater import (
@@ -896,6 +940,8 @@ def _patch_targets() -> tuple[tuple[Any, str, Callable], ...]:
     return (
         (UnifiedRadixCache, "reset", _reset_cache),
         (UnifiedRadixCache, "checkpoint", _checkpoint),
+        (UnifiedRadixCache, "evict_pool_shortfalls", _decode_pool_shortfalls),
+        (FullComponent, "_evict_device_next_node", _decode_next_leaf),
         (UnifiedRadixCache, "_evict_device_leaf", _evict_device_leaf),
         (UnifiedTreeCore, "_evict_host_leaf", _evict_host_leaf),
         (DecodePreallocQueue, "add", _decode_add),
