@@ -4485,7 +4485,9 @@ def _decode_join_target(scheduler, running, waiting) -> int:
     return context.observe(running)
 
 
-def _balanced_decode_joins(waiting, running, slots: int, target: int, limit: int):
+def _balanced_decode_joins(
+    waiting, running, slots: int, target: int, limit: int, *, keep_remaining: bool = False
+):
     """Choose ready rows near a target mean prompt length without idling a slot.
 
     Only direct-device, ordinary users are eligible. Keep the original queue
@@ -4517,7 +4519,9 @@ def _balanced_decode_joins(waiting, running, slots: int, target: int, limit: int
         req = pending.pop(best)
         chosen.append(req)
         total += len(req.origin_input_ids)
-    return chosen
+    # The prompt-budget walk may admit more rows. Keep their relative
+    # order and their updated bypass counts when handing them back.
+    return chosen + pending if keep_remaining else chosen
 
 
 class SchedulerDisaggregationDecodeMixin:
@@ -5039,6 +5043,25 @@ class SchedulerDisaggregationDecodeMixin:
 
         candidates = self.waiting_queue
         if (
+            remaining is not None
+            and curr_batch_size < floor
+            and num_not_used_batch < len(self.waiting_queue)
+            and bypassed is not None
+            and not (finished_probes or host_restore)
+            and (target := envs.SGLANG_DECODE_JOIN_TARGET_TOKENS_PER_REQUEST.get()) > 0
+        ):
+            # Balance only rows guaranteed admission even over budget. The
+            # ordinary walk still charges every row, including these, before
+            # deciding whether it can backfill the remaining slots.
+            candidates = _balanced_decode_joins(
+                self.waiting_queue,
+                running_batch.reqs,
+                min(num_not_used_batch, floor - curr_batch_size),
+                target,
+                limit,
+                keep_remaining=True,
+            )
+        elif (
             budget <= 0
             and 0 < num_not_used_batch < len(self.waiting_queue)
             and not (health_check_only or finished_probes or host_restore)

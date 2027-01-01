@@ -944,7 +944,9 @@ class Envs:
     # mean context per running stream. Requires a positive bypass limit.
     # With a positive bypass limit, -1 learns the occupied-row mean for LPF.
     # Zero disables balancing. A positive value sets a fixed target.
-    # No setting of this target withholds a running slot.
+    # With a prompt budget, only a positive target balances guaranteed
+    # admissions up to MIN_RUNNING. The budget still gates additional rows.
+    # No setting of this target withholds a guaranteed slot.
     SGLANG_DECODE_JOIN_TARGET_TOKENS_PER_REQUEST = EnvInt(-1)
     # For prompt budgets and balancing, limit both the number of ready
     # rows a user can pass and the number of times each can be passed.
