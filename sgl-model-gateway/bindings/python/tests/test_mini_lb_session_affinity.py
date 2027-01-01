@@ -1542,7 +1542,9 @@ def _reuse_turn(policy, size, *, key="session", workers=(D1, D2)):
         (1650, 1000, 0, 150, D2),  # Delta exactly meets the threshold.
         (1650, 1000, 0, 151, D1),
         (1700, 1000, 0, 10000, D2),  # Prior length caps reuse.
-        (4000, 3000, 0, 250, D1),  # Ratio equality does not spill.
+        (3950, 3000, 0, 250, D1),  # Ratio equality after the 200-token move.
+        (3951, 3000, 0, 250, D2),
+        (4000, 3000, 0, 250, D2),  # The 1.25 multiplier leaves 250 for the move.
         (4001, 3000, 0, 250, D2),
         (1650, 1000, 0, 0, D2),
         (1650, 1000, 0, -1, D2),
@@ -1556,6 +1558,26 @@ def test_decode_reuse_prices_only_the_extra_prompt(own, peer, seconds, size, exp
     d = _reuse_turn(policy, size)
     assert d.engine == expected
     assert d.policy == (POLICY_STICKY if expected == D1 else POLICY_OVERLOADED)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("multiplier", [1.0, 1.25, 2.0, 4.0])
+def test_spill_cost_is_independent_of_the_peer_multiplier(multiplier):
+    gate = SpilloverGate(multiplier=multiplier, min_load=1000, min_delta=0)
+    peer = 2000
+    cost = 160
+    boundary = multiplier * peer + cost
+    assert not gate.exceeded(boundary, peer, move_cost=cost)
+    assert gate.exceeded(boundary + 1, peer, move_cost=cost)
+    assert gate.exceeded(boundary, peer)
+
+
+@pytest.mark.unit
+def test_spill_cost_preserves_minimum_load_and_inclusive_delta():
+    gate = SpilloverGate(multiplier=1.25, min_load=1000, min_delta=500)
+    assert not gate.exceeded(999, 100, move_cost=200)
+    assert gate.exceeded(1000, 300, move_cost=200)
+    assert not gate.exceeded(1000, 301, move_cost=200)
 
 
 @pytest.mark.unit
