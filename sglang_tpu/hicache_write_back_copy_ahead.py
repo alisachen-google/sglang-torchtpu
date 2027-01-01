@@ -433,6 +433,38 @@ class WriteBackCopyAhead:
     def _inflight(self, *, swa: bool) -> int:
         return self._inflight_tokens[swa]
 
+    def fit_full_shortfall(self, need: int) -> None:
+        """Size the first oversized Full victim when demand becomes known."""
+        cache = self._cache
+        cap = self._caps[False]
+        if need <= 0 or cap <= 0 or cache.buffer_pipeline is not None:
+            return
+        size = cache.page_size
+        chunk = (cap + size - 1) // size * size
+        tokens = max(chunk, (need + size - 1) // size * size)
+        host = cache.cache_controller.mem_pool_host
+        if (
+            host.anchor_entry.host_pool.shared_allocation_domain is not None
+            or host.available_size() < tokens
+        ):
+            return
+        core = cache.tree_core
+        if core.joint_lru is not None or core.keeps_full_host_duplicates:
+            return
+        full = cache.components[BASE_COMPONENT_TYPE]
+        full._ensure_eviction_strategy()
+        node = min(
+            core.evictable_device_leaves,
+            key=lambda n: (full._device_eviction_key(n), n),
+            default=None,
+        )
+        if node is None or len(node.key) < tokens + chunk:
+            return
+        age = node.last_access_time
+        if core.split_write_back_tail(node.id, tokens) is not None:
+            # The selected suffix must keep its place in the device order.
+            node.parent.last_access_time = node.last_access_time = age
+
     def _cover_full(
         self, *, core: UnifiedTreeCore, budget: int, window: set[int]
     ) -> None:
@@ -703,6 +735,8 @@ def evict_with_copy_ahead(
     start_time = time.perf_counter()
     tracker = {ct: 0 for ct in cache.tree_components}
     request_by_type = cache._evict_request_by_type(params)
+    if satisfied is None and params.num_tokens > 0:
+        cache._write_back_copy_ahead.fit_full_shortfall(params.num_tokens)
     cache._evict_components(
         request_by_type, tracker, demand=demand, satisfied=satisfied
     )
