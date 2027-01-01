@@ -286,7 +286,9 @@ class PrefillDramPrefixPuller:
     def _local_covered_pages(self, req: Any) -> int:
         """The prompt pages this rank resumes from without a recall: its device
         and host match up to the longest prefix a decode can offer."""
-        return covered_pages(self._cache, req=req, page_size=self._page_size)
+        return covered_pages(
+            self._cache, req=req, page_size=self._page_size, tracer=self._tracer
+        )
 
     def _drop_covered_offer(self, room: int) -> bool:
         """Drop a taken offer no longer than the room's agreed coverage: the

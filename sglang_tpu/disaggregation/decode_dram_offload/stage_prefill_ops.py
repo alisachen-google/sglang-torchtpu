@@ -1375,7 +1375,12 @@ class StageRecallOps:
         if covered is None:
             req = self._req(room)
             covered = (
-                covered_pages(self._ctx.cache, req=req, page_size=self._ctx.page_size)
+                covered_pages(
+                    self._ctx.cache,
+                    req=req,
+                    page_size=self._ctx.page_size,
+                    tracer=self._tracer,
+                )
                 if req is not None
                 else 0
             )

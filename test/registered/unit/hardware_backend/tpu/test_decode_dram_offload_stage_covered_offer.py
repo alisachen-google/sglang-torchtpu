@@ -630,7 +630,12 @@ class TestAHybridModel(_PairCase):
             self.assertEqual(hit.full_kv_hit_length, len(tokens))
 
             recall = stage.extension.recall
-            self.assertEqual(recall.covered(7), 2)
+            with patch.object(recall, "_tracer") as tracer:
+                self.assertEqual(recall.covered(7), 2)
+                self.assertEqual(recall.covered(7), 2)
+                tracer.emit.assert_called_once_with(
+                    "recall_window_hit", room=7, device=0, host=0, resumable=window
+                )
             self.assertFalse(recall.lacks(7, 2))
             self.assertTrue(recall.lacks(7, 4))
             self.assertEqual(stage.swa_host.transfer.reads, {})

@@ -70,7 +70,13 @@ def resumable_prefix_len(cache: Any, match: MatchResult) -> int:
     return sum(len(node.key) for node in _path_to_root(cache, anchor))
 
 
-def covered_pages(cache: Any, *, req: Any, page_size: int) -> int:
+def covered_pages(
+    cache: Any,
+    *,
+    req: Any,
+    page_size: int,
+    tracer: Optional[offload_trace.Tracer] = None,
+) -> int:
     """The prompt pages the request resumes from without a recall: this
     engine's device and host match up to the longest prefix a decode can
     offer. An offer no longer than that brings the request nothing. Matching
@@ -81,7 +87,17 @@ def covered_pages(cache: Any, *, req: Any, page_size: int) -> int:
         return 0
     key = prefix_radix_key(req=req, num_tokens=tokens)
     match = cache.match_prefix(MatchPrefixParams(key=key))
-    return resumable_prefix_len(cache, match) // page_size
+    covered = resumable_prefix_len(cache, match)
+    if tracer is not None and covered > match.device_prefix_len + match.host_hit_length:
+        # The channel may discard the offer before recall_eval runs.
+        tracer.emit(
+            "recall_window_hit",
+            room=req.bootstrap_room,
+            device=match.device_prefix_len,
+            host=match.host_hit_length,
+            resumable=covered,
+        )
+    return covered // page_size
 
 
 def _path_to_root(cache: Any, node: Any) -> Iterator[Any]:
