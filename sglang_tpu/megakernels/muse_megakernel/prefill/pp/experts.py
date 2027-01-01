@@ -82,6 +82,10 @@ def moe_fp4(ids, tw, xe, pre, post, w13, s13, w2, s2):
         ca = jnp.clip(cum, 0, m0) - jnp.clip(cum - counts, 0, m0)
         h = None
         for x, c, off in ((lhs[0], ca, 0), (lhs[1], counts - ca, m0)):
+            # A short bucket can fit entirely in the first gather. An empty
+            # second operand has no legal GMM tile. The shape is static.
+            if x.shape[0] == 0:
+                continue
             h = PG.gmm_pp(
                 x,
                 w13,
