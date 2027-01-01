@@ -2020,6 +2020,11 @@ class PrefillAdder:
         """whether running work must finish before another admission attempt"""
         return bool(self.can_run_list) or not self.running_batch.is_empty()
 
+    def _admission_host_hit(self, req: Req, has_chunked_req: bool) -> int:
+        """Prompt rows a successful restore will expose, for shape selection.
+        The transfer and its allocation still use the actual host hits."""
+        return req.host_hit_length
+
     @capacity_decision
     def add_one_req(
         self,
@@ -2052,11 +2057,12 @@ class PrefillAdder:
         # The temporary pin excludes this prefix from the evictable budget.
         # Selection itself neither allocates slots nor materializes host hits.
         with self._lock_node(req.last_node):
+            promised_host_hit = self._admission_host_hit(req, has_chunked_req)
             admission = self._select_prefill_admission(
                 req,
                 total_tokens=total_tokens,
                 state_slots=state_slots,
-                host_hit_length=req.host_hit_length,
+                host_hit_length=promised_host_hit,
                 window_host_hit_lengths=req.window_host_hit_lengths,
                 truncation_align_size=truncation_align_size,
                 chunk_tokens_cap=chunk_tokens_cap,
@@ -2136,7 +2142,6 @@ class PrefillAdder:
                             req, pool="load_back_budget"
                         )
                         return AddReqResult.NO_TOKEN
-                    promised_host_hit = req.host_hit_length
                     with self.memory_budget.load_back_scope(**load_budget):
                         loaded = self.tree_cache.init_load_back(
                             InitLoadBackParams(
@@ -2181,6 +2186,10 @@ class PrefillAdder:
                         admission.chunk_limit,
                     )
                 elif req.host_loaded_length < promised_host_hit:
+                    if promised_host_hit > req.host_hit_length:
+                        # The step was sized only for the restored tail.
+                        # Reprice from a fresh match on the next pass.
+                        return AddReqResult.OTHER
                     # No FULL was loaded; recomputation may no longer fit.
                     admission = self._select_prefill_admission(
                         req,

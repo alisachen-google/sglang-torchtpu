@@ -23,6 +23,7 @@ from sglang.srt.managers.scheduler_components.prefill_chunk_sharer import (
     PrefillChunkSharer,
 )
 from sglang.srt.mem_cache.common import match_kv_cache
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang_tpu.envs import envs
@@ -119,6 +120,27 @@ def _prefill_tokens(batch: ScheduleBatch) -> int:
     return (batch.extend_num_tokens or 0) - len(batch.decoding_reqs or ())
 
 
+def _join_prefix(req: Req, tree_cache, total: int) -> int:
+    """A direct HiCache restore reaches the validated anchor or loads nothing.
+    Only credit it to a whole row sharing a continuing prompt. A positive
+    FULL host hit ensures that no-load goes through the core's retry check.
+    """
+    if not isinstance(tree_cache, UnifiedRadixCache):
+        return 0
+    anchor = req.load_back_prefix_len
+    if (
+        anchor
+        and req.host_hit_length > 0
+        and req.prefix_len + req.host_hit_length < anchor < total
+        and tree_cache.buffer_pipeline is None
+        and tree_cache.linker is None
+        and not tree_cache.supports_mamba()
+        and not tree_cache.enable_session_radix_cache
+    ):
+        return anchor
+    return 0
+
+
 class PipelineChunkSharer(PrefillChunkSharer):
     """Chunk sharing for a pipeline prefill, whose step is bound by its cost
     and not by its tokens.
@@ -186,6 +208,21 @@ class PipelineChunkSharer(PrefillChunkSharer):
                 waiters.append((req.rid, work, cached))
         fits = dict(budget=budget, page_size=page_size, limit=limit)
         joined = self._joined(keep, prefix, waiters, **fits)
+        if not joined and isinstance(self._tree_cache, UnifiedRadixCache):
+            # Keep every ordinary join. Only try additional tails on a
+            # pass that would run alone, yielding at most one granule so
+            # a later failed restore cannot strand a large reservation.
+            waiters = []
+            for req in candidates:
+                if not req.load_back_prefix_len:
+                    continue
+                total = len(req.origin_input_ids) + len(req.output_ids)
+                anchor = _join_prefix(req, self._tree_cache, total)
+                if anchor and total - anchor < remaining:
+                    waiters.append((req.rid, total - anchor, anchor))
+            if waiters:
+                keep = max(keep, (alone - 1) // granule * granule)
+                joined = self._joined(keep, prefix, waiters, **fits)
         if not joined:
             return None
         waiters = [waiter for waiter in waiters if waiter[0] in joined]
@@ -286,16 +323,32 @@ class TpuPipelinePrefillAdder(PrefillAdder):
             # Otherwise mixed decode rows hold the capacity; the request waits a step.
         return cap
 
+    def _admission_host_hit(self, req: Req, has_chunked_req: bool) -> int:
+        if (
+            has_chunked_req
+            and req.host_hit_length > 0
+            and req.load_back_prefix_len
+            and self.dllm_config is None
+            and self.kv_shard_scratch_spec is None
+        ):
+            # Recheck the fresh admission match. The queue probe may be stale.
+            anchor = _join_prefix(
+                req, self.tree_cache, len(req.full_untruncated_fill_ids)
+            )
+            if anchor:
+                return anchor - req.prefix_len
+        return req.host_hit_length
+
     @contextmanager
     def _request_budget(
-        self, req: Req, *, include_pending_host_load: bool = True
+        self, req: Req, *, include_pending_host_load: bool = True, joining: bool = False
     ) -> Iterator[int]:
         original = self.rem_chunk_tokens
         prefix = req.prefix_len
         total = len(req.full_untruncated_fill_ids)
         restored = 0
         if include_pending_host_load and req.needs_host_load_back():
-            prefix += req.host_hit_length
+            prefix += self._admission_host_hit(req, joining)
             restored = req.load_back_prefix_len
         remaining = total - prefix
         cap = self._chunk_cap(prefix, remaining)
@@ -315,6 +368,8 @@ class TpuPipelinePrefillAdder(PrefillAdder):
         )
         budget = min(budget, max(original, 0) // self.page_size * self.page_size)
         cap = min(cap, budget)
+        if joining and cap < remaining:
+            cap = 0
         self.rem_chunk_tokens = budget
         before = len(self.can_run_list)
         try:
@@ -339,13 +394,8 @@ class TpuPipelinePrefillAdder(PrefillAdder):
         chunk_tokens_cap: Optional[int] = None,
     ) -> AddReqResult:
         before = len(self.can_run_list)
-        with self._request_budget(req) as cap:
+        with self._request_budget(req, joining=has_chunked_req) as cap:
             if cap <= 0:
-                return AddReqResult.OTHER
-            remaining = len(req.full_untruncated_fill_ids) - req.prefix_len
-            if req.needs_host_load_back():
-                remaining -= req.host_hit_length
-            if has_chunked_req and cap < remaining:
                 return AddReqResult.OTHER
             result = super().add_one_req(
                 req=req,

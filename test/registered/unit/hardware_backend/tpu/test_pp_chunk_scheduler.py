@@ -23,6 +23,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     IncLockRefResult,
 )
 from sglang.srt.mem_cache.prefill_budget import PrefillBudget
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.test_utils import published_topology
@@ -483,10 +484,10 @@ def test_existing_partial_request_cannot_be_replaced(monkeypatch):
     assert obj.step_tokens == 0
 
 
-@pytest.mark.parametrize("tokens", [5, 129, 4095])
-@pytest.mark.parametrize("has_chunked_req", [False, True])
-def test_real_admission_finishes_unaligned_prompt(tokens, has_chunked_req):
-    cache = MagicMock()
+def real_adder(tokens):
+    cache = MagicMock(spec=UnifiedRadixCache)
+    cache.linker = None
+    cache.enable_session_radix_cache = False
     cache.disable = False
     cache.supports_mamba.return_value = False
     cache.supports_prefix_sharing.return_value = False
@@ -498,6 +499,9 @@ def test_real_admission_finishes_unaligned_prompt(tokens, has_chunked_req):
     cache.window_checkpoint_interval.return_value = 0
     allocator = MagicMock()
     allocator.page_size = 128
+    allocator.pools_share_memory = False
+    allocator.has_window_pool = False
+    allocator.request_slot_reserve.return_value = 0
     allocator.available_size.return_value = 65536
     allocator.full_available_size.return_value = 65536
     allocator.swa_req_ring = False
@@ -538,6 +542,14 @@ def test_real_admission_finishes_unaligned_prompt(tokens, has_chunked_req):
     request.fulfilled_storage_hit_len.return_value = 0
     request.needs_host_load_back.return_value = False
     request.last_node = None
+    request.load_back_prefix_len = 0
+    return obj, request
+
+
+@pytest.mark.parametrize("tokens", [5, 129, 4095])
+@pytest.mark.parametrize("has_chunked_req", [False, True])
+def test_real_admission_finishes_unaligned_prompt(tokens, has_chunked_req):
+    obj, request = real_adder(tokens)
     # Called the way the scheduler calls every prefill adder.
     assert (
         obj.add_one_req(
@@ -1113,6 +1125,7 @@ def turn(rid, cached, new):
         output_ids=[],
         prefix_len=cached,
         num_matched_prefix_tokens=cached,
+        load_back_prefix_len=0,
         full_untruncated_fill_ids=range(cached + new),
         needs_host_load_back=lambda: False,
     )
@@ -1339,3 +1352,143 @@ def test_the_schedule_policy_shares_through_the_pipeline_sharer(monkeypatch):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def restored_join():
+    # The 128 FULL host tokens unlock a deeper, all-window-valid match.
+    # The scheduler should only need the 129-token tail in this pass.
+    adder, request = real_adder(32768 + 129)
+    request.host_hit_length = 128
+    request.storage_hit_start = 0
+    request.host_hit_is_storage = False
+    request.materialized_host_hit_len.return_value = 128
+    request.load_back_prefix_len = 32768
+    request.num_matched_prefix_tokens = 128
+    request.window_host_hit_lengths = {"swa": 256}
+    request.needs_host_load_back.return_value = True
+    request.last_node = 1
+    request.best_match_node = 3
+    adder.tree_cache.init_load_back.return_value = (32768, 3)
+    adder.rem_chunk_tokens = 256
+    return adder, request
+
+
+def test_sharer_and_admission_use_the_same_validated_anchor():
+    adder, request = restored_join()
+    sharer = cost_sharer()
+    sharer._tree_cache = adder.tree_cache
+    prompt = turn("p", 400_000, 20_000)
+    assert limit_of(sharer, prompt, [request]) is not None
+    assert sharer.can_join(req=request, rem_chunk_tokens=256)
+    assert request.prefix_len == 0
+    assert request.num_matched_prefix_tokens == 128
+    assert adder.add_one_req(request, True, None) == AddReqResult.OTHER
+    assert adder.can_run_list == [request]
+    assert adder.new_chunked_req is None
+    assert request.prefix_len == 32768 and request.extend_len == 129
+    assert adder.step_tokens == 129 and adder.step_pairs == 129 * 32768
+    assert adder.log_device_hit_tokens == 32768 - 128
+    assert adder.log_host_hit_tokens == 128
+    assert adder.rem_chunk_tokens == 0
+    load = adder.tree_cache.init_load_back
+    load.assert_called_once()
+    assert load.call_args.args[0].host_hit_length == request.host_hit_length == 128
+    assert request.window_host_hit_lengths == {"swa": 256}
+
+
+@pytest.mark.parametrize("result", [None, (0, 1)])
+def test_failed_join_never_starts_a_second_partial_row(result):
+    adder, request = restored_join()
+    adder.tree_cache.init_load_back.return_value = result
+    assert adder.add_one_req(request, True, None) == AddReqResult.OTHER
+    adder.tree_cache.init_load_back.assert_called_once()
+    assert not adder.can_run_list and adder.new_chunked_req is None
+    assert request.prefix_len == adder.step_tokens == 0
+    assert adder.rem_chunk_tokens == 256
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["rematch", "host", "buffer", "linker", "session", "mamba", "pages", "cap"],
+)
+def test_join_without_a_guaranteed_whole_tail_queues_no_load(reason):
+    adder, request = restored_join()
+    cache = adder.tree_cache
+    if reason == "rematch":
+        request.load_back_prefix_len = 0
+    elif reason == "host":
+        request.host_hit_length = 0
+    elif reason == "buffer":
+        cache.buffer_pipeline = object()
+    elif reason == "linker":
+        cache.linker = object()
+    elif reason == "session":
+        cache.enable_session_radix_cache = True
+    elif reason == "mamba":
+        cache.supports_mamba.return_value = True
+    elif reason == "pages":
+        adder.rem_chunk_tokens = 255
+    assert (
+        adder.add_one_req(
+            request, True, None, chunk_tokens_cap=128 if reason == "cap" else None
+        )
+        == AddReqResult.OTHER
+    )
+    cache.init_load_back.assert_not_called()
+    assert not adder.can_run_list and adder.new_chunked_req is None
+    assert request.prefix_len == adder.step_tokens == 0
+
+
+def test_partial_delivery_of_a_validated_join_is_not_publishable():
+    adder, request = restored_join()
+    adder.tree_cache.init_load_back.return_value = (128, 2)
+    with pytest.raises(RuntimeError, match="load-back must commit"):
+        adder.add_one_req(request, True, None)
+    assert not adder.can_run_list and request.prefix_len == 0
+    assert adder.rem_chunk_tokens == 256
+
+
+def test_join_still_charges_the_whole_pinned_prefix():
+    adder, request = restored_join()
+    adder.memory_budget.allocator.available_size.return_value = 8192
+    assert adder.add_one_req(request, True, None) == AddReqResult.NO_TOKEN
+    adder.tree_cache.init_load_back.assert_not_called()
+    assert not adder.can_run_list and request.prefix_len == 0
+    assert adder.rem_chunk_tokens == 256
+
+
+def test_join_respects_a_step_already_spent_on_the_continuation():
+    adder, request = restored_join()
+    adder.cost = measured_cost()
+    adder.step_limit = 8192
+    adder.can_run_list.append(turn("continuing", 600_000, 20000))
+    adder._account(2048, 600_000)
+    assert adder.add_one_req(request, True, None) == AddReqResult.OTHER
+    adder.tree_cache.init_load_back.assert_not_called()
+    assert len(adder.can_run_list) == 1 and adder.step_tokens == 2048
+    assert adder.rem_chunk_tokens == 256
+
+
+def test_restore_never_displaces_an_ordinary_join():
+    adder, request = restored_join()
+    sharer = cost_sharer()
+    sharer._tree_cache = adder.tree_cache
+    prompt = turn("p", 150_000, 20_000)
+    ordinary = turn("ready", 1024, 300)
+    base = limit_of(sharer, prompt, [ordinary])
+    assert base is not None
+    assert limit_of(sharer, prompt, [request, ordinary]) == base
+    assert sharer.can_join(req=ordinary, rem_chunk_tokens=8192 - base)
+    assert not sharer.can_join(req=request, rem_chunk_tokens=8192 - base)
+
+
+def test_new_restore_can_only_take_one_granule_from_a_lone_chunk():
+    adder, request = restored_join()
+    sharer = cost_sharer()
+    sharer._tree_cache = adder.tree_cache
+    prompt = turn("p", 0, 20_000)
+    assert limit_of(sharer, prompt, [request]) == 8192 - sharer._cost.granularity
+    # This tail needs more space than the fallback should take.
+    request.origin_input_ids = range(request.load_back_prefix_len + 1025)
+    assert limit_of(sharer, prompt, [request]) is None
+    assert not sharer.can_join(req=request, rem_chunk_tokens=2048)
