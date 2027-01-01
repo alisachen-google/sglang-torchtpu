@@ -814,12 +814,14 @@ def _global_refill_totals(
     return n_early, n_ref_total
 
 
-def _global_pair_chunks(count: int, qk, pv, acc):
+def _global_pair_chunks(count: int, qk, pv, acc, refill=None):
     """Schedule the four probability banks at trace time.
 
     Chunks 0 and 1 are ready on entry. Form two new probabilities in
     the other banks, then consume both older chunks before reusing
     their banks. Each reduction still visits chunks in ascending order.
+    Refill both KV slots only after both value reads, in their original
+    order and with their independent predicates.
     Whole turns of the ring leave the next two chunks in banks 0 and 1.
     """
     assert _GLOBAL_SHALLOW_P_SLOTS == 4 and count % _GLOBAL_SHALLOW_P_SLOTS == 0
@@ -829,6 +831,9 @@ def _global_pair_chunks(count: int, qk, pv, acc):
         left, right = qk(t + 1, left, right)
         acc = pv(t, acc)
         acc = pv(t + 1, acc)
+        if refill is not None:
+            refill(t)
+            refill(t + 1)
     return acc, left, right
 
 
@@ -6947,13 +6952,17 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
             )
 
         def _consume_pv(t, acc):
-            acc = _pv_chunk(pv_slots[t], _pcol(t), acc)
-            if inline_ref is not None:
-                _issue_inline_maybe_pred(inline_ref, n_pv0, pv_slots[t], t, refill_rem)
-            return acc
+            return _pv_chunk(pv_slots[t], _pcol(t), acc)
+
+        def _refill_consumed(t):
+            _issue_inline_maybe_pred(inline_ref, n_pv0, pv_slots[t], t, refill_rem)
 
         acc_pk, ls0_acc, ls1_acc = _global_pair_chunks(
-            u_eff, _next_qk, _consume_pv, acc_pk
+            u_eff,
+            _next_qk,
+            _consume_pv,
+            acc_pk,
+            _refill_consumed if inline_ref is not None else None,
         )
         w2_ls[pl.ds(0, qg), pl.ds(0, LANE)] = (
             w2_ls[pl.ds(0, qg), pl.ds(0, LANE)] + ls0_acc
