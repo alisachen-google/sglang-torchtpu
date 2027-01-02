@@ -3,6 +3,12 @@ set -euo pipefail
 : "${DRAFT_PATH:?Set DRAFT_PATH to the prepared DFlash2 directory}"
 : "${SGLANG_HOST_IP:?Set the routable IP of this worker}"
 export SGLANG_HOST_IP
+worker_bind=0.0.0.0
+if [[ $SGLANG_HOST_IP == *:* ]]; then
+    [[ $SGLANG_HOST_IP != *'['* && $SGLANG_HOST_IP != *']'* ]] ||
+        fail 'Use a bare address for SGLANG_HOST_IP. Brackets belong in URLs.'
+    worker_bind=::
+fi
 export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
 export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=900
 export SGLANG_DISAGGREGATION_WAITING_TIMEOUT=900
@@ -30,7 +36,7 @@ common=(
   --model-path "$MODEL_PATH"
   --served-model-name meta-models/Muse-Spark-Open-816B-A42B-NVFP4
   --speculative-draft-model-path "$DRAFT_PATH"
-  --host 0.0.0.0
+  --host "$worker_bind"
   --attention-backend pallas_tpu_rpa_batched
   --context-length 1048576
   --device tpu

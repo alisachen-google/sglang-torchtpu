@@ -9,6 +9,11 @@ export SGLANG_MINI_LB_DECODE_REHOME_COOLDOWN_SECS=60
 export SGLANG_MINI_LB_LOAD_POLL_INTERVAL_SECS=0.5
 export SGLANG_TIMEOUT_KEEP_ALIVE=900
 
+router_bind=127.0.0.1
+if [[ $PREFILL_URL == 'http://['* ]]; then
+    router_bind=::1
+fi
+
 python3 -m sglang_router.launch_router \
   --pd-disaggregation --mini-lb \
   --mini-lb-policy session_affinity \
@@ -17,4 +22,4 @@ python3 -m sglang_router.launch_router \
   --prefill "$PREFILL_URL" 8998 \
   --decode "$DECODE_A_URL" \
   --decode "$DECODE_B_URL" \
-  --host 127.0.0.1 --port 30000
+  --host "$router_bind" --port 30000

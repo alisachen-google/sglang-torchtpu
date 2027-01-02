@@ -85,6 +85,29 @@ class RecipeTests(unittest.TestCase):
                     },
                 )
 
+    def test_worker_bind_addresses(self):
+        for role in ("prefill", "decode"):
+            for ip, bind in (("192.0.2.1", "0.0.0.0"), ("2001:db8::1", "::")):
+                with self.subTest(role=role, ip=ip):
+                    self.env["SGLANG_HOST_IP"] = ip
+                    args, env = self.command("serve", role)
+                    self.assertEqual(args[args.index("--host") + 1], bind)
+                    self.assertEqual(env["SGLANG_HOST_IP"], ip)
+        result = self.launch("serve", "decode", SGLANG_HOST_IP="[2001:db8::1]")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("SGLANG_HOST_IP", result.stderr)
+
+    def test_ipv6_loopback_and_worker_origins(self):
+        self.env.update(
+            PREFILL_URL="http://[2001:db8::1]:30001",
+            DECODE_A_URL="http://[2001:db8::2]:30002",
+            DECODE_B_URL="http://[2001:db8::3]:30002",
+        )
+        args, _ = self.command("serve", "router")
+        self.assertEqual(args[args.index("--host") + 1], "::1")
+        for name in ("PREFILL_URL", "DECODE_A_URL", "DECODE_B_URL"):
+            self.assertIn(self.env[name], args)
+
     def test_gateway_container_example(self):
         args, env = self.command("serve", "router")
         readme = (ROOT / "README.md").read_text()

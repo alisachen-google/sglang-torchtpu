@@ -22,6 +22,12 @@ the same version string, so check the command line as well as the version.
 - Set `SGLANG_HOST_IP` to this worker's routable IP. Allow the client to reach
   HTTP ports 30001 on prefill and 30002 on decode. The workers need prefill
   bootstrap port 8998 and inter-worker Raiden ports 31000 through 31047.
+- On IPv6-only hosts, pass a bare address such as `2001:db8::1` in
+  `SGLANG_HOST_IP`. Each worker then binds to `::`. Use bracketed addresses
+  in the worker URLs, for example `http://[2001:db8::1]:30001`. With a
+  bracketed prefill URL, MiniLB binds to `::1`. For the container command
+  below use `--host ::1` and send requests to
+  `http://[::1]:30000/v1/chat/completions`.
 - Check host RAM before starting. HiCache requests 80 GiB per prefill rank
   and 100 GiB per decode rank. Raiden staging budgets are 128 GiB on the
   prefill host and 40 GiB per decode host. Allow space for loading weights.
