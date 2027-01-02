@@ -25,6 +25,7 @@ from sglang_router.mini_lb_policy import (
     EngineOverloaded,
     LoadPoller,
     SessionAffinityPolicy,
+    _env_flag,
     build_engine_loads_from_env,
     build_pools_from_env,
 )
@@ -285,6 +286,9 @@ class MiniLoadBalancer:
         self.prefill_dp_size = None
         self.decode_dp_size = None
         if router_args.mini_lb_policy == "session_affinity":
+            self._wait_for_prefill_pool = _env_flag(
+                "SGLANG_MINI_LB_WAIT_FOR_PREFILL_POOL"
+            )
             self._prefill_queue_limit = router_args.queue_size
             self._prefill_queue_timeout = min(
                 router_args.queue_timeout_secs, self.timeout
@@ -631,7 +635,10 @@ class MiniLoadBalancer:
         return prefill, self.prefill_bootstrap_ports[pidx], decode
 
     async def select_pair_for_request(self, **kwargs):
-        """Bound admission bursts when the only prefill has no spill target.
+        """Bound admission bursts when prefill selection has no spill target.
+
+        Multi-engine pools opt in to waiting on any prefill poll. A fresh
+        sample triggers normal selection, including health and decode checks.
 
         Retry selection only after a fresh load sample. A rejected selection
         has not pinned the request or acquired a decode lease. No bootstrap
@@ -651,13 +658,16 @@ class MiniLoadBalancer:
                 if (
                     self.affinity_policy is None
                     or error.metric != "num_waiting_uncached_tokens"
-                    or self.prefill_urls != [error.engine]
+                    or error.engine not in self.prefill_urls
+                    or (len(self.prefill_urls) > 1 and not self._wait_for_prefill_pool)
                 ):
                     raise
                 if start is None:
                     start = asyncio.get_running_loop().time()
                 if not await self.affinity_policy.loads.wait_for_update(
-                    error.engine,
+                    error.engine
+                    if len(self.prefill_urls) == 1
+                    else tuple(self.prefill_urls),
                     limit=self._prefill_queue_limit,
                     deadline=start + self._prefill_queue_timeout,
                 ):

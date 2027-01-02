@@ -1499,3 +1499,85 @@ def test_refresh_retries_one_waiter_at_a_time():
         assert not loads._waiters
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_pool_admission_retries_on_peer_refresh(monkeypatch):
+    async def run():
+        balancer = _lb([P1, P2], [D1])
+        loads = balancer.affinity_policy.loads
+        for url in (P1, P2):
+            loads.update(url, {"num_waiting_uncached_tokens": 2_000_001})
+        tasks = [
+            asyncio.create_task(balancer.select_pair_for_request(routing_key=k))
+            for k in ("first", "second")
+        ]
+        await asyncio.sleep(0)
+        assert len(loads._waiters[P1]) == len(loads._waiters[P2]) == 2
+        assert set(loads._waiters[P1]) == set(loads._waiters[P2])
+        assert not loads._pending_entries and not loads._leases
+        loads.update(P2, {"num_waiting_uncached_tokens": 0})
+        assert await asyncio.wait_for(tasks[0], 1) == (P2, 8998, D1)
+        assert not tasks[1].done()
+        loads.update(D1, {"num_waiting_reqs": 25})
+        loads.update(P1, {"num_waiting_uncached_tokens": 0})
+        with pytest.raises(EngineOverloaded, match="num_waiting_reqs"):
+            await asyncio.wait_for(tasks[1], 1)
+        assert not loads._waiters and not loads._leases
+
+    monkeypatch.setenv("SGLANG_MINI_LB_WAIT_FOR_PREFILL_POOL", "1")
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_pool_admission_limit_cancel_and_deadline(monkeypatch):
+    async def run():
+        balancer = _lb([P1, P2], [D1])
+        balancer._prefill_queue_limit = 1
+        loads = balancer.affinity_policy.loads
+        for url in (P1, P2):
+            loads.update(url, {"num_waiting_uncached_tokens": 3_000_000})
+        waiting = asyncio.create_task(balancer.select_pair_for_request())
+        await asyncio.sleep(0)
+        assert set(loads._waiters) == {P1, P2}
+        with pytest.raises(EngineOverloaded):
+            await asyncio.wait_for(balancer.select_pair_for_request(), 1)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        assert not loads._waiters
+        balancer._prefill_queue_timeout = 0.01
+        with pytest.raises(EngineOverloaded, match="num_waiting_uncached_tokens"):
+            await asyncio.wait_for(balancer.select_pair_for_request(), 1)
+        assert not loads._waiters and not loads._pending_entries and not loads._leases
+
+    monkeypatch.setenv("SGLANG_MINI_LB_WAIT_FOR_PREFILL_POOL", "true")
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_pool_admission_rechecks_health_and_preserves_timeout(monkeypatch):
+    async def run():
+        balancer = _lb([P1, P2], [D1])
+        loads = balancer.affinity_policy.loads
+        for url in (P1, P2):
+            loads.update(url, {"num_waiting_uncached_tokens": 2_000_001})
+        deadlines = []
+
+        async def refresh(urls, *, limit, deadline):
+            assert set(urls) == {P1, P2}
+            deadlines.append(deadline)
+            assert len(deadlines) <= 2
+            if len(deadlines) == 1:
+                loads.update(P1, {"num_waiting_uncached_tokens": 0})
+                loads.mark_unreachable(P1)
+            else:
+                loads.update(P2, {"num_waiting_uncached_tokens": 0})
+            return True
+
+        loads.wait_for_update = refresh
+        assert await balancer.select_pair_for_request() == (P2, 8998, D1)
+        assert len(deadlines) == 2 and deadlines[0] == deadlines[1]
+
+    monkeypatch.setenv("SGLANG_MINI_LB_WAIT_FOR_PREFILL_POOL", "1")
+    asyncio.run(run())

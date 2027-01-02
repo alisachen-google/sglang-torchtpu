@@ -27,6 +27,7 @@ from typing import (
     OrderedDict,
     Set,
     Tuple,
+    Union,
 )
 
 import aiohttp
@@ -586,24 +587,36 @@ class EngineLoads:
                 waiter.set_result(None)
                 break
 
-    async def wait_for_update(self, url: str, *, limit: int, deadline: float) -> bool:
+    async def wait_for_update(
+        self, url: Union[str, Tuple[str, ...]], *, limit: int, deadline: float
+    ) -> bool:
         """Wait for a successful load poll, bounded by queue size and loop time."""
         loop = asyncio.get_running_loop()
         remaining = deadline - loop.time()
-        if remaining <= 0 or len(self._waiters.get(url, ())) >= limit:
+        # The same future is visible to each poller. A successful poll
+        # releases at most one waiter, and other pollers skip done futures.
+        # The queue bound is shared across the pool, not multiplied by its size.
+        urls = (url,) if isinstance(url, str) else tuple(dict.fromkeys(url))
+        if (
+            not urls
+            or remaining <= 0
+            or any(len(self._waiters.get(peer, ())) >= limit for peer in urls)
+        ):
             return False
         waiter = loop.create_future()
-        waiting = self._waiters.setdefault(url, {})
-        waiting[waiter] = None
+        for peer in urls:
+            self._waiters.setdefault(peer, {})[waiter] = None
         try:
             await asyncio.wait_for(waiter, remaining)
             return loop.time() < deadline
         except asyncio.TimeoutError:
             return False
         finally:
-            del waiting[waiter]
-            if not waiting:
-                del self._waiters[url]
+            for peer in urls:
+                waiting = self._waiters[peer]
+                del waiting[waiter]
+                if not waiting:
+                    del self._waiters[peer]
 
     def record_dispatch(
         self, url: str, *, req_count: float = 1.0, est_tokens: float = 0.0
