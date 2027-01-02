@@ -5,6 +5,8 @@ Compare the serving default with a rolled KV-head loop. Keep fused streams and
 exponential offload disabled. Use --bkv 1024 to isolate the loop. Small cases
 also check both paths against the existing FP32 reference. For a failed small
 case use --audit-writes --cases ragged_multi_req to inspect the page writes.
+Use --audit-reuse to continue or recycle those pages. Use --native for a
+block-size sweep with the serving loop flag unchanged.
 """
 
 import argparse
@@ -43,6 +45,15 @@ for ctx, live, padded in (
     CASES[name] = verify.VerifyCase(
         name, (ctx,), (live,), padded, check_f32_ref=False, bench=True
     )
+
+
+DEFAULT_CASES = tuple(CASES)
+for ctx in (8192, 131072, 524288):
+    for live in (2048, 3072):
+        name = f"ctx{ctx}_q{live}"
+        CASES[name] = verify.VerifyCase(
+            name, (ctx,), (live,), live, check_f32_ref=False, bench=True
+        )
 
 
 @functools.partial(jax.jit, donate_argnums=(0,), static_argnames=("bkv", "rolled"))
@@ -143,7 +154,7 @@ def compare(case, refs, control, candidate):
     }
 
 
-def write_errors(case, pages, before, new_kv, actual, reference):
+def expected_writes(case, pages, before, new_kv):
     """Check bytes by logical region, independent of the kernel write schedule.
 
     The fixture gives every sequence its own permuted page IDs. Keep padding
@@ -157,8 +168,6 @@ def write_errors(case, pages, before, new_kv, actual, reference):
         or table.max() >= len(before)
     ):
         raise ValueError("expected disjoint one-based page IDs")
-    if before.shape != actual.shape or before.shape != reference.shape:
-        raise ValueError("incompatible pools")
     if new_kv.shape[:-1] != before.shape[1:-1] or new_kv.shape[-1] < sum(case.q_lens):
         raise ValueError("incomplete KV operand")
 
@@ -175,6 +184,15 @@ def write_errors(case, pages, before, new_kv, actual, reference):
                 regions[page, lane] = 2
                 expected[page, ..., lane] = new_kv[..., offset + pos - ctx]
         offset += count
+
+    return regions, expected
+
+
+def write_errors(case, pages, before, new_kv, actual, reference):
+    if before.shape != actual.shape or before.shape != reference.shape:
+        raise ValueError("incompatible pools")
+    regions, expected = expected_writes(case, pages, before, new_kv)
+    page_size = before.shape[-1]
 
     def errors(other):
         diff = (actual != other).reshape(len(before), -1, page_size)
@@ -227,14 +245,142 @@ def audit_writes(case, bkv):
     return passed
 
 
-def run(case, bkv, rounds, iters):
+def tail_pages(case, pages):
+    """Physical pages ending in unused lanes after each non-aligned sequence."""
+    length = np.add(case.ctxs, case.q_lens)
+    if np.any(length % verify.PAGE_SIZE == 0):
+        raise ValueError("expected a partial last page for every request")
+    table = pages.reshape(len(length), -1)
+    return table[np.arange(len(length)), length // verify.PAGE_SIZE]
+
+
+def locate_slack(case, pages, actual, ref):
+    """Count differences outside the live prefix and append, grouped by owner."""
+    last = tail_pages(case, pages)
+    changed = (actual != ref).reshape(len(actual), -1, verify.PAGE_SIZE)
+    by_page = changed.sum(axis=(1, 2))
+    offsets = np.add(case.ctxs, case.q_lens) % verify.PAGE_SIZE
+    tail = [
+        int(changed[p, :, off:].sum()) for p, off in zip(last, offsets, strict=True)
+    ]
+    by_page[last] -= np.asarray(tail, dtype=by_page.dtype)
+    # Live differences on any page also trip this guard.
+    return {"tail": tail, "page_zero": int(by_page[0]), "other": int(by_page[1:].sum())}
+
+
+def recycle(pages, last):
+    """Give each request the previous request's former tail as its first page."""
+    table = pages.reshape(len(last), -1).copy()
+    if not np.all((table == last[:, None]).sum(axis=1) == 1):
+        raise ValueError("missing or duplicate tail")
+    cols = (table == last[:, None]).argmax(axis=1)
+    table[np.arange(len(last)), cols] = table[:, 0].copy()
+    table[:, 0] = np.roll(last, 1)
+    return table.reshape(-1)
+
+
+def follow_inputs(first, refs, pages, *, reuse):
+    """Either append to the original requests or give their pages to new ones."""
+    page_size = verify.PAGE_SIZE
+    n = len(first.ctxs)
+    if reuse:
+        ctx = (0,) * n
+        q = tuple(page_size * count for count in (1, 2, 3, 2))
+        pages = recycle(pages, tail_pages(first, pages))
+    else:
+        ctx = tuple(c + q for c, q in zip(first.ctxs, first.q_lens, strict=True))
+        # Fill the last partial page and cross into one more page where possible.
+        limit = pages.size // n * page_size
+        q = tuple(min(limit - c, (-c) % page_size + page_size) for c in ctx)
+    case = verify.VerifyCase(
+        "recycle" if reuse else "append", ctx, q, first.total_q_tokens
+    )
+    qs, kv, _, lens, _, cu, dist, target = verify._build_pool_and_inputs(
+        case, num_kv_groups=verify.N_KV_GROUPS, seed=5678 if reuse else 9012
+    )
+    if not reuse:
+        # Replace random cached K/V in the FP32 reference by the first step's
+        # actual history. The append uses its own new queries and keys/values.
+        for s, (lo, hi) in enumerate(zip(refs[-1][:-1], refs[-1][1:], strict=True)):
+            for h in range(verify.KV_HEADS):
+                for i in (1, 2):
+                    target[i + 2][s][h] = np.concatenate(
+                        (refs[i + 2][s][h], refs[i][lo:hi, h])
+                    )
+    return case, (qs, kv, lens, jnp.asarray(pages), cu, dist), target
+
+
+def audit_reuse(bkv):
+    """Trace the ragged fixture, then branch from the same first-step KV pool."""
+    first = CASES["ragged_multi_req"]
+    qs, kv, pool, lens, pages, cu, dist, refs = verify._build_pool_and_inputs(
+        first, num_kv_groups=verify.N_KV_GROUPS
+    )
+    args = qs, kv, lens, pages, cu, dist
+    table = np.asarray(pages)
+    before = np.asarray(pool).view(np.uint8)
+    new = np.concatenate([np.asarray(group).view(np.uint8) for group in kv])
+    _, expected = expected_writes(first, table, before, new)
+    clean = jnp.asarray(expected.view(pool.dtype))
+    steps = [
+        functools.partial(layer, bkv=size, rolled=False)
+        for size in (rpa.DEFAULT_GLOBAL_BKV, bkv)
+    ]
+    results = [jax.block_until_ready(step(pool.copy(), *args)) for step in steps]
+    control = np.asarray(results[0][0]).view(np.uint8)
+    report = compare(first, refs, *results)
+    report["bkv"] = bkv
+    report["vs_input"] = [
+        locate_slack(first, table, np.asarray(x[0]).view(np.uint8), expected)
+        for x in results
+    ]
+    report["vs_default"] = locate_slack(
+        first, table, np.asarray(results[1][0]).view(np.uint8), control
+    )
+    # Preserve the original strict full-pool verdict even if reuse later passes.
+    passed = report["passed"] and all(
+        not x["other"] and not x["page_zero"] for x in report["vs_input"]
+    )
+    report["passed"] = passed
+    print(json.dumps(report, allow_nan=False), flush=True)
+    for reuse in (False, True):
+        case, new_args, target = follow_inputs(first, refs, table, reuse=reuse)
+        used, checks = [], []
+        for step, (old_pool, _) in zip(steps, results, strict=True):
+            dirty = jax.block_until_ready(step(old_pool.copy(), *new_args))
+            fresh = jax.block_until_ready(step(clean.copy(), *new_args))
+            pair = compare(
+                dataclasses.replace(case, check_f32_ref=False), None, dirty, fresh
+            )
+            checks.append(pair["output_exact"] and pair["kv_exact"])
+            used.append(dirty)
+        report = compare(case, target, *used)
+        # Check expected KV independently too, in case both paths wrote the
+        # same wrong bytes. Every new sequence ends at a page boundary.
+        inputs = np.concatenate([np.asarray(x).view(np.uint8) for x in new_args[1]])
+        _, want = expected_writes(case, np.asarray(new_args[3]), expected, inputs)
+        report.update(
+            bkv=bkv,
+            q_lens=case.q_lens,
+            clean_exact=checks,
+            expected_exact=[
+                np.array_equal(np.asarray(x[0]).view(np.uint8), want) for x in used
+            ],
+        )
+        report["passed"] &= all(checks) and all(report["expected_exact"])
+        passed &= report["passed"]
+        print(json.dumps(report, allow_nan=False), flush=True)
+    return passed
+
+
+def run(case, bkv, rounds, iters, *, native=False):
     qs, kv, pool, lengths, pages, cu_q, dist, refs = verify._build_pool_and_inputs(
         case, num_kv_groups=verify.N_KV_GROUPS
     )
     args = (qs, kv, lengths, pages, cu_q, dist)
     steps = (
         functools.partial(layer, bkv=rpa.DEFAULT_GLOBAL_BKV, rolled=False),
-        functools.partial(layer, bkv=bkv, rolled=True),
+        functools.partial(layer, bkv=bkv, rolled=not native),
     )
     results = [jax.block_until_ready(step(pool.copy(), *args)) for step in steps]
     row = compare(case, refs, *results)
@@ -252,6 +398,10 @@ def run(case, bkv, rounds, iters):
                 if r:
                     samples[i].append(1000 * (time.perf_counter() - start) / iters)
         row.update(baseline_ms=samples[0], rolled_ms=samples[1])
+    if native:
+        row["native_bkv"] = bkv
+        if case.bench:
+            row["native_ms"] = row.pop("rolled_ms")
     print(json.dumps(row, allow_nan=False), flush=True)
     return row["passed"]
 
@@ -259,10 +409,21 @@ def run(case, bkv, rounds, iters):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bkv", type=int, choices=rpa.VALID_GLOBAL_BKV, default=1536)
-    parser.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
+    parser.add_argument("--cases", nargs="+", choices=CASES, default=DEFAULT_CASES)
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--iters", type=int, default=6)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--native",
+        action="store_true",
+        help="Keep the serving loop setting on both paths.",
+    )
+    mode.add_argument(
+        "--audit-reuse",
+        action="store_true",
+        help="Check the ragged fixture and its next requests.",
+    )
+    mode.add_argument(
         "--audit-writes",
         action="store_true",
         help="Check small-case KV writes against the input bytes for both loop settings. Skip timings.",
@@ -272,6 +433,10 @@ def main():
         parser.error("Use a positive even round count and at least one iteration")
     if jax.default_backend() != "tpu":
         parser.error("Run on TPU")
+    if args.audit_reuse:
+        if args.cases != DEFAULT_CASES:
+            parser.error("--audit-reuse uses a fixed sequence of cases")
+        return 0 if audit_reuse(args.bkv) else 1
     if args.audit_writes:
         if any(not CASES[name].check_f32_ref for name in args.cases):
             parser.error("--audit-writes requires explicit small cases")
@@ -280,13 +445,15 @@ def main():
             passed &= audit_writes(CASES[name], args.bkv)
         return 0 if passed else 1
     print(
-        f"baseline={rpa.DEFAULT_GLOBAL_BKV} rolled={args.bkv} "
+        f"baseline={rpa.DEFAULT_GLOBAL_BKV} {'native' if args.native else 'rolled'}={args.bkv} "
         f"groups={verify.N_KV_GROUPS} rounds={args.rounds} iters={args.iters}",
         flush=True,
     )
     passed = True
     for case in args.cases:
-        passed &= run(CASES[case], args.bkv, args.rounds, args.iters)
+        passed &= run(
+            CASES[case], args.bkv, args.rounds, args.iters, native=args.native
+        )
     return 0 if passed else 1
 
 
