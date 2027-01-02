@@ -1607,3 +1607,59 @@ def test_only_marginal_cold_migrations_stay_on_their_owner(case, expected):
         assert decision.policy == POLICY_STICKY
         assert loads.get_session_footprint("s") == (D1, 200_000.0)
         assert loads.get_effective(D2, METRIC_DECODE_RESIDENT_KV) == 1_000_000.0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "age, cooldown, expected",
+    [
+        (119.0, 60.0, D2),
+        (120.0, 60.0, D2),
+        (150.0, 0.0, D2),
+        (150.0, 60.0, D1),
+        (179.99, 60.0, D1),
+        (180.0, 60.0, D1),
+    ],
+)
+def test_spill_prices_the_part_of_cooldown_after_the_prefix_turns_cold(
+    age, cooldown, expected
+):
+    clock = _ManualClock()
+    loads = EngineLoads(clock=clock)
+    policy = SessionAffinityPolicy(
+        loads=loads,
+        decode_pool=DECODE_POOL._replace(
+            load_metric=METRIC_DECODE_RESIDENT_KV,
+            spillover_gate=SpilloverGate(
+                multiplier=1.25, min_load=1_000_000, min_delta=500_000
+            ),
+            rehome_cooldown_secs=cooldown,
+        ),
+    )
+    args = dict(
+        prefill_urls=[P1], decode_urls=[D1, D2], routing_key="s", est_tokens=200_000
+    )
+    loads.update(D1, {"num_used_tokens": 0.0})
+    loads.update(D2, {"num_used_tokens": 1_000_000.0})
+    assert policy.select(**args)[1].engine == D1
+    clock.advance(age)
+    loads.update(D1, {"num_used_tokens": 1_600_000.0})
+    assert policy.select(**args)[1].engine == expected
+
+
+@pytest.mark.unit
+def test_cold_price_scales_with_overlap_and_bounds_long_cooldowns():
+    ws = SessionWorkingSetTracker(half_life_secs=100)
+    ws.record_session("s", D1, 400, 0)
+
+    def price(age, cooldown):
+        return ws.cold_rehome_cost(
+            "s", D1, 100, age, 0.5, rehome_cooldown_secs=cooldown
+        )
+
+    # The shorter returning prompt caps both retained tokens and credit.
+    assert price(80, 20) == 0
+    assert price(85, 20) == pytest.approx(62.5)
+    assert price(100, 20) == price(100, 0) == 250
+    assert price(10, 500) == price(10, 100) == pytest.approx(25)
+    assert price(1000, 500) == 0
