@@ -425,6 +425,8 @@ class SessionWorkingSetTracker:
         est_tokens: float,
         now: float,
         ws_weight: float,
+        *,
+        rehome_cooldown_secs: float = 0.0,
     ) -> float:
         """Estimate extra peer load for a returning prefix without touching LRU state."""
         entry = self._sessions.get(key)
@@ -432,21 +434,25 @@ class SessionWorkingSetTracker:
             return 0.0
         _, previous, last_seen = entry
         age = now - last_seen
-        # A recent turn can still hit on Prefill. After a working-set
-        # half-life, the previous decode worker may be the only owner left.
-        if (
-            not self._half_life_secs
-            <= age
-            < _WS_STALE_HALF_LIVES * self._half_life_secs
-        ):
+        if not 0.0 < age < _WS_STALE_HALF_LIVES * self._half_life_secs:
             return 0.0
+        # A move can pin the session away from its cached prefix past the
+        # cold threshold. Look ahead by at most one working-set half-life.
+        cold_fraction = 1.0
+        if age < self._half_life_secs:
+            horizon = min(rehome_cooldown_secs, self._half_life_secs)
+            until_cold = self._half_life_secs - age
+            if horizon <= until_cold:
+                return 0.0
+            cold_fraction = (horizon - until_cold) / horizon
+
         # Sticky dispatch reserves only incremental growth. A move reserves
         # the prefix on the destination, adds a fresh footprint and earns
         # rehome credit. Bound the estimate by both known prompt sizes.
         prefix = min(previous, max(0.0, float(est_tokens)))
         retained = min(prefix, previous * self._decay_factor(self._decay_rate, age))
         credit = prefix if self._credit_half_life_secs > 0 else 0.0
-        return credit + (1.0 + ws_weight) * retained
+        return cold_fraction * (credit + (1.0 + ws_weight) * retained)
 
     def record_session(
         self,
@@ -575,9 +581,21 @@ class EngineLoads:
     def get_engine_working_set(self, url: str) -> float:
         return self._working_set.get_engine_working_set(url, self._clock())
 
-    def cold_rehome_cost(self, key: str, pinned: str, est_tokens: float) -> float:
+    def cold_rehome_cost(
+        self,
+        key: str,
+        pinned: str,
+        est_tokens: float,
+        *,
+        rehome_cooldown_secs: float = 0.0,
+    ) -> float:
         return self._working_set.cold_rehome_cost(
-            key, pinned, est_tokens, self._clock(), self._ws_weight
+            key,
+            pinned,
+            est_tokens,
+            self._clock(),
+            self._ws_weight,
+            rehome_cooldown_secs=rehome_cooldown_secs,
         )
 
     def record_session_footprint(
@@ -1249,7 +1267,12 @@ class SessionAffinityPolicy:
             and routing_key is not None
             and est_tokens > 0
         ):
-            cost = self.loads.cold_rehome_cost(routing_key, pinned, est_tokens)
+            cost = self.loads.cold_rehome_cost(
+                routing_key,
+                pinned,
+                est_tokens,
+                rehome_cooldown_secs=pool.rehome_cooldown_secs,
+            )
             if cost and not gate.should_spill(pinned_load, least_reference_load + cost):
                 return None
         return "primary:load"
