@@ -56,6 +56,27 @@ The setting does not change the checkpoint, precision or sampling options.
 Use the same mode on both sides of a comparison. Measure load completion
 and memory before comparing serving performance.
 
+### Optional read before worker startup
+
+If concurrent ranks stall on the first remote page faults, test a
+single read of both snapshots per host before launching the worker.
+Run the following in the recipe directory after preparing the draft.
+
+```bash
+python3 warm_checkpoint.py "$MODEL_PATH" "$DRAFT_PATH" &&
+  bash run.sh serve prefill
+```
+
+Use the same sequence with `serve decode` on each decoder. Keep the
+same mode on all hosts of both layouts. The reader splits mounted files
+into 64 MiB ranges and uses up to 32 threads for a sharded target or
+eight threads for a single draft file. It reads at most 8 MiB per thread
+at a time. The kernel can evict the resulting clean file pages under
+memory pressure. Check that the working set fits in the host page
+cache and include this extra time when measuring startup. An incomplete
+read fails before serving. The original files and server flags are
+unchanged.
+
 ## Serve and check real output
 
 Run one command per worker in a fresh process.
