@@ -56,6 +56,25 @@ for ctx in (8192, 131072, 524288):
         )
 
 
+# Optional chunk-sharing probes. Each pair of passes advances the same
+# continuing request by 2048 tokens and finishes one waiting request.
+# Run with --native --bkv 1024 to keep the serving kernel unchanged.
+for name, ctxs, queries in (
+    ("share_continuation", (655360,), (2048,)),
+    ("share_long_waiter", (717568,), (2167,)),
+    ("share_short_waiter", (65536,), (256,)),
+    ("share_long_first", (655360, 717568), (1024, 2167)),
+    ("share_short_first", (655360, 65536), (1024, 256)),
+    ("share_short_only", (655360, 65536), (1792, 256)),
+    ("share_tail_1024", (656384,), (1024,)),
+    ("share_tail_256", (657152,), (256,)),
+):
+    padded = ((sum(queries) + 1023) // 1024) * 1024
+    CASES[name] = verify.VerifyCase(
+        name, ctxs, queries, padded, check_f32_ref=False, bench=True
+    )
+
+
 @functools.partial(jax.jit, donate_argnums=(0,), static_argnames=("bkv", "rolled"))
 def layer(pool, qs, new_kv, lengths, pages, cu_q, dist, *, bkv, rolled):
     # The serving wrapper couples the KV loop to streams. Set the loop alone
