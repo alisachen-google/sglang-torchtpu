@@ -37,6 +37,25 @@ the same version string, so check the command line as well as the version.
   again from remote storage. The OS can reclaim clean file pages. Monitor
   available RAM while the host KV pools are allocated.
 
+## Checkpoint I/O on remote filesystems
+
+Workers default to mmap and page-cache prefetch. To diagnose slow or stalled
+page faults on remote mounts, place `--checkpoint-io buffered` after any
+layout options and before the worker command.
+
+```bash
+bash run.sh --checkpoint-io buffered serve prefill
+bash run.sh --checkpoint-io buffered serve decode
+bash run.sh --spep-control --checkpoint-io buffered serve prefill
+```
+
+This uses the built-in non-mmap safetensors loader with one reader per
+rank. Each rank may read a full shard and keep a previous tensor alive
+while reading the next shard. Check host memory and storage bandwidth.
+The setting does not change the checkpoint, precision or sampling options.
+Use the same mode on both sides of a comparison. Measure load completion
+and memory before comparing serving performance.
+
 ## Serve and check real output
 
 Run one command per worker in a fresh process.

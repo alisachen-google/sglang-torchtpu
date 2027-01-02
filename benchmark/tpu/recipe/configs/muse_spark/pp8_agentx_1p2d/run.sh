@@ -15,9 +15,19 @@ if [[ ${1:-} == --spep-control ]]; then
     shift
     spep=true
 fi
+# Keep loader selection local to this worker command.
+checkpoint_io=mmap
+if [[ ${1:-} == --checkpoint-io ]]; then
+    case "${2:-}" in
+        mmap|buffered) checkpoint_io=$2 ;;
+        *) fail 'Choose mmap or buffered for --checkpoint-io.' ;;
+    esac
+    shift 2
+    [[ ${2:-} != router ]] || fail 'Checkpoint I/O applies to workers only.'
+fi
 case "$*" in
     "serve prefill"|"serve decode"|"agentx prefill"|"agentx decode"|"serve router") ;;
-    *) fail 'Usage: run.sh [--tuned] [--spep-control] {serve {prefill|decode|router}|agentx {prefill|decode}}' ;;
+    *) fail 'Usage: run.sh [--tuned] [--spep-control] [--checkpoint-io mmap|buffered] {serve {prefill|decode|router}|agentx {prefill|decode}}' ;;
 esac
 [[ $# == 2 ]] || fail 'Specify the mode and role separately.'
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)

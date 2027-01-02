@@ -97,6 +97,44 @@ class RecipeTests(unittest.TestCase):
                         self.assertNotIn("--weight-loader-drop-cache-after-load", args)
                         self.assertNotIn("--weight-loader-disable-mmap", args)
 
+    def _check_buffered(self, *command):
+        *options, mode, role = command
+        expected, env = self.command(*command)
+        self.assertEqual(
+            [expected, env],
+            self.command(*options, "--checkpoint-io", "mmap", mode, role),
+        )
+        args, new_env = self.command(
+            *options, "--checkpoint-io", "buffered", mode, role
+        )
+        index = expected.index("--weight-loader-prefetch-checkpoints")
+        expected[index : index + 1] = [
+            "--weight-loader-disable-mmap",
+            "--model-loader-extra-config",
+            '{"enable_multithread_load":false}',
+        ]
+        self.assertEqual(args, expected)
+        self.assertEqual(env, new_env)
+
+    def test_buffered_pp_prefill(self):
+        self._check_buffered("serve", "prefill")
+
+    def test_buffered_decode_replay(self):
+        self._check_buffered("--tuned", "agentx", "decode")
+
+    def test_buffered_spep_control(self):
+        self._check_buffered("--tuned", "--spep-control", "serve", "prefill")
+
+    def test_reject_unknown_checkpoint_io(self):
+        self.assertEqual(
+            self.launch("--checkpoint-io", "other", "serve", "decode").returncode, 2
+        )
+
+    def test_reject_checkpoint_io_for_router(self):
+        self.assertEqual(
+            self.launch("--checkpoint-io", "buffered", "serve", "router").returncode, 2
+        )
+
     def test_worker_bind_addresses(self):
         for role in ("prefill", "decode"):
             for ip, bind in (("192.0.2.1", "0.0.0.0"), ("2001:db8::1", "::")):

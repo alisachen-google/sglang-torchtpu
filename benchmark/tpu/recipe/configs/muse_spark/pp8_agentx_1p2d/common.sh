@@ -83,7 +83,14 @@ common=(
   --swa-full-tokens-ratio 0.0625
   --tool-call-parser muse
   --watchdog-timeout 3600
-  # The first rank to finish a shard must not discard pages other ranks
-  # are still loading. The OS can reclaim the clean pages under pressure.
-  --weight-loader-prefetch-checkpoints
 )
+if [[ $checkpoint_io == buffered ]]; then
+    # Bound the extra host memory used by read() to one reader per rank.
+    common+=(
+      --weight-loader-disable-mmap
+      --model-loader-extra-config '{"enable_multithread_load":false}'
+    )
+else
+    # A rank can finish a shard while peers still need its file pages.
+    common+=(--weight-loader-prefetch-checkpoints)
+fi
