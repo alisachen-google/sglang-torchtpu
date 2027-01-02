@@ -6,7 +6,9 @@ exponential offload disabled. Use --bkv 1024 to isolate the loop. Small cases
 also check both paths against the existing FP32 reference. For a failed small
 case use --audit-writes --cases ragged_multi_req to inspect the page writes.
 Use --audit-reuse to continue or recycle those pages. Use --native for a
-block-size sweep with the serving loop flag unchanged.
+block-size sweep with the serving loop flag unchanged. To compare two
+requests in a specified compile bucket, repeat --shared with each pair of
+prefix and query lengths, e.g. --shared 65536+1024,8192+256,2048.
 """
 
 import argparse
@@ -425,10 +427,47 @@ def run(case, bkv, rounds, iters, *, native=False):
     return row["passed"]
 
 
+def shared_case(spec: str) -> verify.VerifyCase:
+    """Parse two prefix+query lengths and the padded token bucket."""
+    try:
+        first, second, pad = spec.split(",")
+        ctx0, q0 = map(int, first.split("+"))
+        ctx1, q1 = map(int, second.split("+"))
+        padded = int(pad)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "Use PREFIX+QUERY,PREFIX+QUERY,PADDED for --shared"
+        ) from exc
+    if min(ctx0, ctx1) < 0 or min(q0, q1) <= 0 or max(ctx0 + q0, ctx1 + q1) > 2**20:
+        raise argparse.ArgumentTypeError(
+            "Each request needs a live query within a 1M context"
+        )
+    if padded % 1024 or not q0 + q1 <= padded <= 8192:
+        raise argparse.ArgumentTypeError(
+            "Choose a 1024-token bucket that covers both queries, up to 8192"
+        )
+    return verify.VerifyCase(
+        f"shared_{ctx0}_{q0}_{ctx1}_{q1}_{padded}",
+        (ctx0, ctx1),
+        (q0, q1),
+        padded,
+        check_f32_ref=False,
+        bench=True,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bkv", type=int, choices=rpa.VALID_GLOBAL_BKV, default=1536)
-    parser.add_argument("--cases", nargs="+", choices=CASES, default=DEFAULT_CASES)
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--cases", nargs="+", choices=CASES, default=DEFAULT_CASES)
+    selection.add_argument(
+        "--shared",
+        action="append",
+        type=shared_case,
+        metavar="PREFIX+QUERY,PREFIX+QUERY,PADDED",
+        help="Time a pair of sequences in a fixed bucket. Repeat for additional pairs.",
+    )
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--iters", type=int, default=6)
     mode = parser.add_mutually_exclusive_group()
@@ -450,6 +489,8 @@ def main():
     args = parser.parse_args()
     if args.rounds < 2 or args.rounds % 2 or args.iters < 1:
         parser.error("Use a positive even round count and at least one iteration")
+    if args.shared and (args.audit_writes or args.audit_reuse):
+        parser.error("--shared is for timings only")
     if jax.default_backend() != "tpu":
         parser.error("Run on TPU")
     if args.audit_reuse:
@@ -469,10 +510,8 @@ def main():
         flush=True,
     )
     passed = True
-    for case in args.cases:
-        passed &= run(
-            CASES[case], args.bkv, args.rounds, args.iters, native=args.native
-        )
+    for case in args.shared or [CASES[name] for name in args.cases]:
+        passed &= run(case, args.bkv, args.rounds, args.iters, native=args.native)
     return 0 if passed else 1
 
 
