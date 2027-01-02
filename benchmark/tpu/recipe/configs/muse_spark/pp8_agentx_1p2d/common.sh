@@ -84,13 +84,13 @@ common=(
   --tool-call-parser muse
   --watchdog-timeout 3600
 )
-if [[ $checkpoint_io == buffered ]]; then
-    # Bound the extra host memory used by read() to one reader per rank.
-    common+=(
-      --weight-loader-disable-mmap
-      --model-loader-extra-config '{"enable_multithread_load":false}'
-    )
-else
+if [[ $checkpoint_io == mmap ]]; then
     # A rank can finish a shard while peers still need its file pages.
     common+=(--weight-loader-prefetch-checkpoints)
+else
+    if [[ $checkpoint_io == buffered ]]; then
+        common+=(--weight-loader-disable-mmap)
+    fi
+    # Without prefetch the loader would default to multiple readers per rank.
+    common+=(--model-loader-extra-config '{"enable_multithread_load":false}')
 fi

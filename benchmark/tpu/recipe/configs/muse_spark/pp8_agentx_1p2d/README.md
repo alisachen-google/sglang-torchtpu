@@ -84,6 +84,21 @@ cache and include this extra time when measuring startup. An incomplete
 read fails before serving. The original files and server flags are
 unchanged.
 
+If the host has already read the snapshots and the background prefetch
+times out during shutdown, try the following on each prefill host.
+
+```bash
+python3 warm_checkpoint.py "$MODEL_PATH" "$DRAFT_PATH" &&
+  bash run.sh --checkpoint-io mmap-only serve prefill
+```
+
+Use `--checkpoint-io mmap-only serve decode` on each decoder. This mode
+keeps mmap and one loader thread per rank, skips SGLang’s background
+prefetch and lets the OS reclaim clean pages. It does not run the initial
+read for you. Cold or evicted pages can still stall on remote I/O. Include
+both phases in startup measurements. The default remains `mmap` with
+prefetch.
+
 ## Serve and check real output
 
 Run one command per worker in a fresh process.

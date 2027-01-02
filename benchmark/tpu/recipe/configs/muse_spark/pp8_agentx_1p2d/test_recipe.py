@@ -134,6 +134,29 @@ class RecipeTests(unittest.TestCase):
     def test_buffered_spep_control(self):
         self._check_buffered("--tuned", "--spep-control", "serve", "prefill")
 
+    def test_mmap_only_skips_prefetch_with_one_reader_per_rank(self):
+        for options in ((), ("--spep-control",)):
+            for role in ("prefill", "decode"):
+                for mode in ("serve", "agentx"):
+                    with self.subTest(options=options, role=role, mode=mode):
+                        args, env = self.command(
+                            *options, "--checkpoint-io", "buffered", mode, role
+                        )
+                        args.remove("--weight-loader-disable-mmap")
+                        self.assertEqual(
+                            self.command(
+                                *options, "--checkpoint-io", "mmap-only", mode, role
+                            ),
+                            [args, env],
+                        )
+                        self.assertNotIn("--weight-loader-prefetch-checkpoints", args)
+                        self.assertNotIn("--weight-loader-drop-cache-after-load", args)
+                        index = args.index("--model-loader-extra-config")
+                        self.assertEqual(
+                            json.loads(args[index + 1]),
+                            {"enable_multithread_load": False},
+                        )
+
     def test_reject_unknown_checkpoint_io(self):
         self.assertEqual(
             self.launch("--checkpoint-io", "other", "serve", "decode").returncode, 2
