@@ -49,6 +49,15 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
+    def test_pp_prefill_can_retain_all_draft_weights(self):
+        key = "SGLANG_TPU_PREFILL_PRUNE_UNUSED_DRAFT_WEIGHTS"
+        args, env = self.command("serve", "prefill")
+        result = self.launch("serve", "prefill", **{key: "0"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        control_args, control_env = json.loads(result.stdout)
+        self.assertEqual(control_args, args)
+        self.assertEqual(control_env, {**env, key: "0"})
+
     def test_production_and_replay(self):
         for role, group in (("prefill", "--pp-size"), ("decode", "--tp-size")):
             with self.subTest(role=role):
@@ -201,6 +210,8 @@ class RecipeTests(unittest.TestCase):
                         self.assertEqual(env.pop(key), pp)
                         self.assertEqual(other.pop(key), sp)
                     self.assertEqual(env, other)
+                    prune = "SGLANG_TPU_PREFILL_PRUNE_UNUSED_DRAFT_WEIGHTS"
+                    self.assertNotIn(prune, env)
                     args, env = self.command(*options, mode, "prefill")
                     other_args, other = self.command(*control, mode, "prefill")
                     for flag, value in (
@@ -221,6 +232,8 @@ class RecipeTests(unittest.TestCase):
                         args[i] = sp
                     self.assertEqual(args, other_args)
                     self.assertEqual(env["SGLANG_TPU_MUSE_PP_PREFILL"], "1")
+                    self.assertEqual(env.pop(prune), "1")
+                    self.assertNotIn(prune, other)
                     for key in (
                         "SGLANG_PP_LAYER_PARTITION",
                         "SGLANG_TPU_MUSE_PP_PREFILL",

@@ -36,6 +36,13 @@ the same version string, so check the command line as well as the version.
   independently and an early release can force slower ranks to read it
   again from remote storage. The OS can reclaim clean file pages. Monitor
   available RAM while the host KV pools are allocated.
+- The fixed PP8 prefill worker drops unused draft submodules after loading,
+  as in the [single-host PP8 recipe](../pd_singlehost_pp8_agentx_dflash_offload.py).
+  PP7 retains the complete QKV projection for draft KV writes. This keeps the
+  BF16 draft and leaves both decode workers and the SP+EP control unchanged.
+  Restart the worker to change weights or roles. For a control that retains
+  all draft submodules, start PP8 prefill with
+  `SGLANG_TPU_PREFILL_PRUNE_UNUSED_DRAFT_WEIGHTS=0`.
 
 ## Checkpoint I/O on remote filesystems
 
