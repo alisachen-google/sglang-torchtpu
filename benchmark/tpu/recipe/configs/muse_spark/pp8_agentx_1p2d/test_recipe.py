@@ -87,6 +87,16 @@ class RecipeTests(unittest.TestCase):
                     },
                 )
 
+    def test_prefetched_shards_remain_available_to_later_ranks(self):
+        for options in ((), ("--spep-control",)):
+            for role in ("prefill", "decode"):
+                for mode in ("serve", "agentx"):
+                    with self.subTest(options=options, role=role, mode=mode):
+                        args, _ = self.command(*options, mode, role)
+                        self.assertIn("--weight-loader-prefetch-checkpoints", args)
+                        self.assertNotIn("--weight-loader-drop-cache-after-load", args)
+                        self.assertNotIn("--weight-loader-disable-mmap", args)
+
     def test_worker_bind_addresses(self):
         for role in ("prefill", "decode"):
             for ip, bind in (("192.0.2.1", "0.0.0.0"), ("2001:db8::1", "::")):

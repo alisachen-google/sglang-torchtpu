@@ -83,6 +83,7 @@ common=(
   --swa-full-tokens-ratio 0.0625
   --tool-call-parser muse
   --watchdog-timeout 3600
-  --weight-loader-drop-cache-after-load
+  # The first rank to finish a shard must not discard pages other ranks
+  # are still loading. The OS can reclaim the clean pages under pressure.
   --weight-loader-prefetch-checkpoints
 )

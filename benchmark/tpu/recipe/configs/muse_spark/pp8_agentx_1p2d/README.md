@@ -31,6 +31,11 @@ the same version string, so check the command line as well as the version.
 - Check host RAM before starting. HiCache requests 80 GiB per prefill rank
   and 100 GiB per decode rank. Raiden staging budgets are 128 GiB on the
   prefill host and 40 GiB per decode host. Allow space for loading weights.
+- The loader prefetches shards into the host page cache. Leave
+  `--weight-loader-drop-cache-after-load` off. Each rank finishes a shard
+  independently and an early release can force slower ranks to read it
+  again from remote storage. The OS can reclaim clean file pages. Monitor
+  available RAM while the host KV pools are allocated.
 
 ## Serve and check real output
 
