@@ -91,8 +91,11 @@ Use fresh workers for synthetic acceptance. On the prefill host run
 `bash run.sh agentx decode`. Keep the [router](router.sh) command unchanged.
 Use the AgentX harness with thinking enabled and standard verification. Width
 eight includes the bonus token, so the [golden acceptance curve](https://github.com/SemiAnalysisAI/InferenceX/blob/455bd6599eb85657cc5be5ae7502edfca42ada8d/inferencex-e2e/infx/golden_al_distribution/muse-spark-open-816b-a42b-nvfp4__dflash__muse-spark-open-dflash2__default-default.yaml#L9-L18)
-uses seven proposals and an expected acceptance length of 4.05. Reserve
-`serve` mode for model evaluation and ordinary requests.
+uses seven proposals and an expected acceptance length of 4.05. Follow the
+[InferenceX SGLang settings](https://github.com/SemiAnalysisAI/InferenceX/blob/455bd6599eb85657cc5be5ae7502edfca42ada8d/inferencex-e2e/infx/golden_al_distribution/README.md#L73-L78)
+with `match-expected` and `real-draft-token`. The worker emits the accepted
+draft tokens and a target bonus token. The acceptance length is synthetic.
+Use `serve` for evaluation with real verification and for ordinary requests.
 
 ## Compare scheduling policies
 

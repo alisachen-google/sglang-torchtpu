@@ -53,7 +53,7 @@ if [[ $1 == agentx ]]; then
     # The width includes the bonus token. The golden curve uses key 7.
     export SGLANG_SIMULATE_ACC_LEN=4.05
     export SGLANG_SIMULATE_ACC_METHOD=match-expected
-    export SGLANG_SIMULATE_ACC_TOKEN_MODE=fixed
+    export SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token
 fi
 source "$root/common.sh"
 source "$root/$2.sh"

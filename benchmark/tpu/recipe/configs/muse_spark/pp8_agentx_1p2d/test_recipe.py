@@ -74,7 +74,9 @@ class RecipeTests(unittest.TestCase):
                 self.assertFalse(any(k.startswith("SGLANG_SIMULATE_") for k in env))
                 self.assertEqual(replay["SGLANG_SIMULATE_ACC_LEN"], "4.05")
                 self.assertEqual(replay["SGLANG_SIMULATE_ACC_METHOD"], "match-expected")
-                self.assertEqual(replay["SGLANG_SIMULATE_ACC_TOKEN_MODE"], "fixed")
+                self.assertEqual(
+                    replay["SGLANG_SIMULATE_ACC_TOKEN_MODE"], "real-draft-token"
+                )
                 self.assertEqual(
                     {k: v for k, v in env.items() if k.startswith("SGLANG_")},
                     {
