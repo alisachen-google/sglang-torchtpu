@@ -1479,6 +1479,167 @@ def test_prefill_wait_rechecks_decode_and_keeps_one_deadline():
     asyncio.run(run())
 
 
+def _ready_policy(monkeypatch, *, enabled=True):
+    monkeypatch.setenv("SGLANG_MINI_LB_DECODE_SESSION_AFFINITY", "1")
+    monkeypatch.setenv("SGLANG_MINI_LB_DECODE_LOAD_METRIC", METRIC_DECODE_RESIDENT_KV)
+    monkeypatch.setenv("SGLANG_MINI_LB_DECODE_PREFER_READY_GAP", str(int(enabled)))
+    prefill, decode = build_pools_from_env()
+    policy = SessionAffinityPolicy(
+        prefill_pool=prefill, decode_pool=decode, loads=build_engine_loads_from_env()
+    )
+    _set_load(policy, P1)
+    return policy
+
+
+def _poll_ready(policy, url, running, used, queues, *, waiting=5, status=200, ranks=1):
+    class Response:
+        async def __aenter__(self):
+            self.status = status
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def json(self):
+            return {
+                "loads": [
+                    {
+                        "num_running_reqs": running,
+                        "num_waiting_reqs": waiting,
+                        "num_waiting_uncached_tokens": 0,
+                        "num_used_tokens": used,
+                        "queues": queues[i] if isinstance(queues, list) else queues,
+                    }
+                    for i in range(ranks)
+                ]
+            }
+
+        def get(self, _url, params):
+            assert params == {"include": "core,queues"}
+            return self
+
+    poller = LoadPoller(
+        loads=policy.loads,
+        metric_names=policy.metric_names,
+        interval_secs=5,
+        timeout_secs=1,
+    )
+    asyncio.run(poller._poll(session=Response(), url=url))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("enabled", [False, True])
+def test_ready_gap_new_pin_once_then_sticky(monkeypatch, enabled):
+    policy = _ready_policy(monkeypatch, enabled=enabled)
+    _poll_ready(policy, D1, 4, 500000, {"waiting": 2, "prealloc_ready": 0})
+    _poll_ready(policy, D2, 2, 600000, {"waiting": 0, "prealloc_ready": 0})
+    first = _select(policy, "a")[1]
+    assert first.engine == (D2 if enabled else D1)
+    assert first.policy == POLICY_NO_AFFINITY
+    assert _select(policy, "b")[1].engine == D1
+    again = _select(policy, "a")[1]
+    assert (again.engine, again.policy) == (first.engine, POLICY_STICKY)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "candidate",
+    [
+        None,
+        {},
+        {"waiting": 0},
+        {"waiting": 0, "prealloc_ready": 1},
+        {"waiting": 1, "prealloc_ready": 0},
+        {"waiting": False, "prealloc_ready": 0},
+        {"waiting": 0, "prealloc_ready": -1},
+        {"waiting": "0", "prealloc_ready": 0},
+    ],
+)
+def test_ready_gap_requires_complete_empty_peer_queues(monkeypatch, candidate):
+    policy = _ready_policy(monkeypatch)
+    empty = {"waiting": 0, "prealloc_ready": 0}
+    _poll_ready(policy, D1, 4, 500000, {"waiting": 1, "prealloc_ready": 0})
+    _poll_ready(policy, D2, 1, 300000, [empty, candidate], ranks=2)
+    assert _select(policy, "a")[1].engine == D1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "reason", ["full", "stale", "failed", "guard", "spill", "unkeyed", "no_queue"]
+)
+def test_ready_gap_preserves_load_selection(monkeypatch, reason):
+    policy = _ready_policy(monkeypatch)
+    now = [10.0]
+    monkeypatch.setattr(policy.loads, "_clock", lambda: now[0])
+    empty = {"waiting": 0, "prealloc_ready": 0}
+    _poll_ready(policy, D1, 4, 500000, dict(empty, waiting=int(reason != "no_queue")))
+    _poll_ready(
+        policy,
+        D2,
+        4 if reason == "full" else 2,
+        1800000 if reason == "spill" else 600000,
+        empty,
+        waiting=200 if reason == "guard" else 5,
+    )
+    if reason == "stale":
+        now[0] += 6
+    if reason == "failed":
+        _poll_ready(policy, D2, 0, 0, empty, status=500)
+    key = None if reason == "unkeyed" else "a"
+    assert _select(policy, key)[1].engine == D1
+
+
+@pytest.mark.unit
+def test_ready_gap_keeps_existing_pin_and_uses_fresh_sample(monkeypatch):
+    policy = _ready_policy(monkeypatch)
+    _poll_ready(policy, D1, 1, 500000, {"waiting": 0, "prealloc_ready": 0})
+    _poll_ready(policy, D2, 2, 600000, {"waiting": 0, "prealloc_ready": 0})
+    assert _select(policy, "a")[1].engine == D1
+    _poll_ready(policy, D1, 4, 500000, {"waiting": 1, "prealloc_ready": 0})
+    assert _select(policy, "a")[1].engine == D1
+    _poll_ready(policy, D1, 4, 500000, {"waiting": 1, "prealloc_ready": 0})
+    assert _select(policy, "b")[1].engine == D2
+
+
+@pytest.mark.unit
+def test_ready_gap_skips_recent_dispatch_and_obeys_reachability(monkeypatch):
+    policy = _ready_policy(monkeypatch)
+    _poll_ready(policy, D1, 4, 500000, {"waiting": 1, "prealloc_ready": 0})
+    empty = {"waiting": 0, "prealloc_ready": 0}
+    _poll_ready(policy, D2, 2, 600000, empty)
+    policy.loads.mark_unreachable(D2)
+    assert _select(policy, "a")[1].engine == D1
+    _poll_ready(policy, D1, 4, 500000, {"waiting": 1, "prealloc_ready": 0})
+    seq = policy.loads.begin_poll(D2)
+    policy.loads.record_dispatch(D2)
+    policy.loads.update(
+        D2,
+        {"num_running_reqs": 2, "num_used_tokens": 600000},
+        poll_seq=seq,
+        ready=(policy.loads.clock() + 5, 0, 0),
+    )
+    assert _select(policy, "b")[1].engine == D1
+    _poll_ready(policy, D1, 4, 500000, {"waiting": 1, "prealloc_ready": 0})
+    _poll_ready(policy, D2, 2, 600000, empty)
+    assert _select(policy, "c")[1].engine == D2
+
+
+@pytest.mark.unit
+def test_ready_gap_does_not_change_failover_or_legacy_scores(monkeypatch):
+    policy = _ready_policy(monkeypatch)
+    _poll_ready(policy, D1, 4, 500000, {"waiting": 1, "prealloc_ready": 0})
+    _poll_ready(policy, D2, 2, 600000, {"waiting": 0, "prealloc_ready": 0})
+    _select(policy, "a", decode_urls=("gone",))
+    assert _select(policy, "a")[1].engine == D1
+    monkeypatch.setenv("SGLANG_MINI_LB_DECODE_LOAD_METRIC", METRIC_TOTAL_REQS)
+    policy = SessionAffinityPolicy(
+        decode_pool=build_pools_from_env()[1], loads=build_engine_loads_from_env()
+    )
+    _poll_ready(policy, D1, 4, 500000, {"waiting": 1, "prealloc_ready": 0}, waiting=1)
+    _poll_ready(policy, D2, 2, 600000, {"waiting": 0, "prealloc_ready": 0}, waiting=9)
+    assert _select(policy, "a")[1].engine == D1
+
+
 @pytest.mark.unit
 def test_refresh_retries_one_waiter_at_a_time():
     async def run():

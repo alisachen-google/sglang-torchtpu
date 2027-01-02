@@ -249,6 +249,7 @@ def build_engine_loads_from_env() -> "EngineLoads":
         awaiting_token_weight=awaiting_token_weight,
         ws_weight=ws_weight,
         ws_half_life_secs=ws_half_life_secs,
+        prefer_ready_gap=_env_flag("SGLANG_MINI_LB_DECODE_PREFER_READY_GAP"),
     )
 
 
@@ -497,6 +498,7 @@ class EngineLoads:
     def __init__(
         self,
         *,
+        prefer_ready_gap: bool = False,
         req_token_weight: float = DEFAULT_DECODE_REQ_TOKEN_WEIGHT,
         awaiting_token_weight: float = DEFAULT_DECODE_AWAITING_WEIGHT,
         ws_weight: float = DEFAULT_DECODE_WS_WEIGHT,
@@ -506,6 +508,8 @@ class EngineLoads:
         clock: Callable[[], float] = time.monotonic,
     ):
         self._metrics: Dict[str, Dict[str, float]] = {}
+        self.prefer_ready_gap = prefer_ready_gap
+        self._ready: Dict[str, Tuple[float, int, int]] = {}
         self._waiters: Dict[str, Dict[asyncio.Future, None]] = {}
         # Generation-fenced pending dispatches per engine URL:
         # list of (dispatch_seq, req_count, est_tokens).
@@ -555,8 +559,17 @@ class EngineLoads:
 
     def begin_poll(self, url: str) -> int:
         """Capture the dispatch generation before starting a /v1/loads GET."""
-        del url
+        # A failed refresh must not leave a stale empty-queue hint behind.
+        self._ready.pop(url, None)
         return self._dispatch_seq
+
+    def ready_queues(self, url: str) -> Optional[Tuple[int, int]]:
+        """Return generation and preallocation waiters for an unused sample."""
+        sample = self._ready.get(url)
+        if sample is None or self._pending_entries.get(url):
+            return None
+        expires, waiting, prealloc = sample
+        return (waiting, prealloc) if self._clock() < expires else None
 
     def update(
         self,
@@ -564,8 +577,13 @@ class EngineLoads:
         metrics: Dict[str, float],
         *,
         poll_seq: Optional[int] = None,
+        ready: Optional[Tuple[float, int, int]] = None,
     ) -> None:
         self._metrics[url] = metrics
+        if ready is None:
+            self._ready.pop(url, None)
+        else:
+            self._ready[url] = ready
         if poll_seq is None:
             self._pending_entries.pop(url, None)
         else:
@@ -769,6 +787,23 @@ def _sum_over_dp_ranks(payload: dict, metric_names: FrozenSet[str]) -> Dict[str,
     return totals
 
 
+def _ready_snapshot(payload: dict, expires: float) -> Optional[Tuple[float, int, int]]:
+    """Accept only complete snapshots. Waiting for transfer is not runnable."""
+    if not payload["loads"]:
+        return None
+    waiting = prealloc = 0
+    for rank in payload["loads"]:
+        queues = rank.get("queues")
+        if not isinstance(queues, dict):
+            return None
+        w, p = queues.get("waiting"), queues.get("prealloc_ready")
+        if type(w) is not int or type(p) is not int or w < 0 or p < 0:
+            return None
+        waiting += w
+        prealloc += p
+    return expires, waiting, prealloc
+
+
 class LoadPoller:
     """Polls every engine's /v1/loads once per interval into an EngineLoads.
 
@@ -813,6 +848,11 @@ class LoadPoller:
 
     async def _poll(self, *, session: aiohttp.ClientSession, url: str) -> None:
         poll_seq = self._loads.begin_poll(url)
+        expires = (
+            self._loads.clock() + self._interval_secs
+            if self._loads.prefer_ready_gap
+            else None
+        )
         try:
             async with session.get(
                 f"{url}/v1/loads", params={"include": "core,queues"}
@@ -854,7 +894,8 @@ class LoadPoller:
         if not self._loads.is_reachable(url):
             logger.info("[MiniLB] engine %s is reachable again", url)
         self._malformed_engines.discard(url)
-        self._loads.update(url, metrics, poll_seq=poll_seq)
+        ready = _ready_snapshot(payload, expires) if expires is not None else None
+        self._loads.update(url, metrics, poll_seq=poll_seq, ready=ready)
 
     def _warn_malformed(self, url: str, error: Exception) -> None:
         if url not in self._malformed_engines:
@@ -1076,7 +1117,18 @@ class SessionAffinityPolicy:
         if routing_key is not None and pool.spillover_gate is not None:
             pinned = sessions.lookup(routing_key)
         if pinned is None or pinned not in candidates:
-            return self._select_by_load(pool=pool, candidates=candidates)
+            return self._select_by_load(
+                pool=pool,
+                candidates=candidates,
+                new_decode_pin=(
+                    self.loads.prefer_ready_gap
+                    and pinned is None
+                    and routing_key is not None
+                    and pool is self._decode_pool
+                    and pool.spillover_gate is not None
+                    and self._decode_uses_resident_kv
+                ),
+            )
 
         references = self._sample(pool=pool, candidates=candidates)
         rejection = self._gate_rejection(
@@ -1106,12 +1158,34 @@ class SessionAffinityPolicy:
         )
 
     def _select_by_load(
-        self, *, pool: PoolConfig, candidates: List[str]
+        self, *, pool: PoolConfig, candidates: List[str], new_decode_pin: bool = False
     ) -> PoolDecision:
         samples = self._sample(pool=pool, candidates=candidates)
         choice = self._least_loaded_passing(pool=pool, samples=samples)
         if choice is None:
             raise self._overloaded(pool=pool, samples=samples)
+        if new_decode_pin:
+            queues = self.loads.ready_queues(choice.url)
+            if queues is not None and queues[0] > 0:
+                # A worker with reserved KV may lack runnable requests. Keep
+                # resident KV ordering among alternatives, and avoid choosing
+                # a pin that already violates its normal spill threshold.
+                running = self.loads.get(choice.url, "num_running_reqs")
+                peers = tuple(
+                    s
+                    for s in samples
+                    if self.loads.ready_queues(s.url) == (0, 0)
+                    and self.loads.get(s.url, "num_running_reqs") < running
+                )
+                peer = self._least_loaded_passing(pool=pool, samples=peers)
+                if (
+                    peer is not None
+                    and self._gate_rejection(
+                        pool=pool, pinned=peer.url, references=samples
+                    )
+                    is None
+                ):
+                    choice = peer
         return self._decision(
             pool=pool, engine=choice.url, policy=POLICY_NO_AFFINITY, references=samples
         )
