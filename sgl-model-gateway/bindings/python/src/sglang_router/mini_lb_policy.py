@@ -250,6 +250,9 @@ def build_engine_loads_from_env() -> "EngineLoads":
         ws_weight=ws_weight,
         ws_half_life_secs=ws_half_life_secs,
         prefer_ready_gap=_env_flag("SGLANG_MINI_LB_DECODE_PREFER_READY_GAP"),
+        prealloc_backlog=int(
+            os.environ.get("SGLANG_MINI_LB_DECODE_PREALLOC_BACKLOG", "").strip() or 0
+        ),
     )
 
 
@@ -499,6 +502,7 @@ class EngineLoads:
         self,
         *,
         prefer_ready_gap: bool = False,
+        prealloc_backlog: int = 0,
         req_token_weight: float = DEFAULT_DECODE_REQ_TOKEN_WEIGHT,
         awaiting_token_weight: float = DEFAULT_DECODE_AWAITING_WEIGHT,
         ws_weight: float = DEFAULT_DECODE_WS_WEIGHT,
@@ -508,7 +512,10 @@ class EngineLoads:
         clock: Callable[[], float] = time.monotonic,
     ):
         self._metrics: Dict[str, Dict[str, float]] = {}
+        if type(prealloc_backlog) is not int or prealloc_backlog < 0:
+            raise ValueError("prealloc_backlog must be a nonnegative integer")
         self.prefer_ready_gap = prefer_ready_gap
+        self.prealloc_backlog = prealloc_backlog
         self._ready: Dict[str, Tuple[float, int, int]] = {}
         self._waiters: Dict[str, Dict[asyncio.Future, None]] = {}
         # Generation-fenced pending dispatches per engine URL:
@@ -562,6 +569,10 @@ class EngineLoads:
         # A failed refresh must not leave a stale empty-queue hint behind.
         self._ready.pop(url, None)
         return self._dispatch_seq
+
+    @property
+    def use_queue_hints(self) -> bool:
+        return self.prefer_ready_gap or self.prealloc_backlog > 0
 
     def ready_queues(self, url: str) -> Optional[Tuple[int, int]]:
         """Return generation and preallocation waiters for an unused sample."""
@@ -850,7 +861,7 @@ class LoadPoller:
         poll_seq = self._loads.begin_poll(url)
         expires = (
             self._loads.clock() + self._interval_secs
-            if self._loads.prefer_ready_gap
+            if self._loads.use_queue_hints
             else None
         )
         try:
@@ -1121,7 +1132,7 @@ class SessionAffinityPolicy:
                 pool=pool,
                 candidates=candidates,
                 new_decode_pin=(
-                    self.loads.prefer_ready_gap
+                    self.loads.use_queue_hints
                     and pinned is None
                     and routing_key is not None
                     and pool is self._decode_pool
@@ -1165,30 +1176,48 @@ class SessionAffinityPolicy:
         if choice is None:
             raise self._overloaded(pool=pool, samples=samples)
         if new_decode_pin:
-            queues = self.loads.ready_queues(choice.url)
-            if queues is not None and queues[0] > 0:
-                # A worker with reserved KV may lack runnable requests. Keep
-                # resident KV ordering among alternatives, and avoid choosing
-                # a pin that already violates its normal spill threshold.
-                running = self.loads.get(choice.url, "num_running_reqs")
-                peers = tuple(
-                    s
-                    for s in samples
-                    if self.loads.ready_queues(s.url) == (0, 0)
-                    and self.loads.get(s.url, "num_running_reqs") < running
-                )
-                peer = self._least_loaded_passing(pool=pool, samples=peers)
-                if (
-                    peer is not None
-                    and self._gate_rejection(
-                        pool=pool, pinned=peer.url, references=samples
-                    )
-                    is None
-                ):
-                    choice = peer
+            choice = self._prefer_available_decode(pool, samples, choice)
         return self._decision(
             pool=pool, engine=choice.url, policy=POLICY_NO_AFFINITY, references=samples
         )
+
+    def _prefer_available_decode(
+        self,
+        pool: PoolConfig,
+        samples: Tuple[EngineSample, ...],
+        choice: EngineSample,
+    ) -> EngineSample:
+        """Only reconsider a new pin. Keep the normal guardrails and spill gate."""
+        queues = self.loads.ready_queues(choice.url)
+        if queues is None:
+            return choice
+        waiting, prealloc = queues
+        drain_ready = self.loads.prefer_ready_gap and waiting > 0
+        # Requests waiting for preallocation have no reserved KV yet. They
+        # can be invisible to the resident score for many load polls.
+        avoid_backlog = prealloc >= self.loads.prealloc_backlog > 0
+        if not (drain_ready or avoid_backlog):
+            return choice
+
+        running = self.loads.get(choice.url, "num_running_reqs")
+        peers = []
+        for sample in samples:
+            q = self.loads.ready_queues(sample.url)
+            if q is None or q[1] > 0:
+                continue
+            count = self.loads.get(sample.url, "num_running_reqs")
+            if (drain_ready and not q[0] and count < running) or (
+                avoid_backlog and q[0] <= waiting and count <= running
+            ):
+                peers.append(sample)
+        peer = self._least_loaded_passing(pool=pool, samples=tuple(peers))
+        if peer is None or self._gate_rejection(
+            pool=pool, pinned=peer.url, references=samples
+        ) is not None:
+            return choice
+        if avoid_backlog:
+            logger.info("[MiniLB] new decode pin avoided preallocation backlog")
+        return peer
 
     def _eligible(
         self,

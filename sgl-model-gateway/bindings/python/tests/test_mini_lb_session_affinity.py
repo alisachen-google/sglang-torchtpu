@@ -1528,6 +1528,87 @@ def _poll_ready(policy, url, running, used, queues, *, waiting=5, status=200, ra
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    "threshold,backlog,peer_pre,peer_wait,peer_run,expected",
+    [
+        (0, 6, 0, 0, 3, D1),
+        (4, 3, 0, 0, 3, D1),
+        (4, 4, 0, 1, 4, D2),
+        (2, 2, 0, 0, 3, D2),
+        (4, 6, 1, 0, 3, D1),
+        (4, 6, 0, 2, 3, D1),
+        (4, 6, 0, 0, 5, D1),
+    ],
+)
+def test_prealloc_backlog_new_pin(
+    monkeypatch, threshold, backlog, peer_pre, peer_wait, peer_run, expected
+):
+    monkeypatch.setenv("SGLANG_MINI_LB_DECODE_PREALLOC_BACKLOG", str(threshold))
+    policy = _ready_policy(monkeypatch, enabled=False)
+    _poll_ready(policy, D1, 4, 500000, {"waiting": 1, "prealloc_ready": backlog})
+    _poll_ready(
+        policy, D2, peer_run, 700000, {"waiting": peer_wait, "prealloc_ready": peer_pre}
+    )
+    result = _select(policy, "new")[1]
+    assert result.engine == expected and result.policy == POLICY_NO_AFFINITY
+    assert _select(policy, "new")[1].engine == expected
+    # Both rules require a new poll after a dispatch.
+    assert _select(policy, "other")[1].engine == D1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "reason", ["stale", "failed", "guard", "spill", "unkeyed", "incomplete", "pinned"]
+)
+def test_prealloc_backlog_preserves_load_selection(monkeypatch, reason):
+    monkeypatch.setenv("SGLANG_MINI_LB_DECODE_PREALLOC_BACKLOG", "2")
+    policy = _ready_policy(monkeypatch, enabled=False)
+    now = [10.0]
+    monkeypatch.setattr(policy.loads, "_clock", lambda: now[0])
+    if reason == "pinned":
+        _set_load(policy, D1)
+        _set_load(policy, D2, num_running_reqs=2)
+        assert _select(policy, "a")[1].engine == D1
+    empty = {"waiting": 0, "prealloc_ready": 0}
+    _poll_ready(policy, D1, 4, 500000, dict(empty, prealloc_ready=2))
+    _poll_ready(
+        policy,
+        D2,
+        3,
+        1800000 if reason == "spill" else 700000,
+        {} if reason == "incomplete" else empty,
+        waiting=200 if reason == "guard" else 5,
+    )
+    if reason == "stale":
+        now[0] += 6
+    if reason == "failed":
+        _poll_ready(policy, D2, 0, 0, empty, status=500)
+    key = None if reason == "unkeyed" else "a"
+    assert _select(policy, key)[1].engine == D1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bad", ["-1", "2.5", "NaN"])
+def test_prealloc_backlog_requires_nonnegative_integer(monkeypatch, bad):
+    monkeypatch.setenv("SGLANG_MINI_LB_DECODE_PREALLOC_BACKLOG", bad)
+    with pytest.raises(ValueError):
+        build_engine_loads_from_env()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("with_ready_gap", [False, True])
+def test_prealloc_backlog_orders_peers_by_load(monkeypatch, with_ready_gap):
+    monkeypatch.setenv("SGLANG_MINI_LB_DECODE_PREALLOC_BACKLOG", "4")
+    policy = _ready_policy(monkeypatch, enabled=with_ready_gap)
+    empty = {"waiting": 0, "prealloc_ready": 0}
+    d3 = "http://d3:30000"
+    _poll_ready(policy, D1, 2, 250000, dict(empty, prealloc_ready=2), ranks=2)
+    _poll_ready(policy, D2, 4, 700000, empty)
+    _poll_ready(policy, d3, 4, 600000, empty)
+    assert _select(policy, "k", decode_urls=(D1, D2, d3))[1].engine == d3
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("enabled", [False, True])
 def test_ready_gap_new_pin_once_then_sticky(monkeypatch, enabled):
     policy = _ready_policy(monkeypatch, enabled=enabled)
