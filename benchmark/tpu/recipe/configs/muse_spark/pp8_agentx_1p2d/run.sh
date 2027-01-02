@@ -10,15 +10,24 @@ if [[ ${1:-} == --tuned ]]; then
     schedule=lpf
     admission=(--mini-lb-wait-for-prefill --queue-size 100 --queue-timeout-secs 1200)
 fi
+spep=false
+if [[ ${1:-} == --spep-control ]]; then
+    shift
+    spep=true
+fi
 case "$*" in
     "serve prefill"|"serve decode"|"agentx prefill"|"agentx decode"|"serve router") ;;
-    *) fail 'Usage: run.sh [--tuned] serve {prefill|decode|router} or run.sh [--tuned] agentx {prefill|decode}' ;;
+    *) fail 'Usage: run.sh [--tuned] [--spep-control] {serve {prefill|decode|router}|agentx {prefill|decode}}' ;;
 esac
 [[ $# == 2 ]] || fail 'Specify the mode and role separately.'
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 # Check inherited overrides before starting either a client-facing or TPU role.
-for key in SGLANG_TORCHTPU_SRC SGLANG_TPU_SPEC_SIMULATE_ACC_LEN_BY_STEPS \
+for key in SGLANG_PP_LAYER_PARTITION SGLANG_RAIDEN_PIPELINE_TRANSFER \
+    SGLANG_TPU_DRAM_OFFLOAD_PEER_PP_SIZE SGLANG_TPU_MUSE_MOE_MODE \
+    SGLANG_TPU_MUSE_PP_PREFILL SGLANG_TPU_MUSE_MK_PREFILL \
+    SGLANG_TPU_MUSE_MK_PREFILL_SP SGLANG_TPU_MUSE_MK_SP_EP_LAYOUT \
+    SGLANG_TORCHTPU_SRC SGLANG_TPU_SPEC_SIMULATE_ACC_LEN_BY_STEPS \
     SGLANG_TPU_DFLASH_ADAPTIVE_VERIFY "${!SGLANG_SIMULATE_ACC_@}"; do
     [[ -z ${!key:-} ]] || fail "Remove inherited $key before launch."
 done

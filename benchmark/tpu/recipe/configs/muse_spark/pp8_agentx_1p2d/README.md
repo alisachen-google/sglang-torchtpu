@@ -97,6 +97,23 @@ with `match-expected` and `real-draft-token`. The worker emits the accepted
 draft tokens and a target bonus token. The acceptance length is synthetic.
 Use `serve` for evaluation with real verification and for ordinary requests.
 
+## Measure against SP+EP prefill
+
+Use a fresh 1P2D group with the same images and add `--spep-control` to all
+four commands, after `--tuned` if present. For instance, run
+`bash run.sh --spep-control agentx prefill` once,
+`bash run.sh --spep-control agentx decode` on each decoder and
+`bash run.sh --spep-control serve router` on the client. Never mix groups.
+The default remains PP8.
+
+The control uses a TP8/EP8 prefill worker and a one-stage peer on each TP8
+decoder. Raiden transfers KV directly instead of assembling eight stages.
+Both groups request the same cache budgets, write policy, chunk limit, compile
+buckets, verification settings, scheduler and router. Effective KV capacity and
+execution shapes can still differ by layout. Compare end-to-end configurations,
+not isolated kernel times. Use the same cell, traffic, concurrency, warmup and
+measurement window. Check real output in `serve` before comparing replay scores.
+
 ## Compare scheduling policies
 
 The default uses FCFS and immediate rejection when the pool is overloaded.

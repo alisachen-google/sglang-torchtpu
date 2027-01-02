@@ -16,7 +16,12 @@ export SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=0
 export SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM=1
 export SGLANG_HICACHE_QUIET_SYNC_EVERY=50
 export SGLANG_PLATFORM=tpu
-export SGLANG_PP_LAYER_PARTITION=7,8,8,8,8,8,8,7
+ep_size=1
+if [[ $spep == false ]]; then
+    export SGLANG_PP_LAYER_PARTITION=7,8,8,8,8,8,8,7
+elif [[ $2 == prefill ]]; then
+    ep_size=8
+fi
 export SGLANG_RAIDEN_CHUNK_TRANSFER_TIMEOUT_S=180
 export SGLANG_RAIDEN_KV_PORT=31000
 export SGLANG_SPEC_TP_SYNC=rng
@@ -31,6 +36,18 @@ export SGLANG_TPU_RAIDEN_TRANSFER_PARALLELISM=8
 export SGLANG_TPU_USE_SEQ_ALONG_LANE_KV=1
 export TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS=false
 export TPU_PREMAPPED_BUFFER_SIZE=4294967296
+
+# The TP8 decoders and the SP+EP control use the same expert quantization.
+if [[ $2 == decode || $spep == true ]]; then
+    export SGLANG_TPU_MK_SAL_FP8_DOT=2
+    export SGLANG_TPU_MUSE_MEGAKERNEL=1
+    export SGLANG_TPU_MUSE_MK_ATTN_COL_MASK=1
+    export SGLANG_TPU_MUSE_MK_EXPERT_GROUP=15
+    export SGLANG_TPU_MUSE_MK_MAX_ROWS=256
+    export SGLANG_TPU_MUSE_MK_OPT=1
+    export SGLANG_TPU_MUSE_MK_QBLOCK=256
+    export SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS=512
+fi
 
 common=(
   --model-path "$MODEL_PATH"
@@ -47,7 +64,7 @@ common=(
   --enable-hierarchical-cache
   --enable-metrics
   --enable-torch-compile
-  --ep-size 1
+  --ep-size "$ep_size"
   --gc-threshold 50000 100 100
   --grammar-backend none
   --hicache-io-backend raiden

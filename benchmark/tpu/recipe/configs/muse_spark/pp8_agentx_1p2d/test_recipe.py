@@ -131,6 +131,75 @@ class RecipeTests(unittest.TestCase):
             args[2:],
         )
 
+    def test_spep_control(self):
+        for options in ((), ("--tuned",)):
+            control = (*options, "--spep-control")
+            self.assertEqual(
+                self.command(*options, "serve", "router"),
+                self.command(*control, "serve", "router"),
+            )
+            for mode in ("serve", "agentx"):
+                with self.subTest(options=options, mode=mode):
+                    args, env = self.command(*options, mode, "decode")
+                    other_args, other = self.command(*control, mode, "decode")
+                    self.assertEqual(args, other_args)
+                    self.assertEqual(
+                        env.pop("SGLANG_PP_LAYER_PARTITION"), "7,8,8,8,8,8,8,7"
+                    )
+                    for key, pp, sp in (
+                        ("SGLANG_RAIDEN_PIPELINE_TRANSFER", "1", "0"),
+                        ("SGLANG_TPU_DRAM_OFFLOAD_PEER_PP_SIZE", "8", "1"),
+                    ):
+                        self.assertEqual(env.pop(key), pp)
+                        self.assertEqual(other.pop(key), sp)
+                    self.assertEqual(env, other)
+                    args, env = self.command(*options, mode, "prefill")
+                    other_args, other = self.command(*control, mode, "prefill")
+                    for flag, value in (
+                        ("--pp-async-batch-depth", "5"),
+                        ("--pp-max-micro-batch-size", "16"),
+                    ):
+                        i = args.index(flag)
+                        self.assertEqual(args.pop(i + 1), value)
+                        args.pop(i)
+                    for flag, pp, sp in (
+                        ("--tp-size", "1", "8"),
+                        ("--ep-size", "1", "8"),
+                        ("--pp-size", "8", "1"),
+                        ("--moe-runner-backend", "auto", "pallas_tpu_fused_rs"),
+                    ):
+                        i = args.index(flag) + 1
+                        self.assertEqual(args[i], pp)
+                        args[i] = sp
+                    self.assertEqual(args, other_args)
+                    self.assertEqual(env["SGLANG_TPU_MUSE_PP_PREFILL"], "1")
+                    for key in (
+                        "SGLANG_PP_LAYER_PARTITION",
+                        "SGLANG_TPU_MUSE_PP_PREFILL",
+                        "SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF",
+                    ):
+                        self.assertNotIn(key, other)
+                    for key in (
+                        "MEGAKERNEL",
+                        "MK_PREFILL",
+                        "MK_PREFILL_SP",
+                        "MK_SP_EP_LAYOUT",
+                    ):
+                        self.assertEqual(other["SGLANG_TPU_MUSE_" + key], "1")
+                    self.assertEqual(other["SGLANG_TPU_MUSE_MOE_MODE"], "ep")
+                    self.assertEqual(other["SGLANG_TPU_MUSE_MK_QBLOCK"], "256")
+                    for key, value in env.items():
+                        if not key.startswith(
+                            (
+                                "SGLANG_PP_",
+                                "SGLANG_TPU_PP_",
+                                "SGLANG_TPU_MUSE_PP_",
+                                "SGLANG_RAIDEN_PIPELINE_",
+                                "SGLANG_TPU_ENABLE_PP_",
+                            )
+                        ):
+                            self.assertEqual(other[key], value, key)
+
     def test_router(self):
         args, env = self.command("serve", "router")
         self.assertEqual(args[:2], ["-m", "sglang_router.launch_router"])
@@ -158,6 +227,9 @@ class RecipeTests(unittest.TestCase):
     def test_reject_overrides(self):
         for name in (
             "SGLANG_TORCHTPU_SRC",
+            "SGLANG_TPU_MUSE_MK_SP_EP_LAYOUT",
+            "SGLANG_RAIDEN_PIPELINE_TRANSFER",
+            "SGLANG_PP_LAYER_PARTITION",
             "SGLANG_SIMULATE_ACC_LEN",
             "SGLANG_TPU_SPEC_SIMULATE_ACC_LEN_BY_STEPS",
             "SGLANG_TPU_DFLASH_FP8_DRAFT",
